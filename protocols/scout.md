@@ -246,7 +246,12 @@ authorize only that report path. Neither transport authorizes source edits;
 those require the separate patching gate below. Scratch output may be
 temporary; the report and verdict may not be.
 
-Use `$TMPDIR` for temporary scratch output, separate clones, logs and browser profiles; it is the dispatch scratch directory or a private child, is retention-managed and removed after dispatch ends. Do not create `/tmp/<name>` or `/private/tmp/<name>` entries.
+Use `$TMPDIR` for scratch files, logs and browser profiles; it is the dispatch scratch directory or a private child. Do not create
+`/tmp/<name>` or `/private/tmp/<name>` entries. To compare with another commit, read it with `git show <rev>:<path>` or
+`git diff <rev>`; do not check out a copy just to read it. When you must run code at another commit, make ONE copy: a local
+`git clone -q <repo> "$TMPDIR/<name>"` (objects are hardlinked; the checked-out tree is a full copy), or on APFS `cp -cR <src>
+"$TMPDIR/<name>"` and delete the copied `.git`, because a worktree's `.git` points back to the source repo. Avoid plain `cp -R` and
+`rsync` of the repo. Delete every copy you made before your final response: scratch is not reclaimed promptly.
 Start headless Chrome or Chromium with `--use-mock-keychain` and `--user-data-dir` under `$TMPDIR`; Grok and Cursor account homes have no keychain, so Chrome may show a dialog on the owner's screen.
 
 ## Premises-table contract

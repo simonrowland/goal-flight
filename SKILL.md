@@ -1,6 +1,6 @@
 ---
 name: goal-flight
-version: 1.7.6
+version: 1.7.7
 description: "Use when the user invokes /goal-flight or asks for Goal Flight to plan, dispatch, review, recover, or resume a long-running orchestrated repository run from file-backed state."
 when_to_use: "User invoked /goal-flight, or asked to start, resume, or recover a Goal Flight orchestrated run. Not for generic coding or one-off edits."
 disable-model-invocation: true
@@ -115,8 +115,20 @@ Search inside your own worktree with `git ls-files`, `rg --files`, or `rg <patte
 Never run `find` or recursive globbing above your worktree: not from a repo root that contains `worktrees/`,
 `$HOME`, `~/.goal-flight`, `/tmp`, `/private/tmp`, or `$TMPDIR`.
 For a file outside your worktree, use its known path.
-Use `$TMPDIR` for scratch files, separate clones, logs and browser profiles; it is the dispatch scratch directory or a private child, is retention-managed and removed after dispatch ends. Do not create `/tmp/<name>` or `/private/tmp/<name>` entries.
+Use `$TMPDIR` for scratch files, logs and browser profiles; it is the dispatch scratch directory or a private child. Do not create
+`/tmp/<name>` or `/private/tmp/<name>` entries. To compare with another commit, read it with `git show <rev>:<path>` or
+`git diff <rev>`; do not check out a copy just to read it. When you must run code at another commit, make ONE copy: a local
+`git clone -q <repo> "$TMPDIR/<name>"` (objects are hardlinked; the checked-out tree is a full copy), or on APFS `cp -cR <src>
+"$TMPDIR/<name>"` and delete the copied `.git`, because a worktree's `.git` points back to the source repo. Avoid plain `cp -R` and
+`rsync` of the repo. Delete every copy you made before your final response: scratch is not reclaimed promptly.
 Start headless Chrome or Chromium with `--use-mock-keychain` and `--user-data-dir` under `$TMPDIR`; Grok and Cursor account homes have no keychain, so Chrome may show a dialog on the owner's screen.
+
+Remote shell safety:
+- For another host, send the script on stdin (`ssh host /bin/bash -s <<'EOF'`) or make the entire script one quoted command, e.g. `ssh host 'set -eu; cmd'`.
+- Never run `ssh host bash -c '…'` with the script as a separate argument or wrap inner `bash -c` in one string (`ssh host "/bin/bash -c set -eu; cmd"`): ssh rejoins arguments, so `bash -c` gets only its first word.
+- As a result, `set`, `env`, or `printenv` can run without arguments and print every variable.
+- Never run bare `set`, `env`, `printenv`, `export -p`, or `declare -p` on a remote host or anywhere output is logged.
+- Never print a credential or secret by name (`printenv NAME`, `declare -p NAME`, `echo "$NAME"`, or similar); check presence only with `[ -n "${NAME+x}" ] && echo NAME is set`, never values.
 
 ## Session Pre-Flight
 
@@ -241,6 +253,14 @@ The flag is preserve-class, so a resumed dispatch keeps its requested level.
 Use it with `--agent codex`, `grok-code`, or `grok-research` on the bash route
 with no raw `--` command. Grok ACP refuses it because the ACP runner does not
 set Grok session options, so passing the value there would silently drop it.
+Muse bash dispatch also passes `--reasoning-effort` directly to `muse exec`.
+Pass an explicit catalog model id such as `muse-ember-1.0`; model ids are
+passed through unchanged, while ids ending in `-contributor` are refused.
+Muse runs always use `--contributor-mode off`, and the watcher rejects any
+contributor model reported in `run.usage`.
+Muse is wrapped by Goal Flight's generated macOS `runner:sandbox-exec`
+workspace-write profile; its native proxy-only sandbox is disabled inside
+that outer boundary. See `protocols/dispatch-routing.md` for the resume rules.
 Other agents, shapes, `--interactive`, or raw commands refuse it.
 
 ## Hard Invariants
@@ -369,7 +389,7 @@ python3 <skill-root>/scripts/goalflight_dispatch.py --agent <ready-agent> --prom
 
 **★ VOCABULARY.** A **worktree** is a checkout directory that one writer
 occupies at a time. An **account** is a BILLING IDENTITY
-(`--account cf9f50`, `--account gmail`) and one account runs MANY concurrent
+(`--account 000002`, `--account gmail`) and one account runs MANY concurrent
 sessions — roughly 20 for Codex. A **session** is a provider execution under
 an account. Worktrees and account/session capacity are different resources.
 
@@ -482,7 +502,7 @@ Default routing by task:
 
 | Task | Default | Fallback 1 | Fallback 2 |
 |---|---|---|---|
-| Code-writing chunks | `goalflight_dispatch.py` codex worker | Alternate marker-reliable CLI worker (`grok-code` or `moonshot`) with passing write-file probe | Host Agent — LAST RESORT only ‡ |
+| Code-writing chunks | `goalflight_dispatch.py` codex worker | Alternate marker-reliable CLI worker (`grok-code`, `moonshot`, or `muse`) with passing write-file probe and subscription login | Host Agent — LAST RESORT only ‡ |
 | Research / web search | `goalflight_dispatch.py` `--agent grok-research` (read-only) | controller-direct | - |
 | Reviewer dispatches | per `protocols/review-types.md` (Type-1 find/fix; Types 2/3 via bug-sweep) | stakes carve-down: single concern-diverse reviewer for trivial chunks ONLY [RT-004] | Claude Agent only when others unreachable |
 | Planning / decompose | code/planning worker | controller-direct | Claude Agent |
@@ -493,7 +513,7 @@ Default routing by task:
 Give a stronger-reasoning host-subagent tier a modest, deliberate judgment-heavy and read-heavy slice: nonzero in sustained runs, but never drain the limited pool; use it to relieve controller context, not to substitute for abundant CLI-worker capacity. Every judgment-bearing host-subagent prompt MUST begin with `protocols/subagent-preamble.md`. Scouts run before critical-path prompts with unverified premises fire; follow `protocols/scout.md`.
 
 ‡ **Host Agent as code executor = LAST RESORT, never a co-equal fallback.** Use
-only when EVERY CLI worker (codex, grok-code, moonshot) is genuinely unreachable, not slow.
+only when EVERY CLI worker (codex, grok-code, moonshot, muse) is genuinely unreachable, not slow.
 1. Confirm CLI workers are down with doctor/probe.
 2. `log()` + record degraded host-Agent fallback and why in RESUME-NOTES.
 3. Return to `goalflight_dispatch.py` when a CLI worker recovers.

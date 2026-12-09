@@ -19,6 +19,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import goalflight_journal as journal  # noqa: E402
+import goalflight_ledger  # noqa: E402
+import goalflight_session_status as session_status  # noqa: E402
 import goalflight_wake_supervise as supervise  # noqa: E402
 
 
@@ -336,3 +338,123 @@ def test_large_journal_open_benchmark(
         f"after_cpu_ms_per_open={cached_cpu:.3f}",
         flush=True,
     )
+
+
+def test_boot_orphaning_requires_a_preboot_start_and_dead_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _set_state_env(monkeypatch, tmp_path)
+    project = _project(tmp_path)
+    authority = journal.Journal.create(project)
+
+    def running(dispatch_id: str, started_at: str, token: str) -> str:
+        prepared = authority.prepare_attempt(
+            dispatch_id, engine="codex", effective_account="account-a"
+        )
+        assert prepared.committed and prepared.value is not None
+        with monkeypatch.context() as patch:
+            patch.setattr(journal, "utc_now", lambda: started_at)
+            started = authority.start_attempt(
+                prepared.value.attempt_id, prepared.value.launch_token
+            )
+            assert started.committed and started.value is not None
+            assert authority.mark_attempt_running(
+                started.value.attempt_id,
+                started.value.launch_token,
+                launch_epoch=started.value.launch_epoch,
+                worker_instance={"pid": 12345, "start_token": token},
+            ).committed
+        assert goalflight_ledger.read_record(dispatch_id) is None
+        return prepared.value.attempt_id
+
+    dead_attempt = running("boot-dead", "2000-01-01T00:00:00Z", "dead")
+    running("boot-live", "2000-01-01T00:00:00Z", "live")
+    running("boot-after", "2030-01-01T00:00:00Z", "dead")
+    monkeypatch.setattr(journal.goalflight_compat, "_current_boot_time", lambda: 1_700_000_000.0)
+    monkeypatch.setattr(
+        journal.goalflight_compat,
+        "process_identity_matches",
+        lambda _pid, token: token == "live",
+    )
+
+    terminalized = authority.terminalize_boot_orphaned_attempts()
+
+    assert terminalized == ["boot-dead"]
+    rows = {
+        row["dispatch_id"]: row
+        for row in authority.read_all(
+            "SELECT dispatch_id, lifecycle_state, terminal_state, engine, effective_account "
+            "FROM dispatch_attempts"
+        )
+    }
+    assert rows["boot-dead"]["lifecycle_state"] == journal.ATTEMPT_TERMINAL
+    assert rows["boot-dead"]["terminal_state"] == "boot_orphaned"
+    assert rows["boot-dead"]["engine"] == "codex"
+    assert rows["boot-dead"]["effective_account"] == "account-a"
+    assert rows["boot-live"]["lifecycle_state"] == journal.ATTEMPT_RUNNING
+    assert rows["boot-after"]["lifecycle_state"] == journal.ATTEMPT_RUNNING
+    assert capsys.readouterr().err.splitlines() == [
+        "goalflight_journal: boot_orphaned attempt boot-dead"
+    ]
+    assert authority.attempt_for_dispatch("boot-dead").attempt_id == dead_attempt
+
+
+def test_controller_startup_terminalizes_boot_orphaned_attempts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _set_state_env(monkeypatch, tmp_path)
+    project = _project(tmp_path)
+    authority = journal.Journal.create(project)
+    prepared = authority.prepare_attempt("startup-boot-orphan")
+    assert prepared.committed and prepared.value is not None
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "utc_now", lambda: "2000-01-01T00:00:00Z")
+        started = authority.start_attempt(
+            prepared.value.attempt_id, prepared.value.launch_token
+        )
+        assert started.committed and started.value is not None
+        assert authority.mark_attempt_running(
+            started.value.attempt_id,
+            started.value.launch_token,
+            launch_epoch=started.value.launch_epoch,
+            worker_instance={"pid": 12345, "start_token": "dead"},
+        ).committed
+    monkeypatch.setattr(journal.goalflight_compat, "_current_boot_time", lambda: 1_700_000_000.0)
+    monkeypatch.setattr(
+        journal.goalflight_compat, "process_identity_matches", lambda _pid, _token: False
+    )
+    import goalflight_worktree_pool
+
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "boot_orphaned_lock_identities", lambda _root: {}
+    )
+    monkeypatch.setattr(session_status, "_controller_project_root_refusal", lambda _root: None)
+    monkeypatch.setattr(session_status, "resolve_controller_label", lambda *_a, **_kw: "owner")
+    monkeypatch.setattr(
+        session_status,
+        "_resolve_optional_incarnation",
+        lambda *_a, **_kw: ({"pid": 12345, "process_identity": {"pid": 12345, "start_token": "controller"}}, None),
+    )
+    monkeypatch.setattr(session_status, "_live_incumbent_label_for_principal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        session_status,
+        "claim_session",
+        lambda *_a, **_kw: {"label": "owner", "pid": 12345, "id": "session"},
+    )
+    monkeypatch.setattr(session_status, "live_session", lambda *_a, **_kw: {"id": "session"})
+    monkeypatch.setattr(session_status, "_listener_depth_after_claim", lambda *_a, **_kw: None)
+
+    result = session_status.claim_controller_startup(
+        project, pid=12345, label="owner", hold_lock=True
+    )
+
+    assert result["claimed"] is True
+    row = authority.read_all(
+        "SELECT lifecycle_state, terminal_state FROM dispatch_attempts WHERE dispatch_id = ?",
+        ("startup-boot-orphan",),
+    )[0]
+    assert row["lifecycle_state"] == journal.ATTEMPT_TERMINAL
+    assert row["terminal_state"] == "boot_orphaned"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import json
 import io
 from pathlib import Path
 import sys
@@ -12,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import goalflight_validate_adapters as V  # noqa: E402
+import goalflight_adapter_gate as adapter_gate  # noqa: E402
 
 
 def case_format_silent_when_all_pass() -> None:
@@ -43,6 +45,19 @@ def case_format_errors_still_report() -> None:
     assert verbose_err == err
 
 
+def case_muse_nested_sandbox_bypass_requires_runner_boundary() -> None:
+    manifest = json.loads((ROOT / "adapters" / "muse.json").read_text(encoding="utf-8"))
+    patterns = adapter_gate.manifest_forbidden_patterns(manifest)
+    assert "--disable-sandbox" not in patterns
+    assert adapter_gate.find_forbidden_args(["--disable-sandbox"], patterns) == []
+    assert adapter_gate.find_forbidden_args(["--yolo"], patterns) == ["--yolo"]
+
+    native = json.loads(json.dumps(manifest))
+    native["permission_surface"]["os_sandbox"]["implementation"] = "native_cli"
+    native_patterns = adapter_gate.manifest_forbidden_patterns(native)
+    assert "--disable-sandbox" in native_patterns
+
+
 def case_cli_real_repo_silent_and_verbose() -> None:
     out = io.StringIO()
     err = io.StringIO()
@@ -57,7 +72,7 @@ def case_cli_real_repo_silent_and_verbose() -> None:
     with redirect_stdout(out), redirect_stderr(err):
         rc = V.main(["--repo", str(ROOT), "--verbose"])
     assert rc == 0
-    assert out.getvalue() == "schema_validates=18/18\n"
+    assert out.getvalue() == "schema_validates=19/19\n"
     assert err.getvalue() == ""
 
 
@@ -100,6 +115,7 @@ def main() -> None:
     case_format_silent_when_all_pass()
     case_format_verbose_recovers_count()
     case_format_errors_still_report()
+    case_muse_nested_sandbox_bypass_requires_runner_boundary()
     case_cli_real_repo_silent_and_verbose()
     case_cli_unhealthy_repo_reports_and_exits_1()
     case_cli_exit_codes_unchanged()

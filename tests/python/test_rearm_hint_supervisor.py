@@ -290,7 +290,6 @@ def _invoke_session_start_hook(
         text=True,
         timeout=12,
         check=True,
-        start_new_session=True,
     )
 
 
@@ -385,6 +384,7 @@ def test_session_start_hook_startup_and_resume_use_live_supervisor_policy(
             "GOALFLIGHT_ROOT": str(ROOT),
             "GOALFLIGHT_CONTROLLER_LABEL": "hook-controller",
             "GOALFLIGHT_PROCESS_ROLE": "controller",
+            "GOALFLIGHT_ALLOW_VOLATILE_PROJECT_ROOT": str(tmp_path),
             "GOALFLIGHT_TEST_MODE": "1",
             "GOALFLIGHT_WAKE_ENTRY_POLL_S": "0",
             "GOALFLIGHT_WATCHDOG_RECENT_SECONDS": "0",
@@ -406,6 +406,7 @@ def test_session_start_hook_startup_and_resume_use_live_supervisor_policy(
     initial_context = _run_session_start_hook(project, absent_env, source="startup")
     lease = authority.active_lease("hook-controller")
     assert lease is not None, initial_context
+    assert "hook already attempted a role-aware lease claim" in initial_context
     absent_command = wake.listener_start_command(
         project,
         controller_label=lease.label,
@@ -577,6 +578,62 @@ def test_session_start_journal_activity_bounds_open_retry_budget(
     assert float(kwargs["transaction_budget_s"]) <= 1.0
 
 
+def test_session_start_without_controller_opt_in_skips_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = ROOT
+
+    env = _session_start_test_env(
+        tmp_path / "no-opt-in-machine",
+        monkeypatch,
+        label="no-opt-in-controller",
+    )
+    for key in (
+        "GOALFLIGHT_CONTROLLER_LABEL",
+        "GOALFLIGHT_CONTROLLER_PID",
+        "GOALFLIGHT_CONTROLLER_SESSION_ID",
+    ):
+        env.pop(key, None)
+    # A role alone is not an opt-in; only the three established identity
+    # variables authorize the hook to attempt the controller claim.
+    env["GOALFLIGHT_PROCESS_ROLE"] = "controller"
+    env["GOALFLIGHT_STATE_DIR"] = str(tmp_path / "no-opt-in-state")
+    env["GOALFLIGHT_JOURNAL_DIR"] = str(tmp_path / "no-opt-in-journal")
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", env["GOALFLIGHT_STATE_DIR"])
+    monkeypatch.setenv("GOALFLIGHT_JOURNAL_DIR", env["GOALFLIGHT_JOURNAL_DIR"])
+    env["GOALFLIGHT_WATCHDOG_RECENT_SECONDS"] = "172800"
+    resume_note = tmp_path / "RESUME-NOTES-2026-11-19.md"
+    resume_note.write_text("active fixture\n", encoding="utf-8")
+    env["GOALFLIGHT_WATCHDOG_RESUME_GLOB"] = str(resume_note)
+
+    authority = journal.open_or_create_journal(project)
+    lease_rows = authority.read_all(
+        "SELECT label FROM controller_leases WHERE project_root = ?",
+        (str(project),),
+    )
+    assert lease_rows == []
+    journal_mtime = authority.path.stat().st_mtime_ns
+
+    completed = _invoke_session_start_hook(project, env, source="startup")
+
+    assert completed.stderr == ""
+    assert len(completed.stdout.splitlines()) == 1
+    payload = json.loads(completed.stdout)
+    context = payload["hookSpecificOutput"]["additionalContext"]
+    assert context == (
+        "A goal-flight run is active in this project; this session is not its controller. "
+        "A controller re-claims with /goal-flight resume."
+    )
+    assert "--takeover" not in context
+    assert "CronCreate" not in context
+    assert authority.read_all(
+        "SELECT label FROM controller_leases WHERE project_root = ?",
+        (str(project),),
+    ) == []
+    assert authority.path.stat().st_mtime_ns == journal_mtime
+
+
 @pytest.mark.parametrize(
     ("claim_result", "expected_arm", "expected_fragment"),
     [
@@ -660,6 +717,7 @@ def test_session_start_claim_outcome_controls_arm_preamble(
         ),
     )
     monkeypatch.setenv("GOALFLIGHT_PLUGIN_ROOT", str(ROOT))
+    monkeypatch.setenv("GOALFLIGHT_CONTROLLER_LABEL", "test-controller")
     ns["has_recent_resume_note"] = lambda: True
     ns["claim_controller_entry"] = lambda *_args, **_kwargs: claim_result
     wake_instruction_calls: list[dict[str, object]] = []
@@ -781,7 +839,7 @@ def test_session_start_probe_failures_share_hook_wall(
     assert sum(timeouts) <= 4.1
     payload = json.loads(capsys.readouterr().out)
     context = str(payload["hookSpecificOutput"]["additionalContext"])
-    assert "could not determine Goal Flight activity" in context
+    assert "Goal Flight activity could not be determined" in context
 
 
 def test_session_start_proven_inactive_is_silent_without_claiming(

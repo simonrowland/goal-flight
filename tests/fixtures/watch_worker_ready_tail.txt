@@ -1,0 +1,34 @@
+Synthetic worker output for terminal marker regression.
+All paths and identifiers in this fixture are placeholders.
+path: /tmp/example/results/summary.json
+worker note: output continues after a renderer boundary.
+synthetic output line 000: /tmp/example/item-000.dat
+synthetic output line 001: /tmp/example/item-001.dat
+synthetic output line 002: /tmp/example/item-002.dat
+synthetic output line 003: /tmp/example/item-003.dat
+synthetic output line 004: /tmp/example/item-004.dat
+synthetic output line 005: /tmp/example/item-005.dat
+synthetic output line 006: /tmp/example/item-006.dat
+synthetic output line 007: /tmp/example/item-007.dat
+synthetic output line 008: /tmp/example/item-008.dat
+synthetic output line 009: /tmp/example/item-009.dat
+synthetic output line 010: /tmp/example/item-010.dat
+synthetic output line 011: /tmp/example/item-011.dat
+synthetic output line 012: /tmp/example/item-012.dat
+synthetic output line 013: /tmp/example/item-013.dat
+synthetic output line 014: /tmp/example/item-014.dat
+synthetic output line 015: /tmp/example/item-015.dat
+synthetic output line 016: /tmp/example/item-016.dat
+synthetic output line 017: /tmp/example/item-017.dat
+synthetic output line 018: /tmp/example/item-018.dat
+synthetic output line 019: /tmp/example/item-019.dat
+synthetic output line 020: /tmp/example/item-020.dat
+synthetic output line 021: /tmp/example/item-021.dat
+synthetic output line 022: /tmp/example/item-022.dat
+synthetic output line 023: /tmp/example/item-023.dat
+runner footer: complete
+codex
+!READY: gf-synth-ready-0001 — synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic repor
+synthetic count footer
+100
+!READY: gf-synth-ready-0001 — synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic report /tmp/example; checks passed; synthetic repor

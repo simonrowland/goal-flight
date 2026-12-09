@@ -15,6 +15,10 @@ _PROCESS_CLEANUP_GRACE_SECONDS = 0.5
 _MAX_COMMAND_TIMEOUT_SECONDS = 5 * 60
 
 
+class ProcessGroupTerminationUncertain(subprocess.TimeoutExpired):
+    """Raised when a timed-out command's process group could not be confirmed gone."""
+
+
 def _kill_process_group(process: subprocess.Popen[Any]) -> None:
     if os.name == "posix":
         try:
@@ -26,11 +30,22 @@ def _kill_process_group(process: subprocess.Popen[Any]) -> None:
         process.kill()
 
 
+def _process_group_is_gone(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def run_with_deadline(
     args: Any,
     *,
     deadline: float | None = None,
     timeout: float | None = None,
+    kill_process_group_on_failure: bool = False,
     **kwargs: Any,
 ) -> subprocess.CompletedProcess[Any]:
     """Run a command with a capped timeout and kill its full process group.
@@ -79,6 +94,7 @@ def run_with_deadline(
                 input=input_data, timeout=effective_timeout
             )
         except subprocess.TimeoutExpired as exc:
+            cleanup_deadline = time.monotonic() + _PROCESS_CLEANUP_GRACE_SECONDS
             _kill_process_group(process)
             try:
                 stdout, stderr = process.communicate(
@@ -93,10 +109,27 @@ def run_with_deadline(
                             pipe.close()
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=_PROCESS_CLEANUP_GRACE_SECONDS / 2)
+            group_terminated = False
+            if os.name == "posix":
+                while True:
+                    if _process_group_is_gone(process.pid):
+                        group_terminated = True
+                        break
+                    cleanup_remaining = cleanup_deadline - time.monotonic()
+                    if cleanup_remaining <= 0:
+                        break
+                    time.sleep(min(0.01, cleanup_remaining))
             if deadline_limited:
                 remaining = deadline - time.monotonic()
                 if remaining > 0:
                     time.sleep(remaining)
+            if not group_terminated:
+                raise ProcessGroupTerminationUncertain(
+                    args,
+                    effective_timeout,
+                    output=stdout if stdout is not None else exc.output,
+                    stderr=stderr if stderr is not None else exc.stderr,
+                ) from exc
             raise subprocess.TimeoutExpired(
                 args,
                 effective_timeout,
@@ -104,6 +137,14 @@ def run_with_deadline(
                 stderr=stderr if stderr is not None else exc.stderr,
             ) from exc
         completed = subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+        if kill_process_group_on_failure and process.returncode != 0:
+            cleanup_deadline = time.monotonic() + _PROCESS_CLEANUP_GRACE_SECONDS
+            _kill_process_group(process)
+            while not _process_group_is_gone(process.pid):
+                cleanup_remaining = cleanup_deadline - time.monotonic()
+                if cleanup_remaining <= 0:
+                    break
+                time.sleep(min(0.01, cleanup_remaining))
         if check:
             completed.check_returncode()
         return completed

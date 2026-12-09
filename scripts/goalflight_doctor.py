@@ -22,6 +22,7 @@ import tempfile
 import time
 
 import goalflight_compat
+import goalflight_checkout_guard
 import goalflight_controllers
 import goalflight_dispatch
 import goalflight_task
@@ -3758,6 +3759,11 @@ def doctor(
         else "write-file" if worker_write_probe else None
     )
     account_state_freshness = check_seat_state_freshness()
+    muse_path = shutil.which("muse")
+    if not muse_path:
+        fallback_muse = Path.home() / ".local" / "bin" / "muse"
+        if fallback_muse.is_file() and os.access(fallback_muse, os.X_OK):
+            muse_path = str(fallback_muse)
     payload = {
         "schema": "goalflight.doctor.v1",
         "repo": str(repo),
@@ -3799,6 +3805,7 @@ def doctor(
         },
         "opencode": version("opencode", "--version"),
         "grok": check_grok(),
+        "muse": {"present": bool(muse_path), "path": muse_path},
         "worker_write_probe": (
             worker_linked_worktree_commit_probe(
                 repo, enabled=probe_kind == "linked-worktree-commit"
@@ -3822,6 +3829,7 @@ def doctor(
         "fleet_reconcile": _fleet_reconcile_summary(),
         "rate_pressure": _rate_pressure_summary(),
         "worker_currency": worker_currency_probe(),
+        "remote_ci": _remote_ci_cordon_report(repo),
         "wsl": check_wsl(repo),
         "wsl_filesystems": check_wsl_filesystems(repo, fleet_dir=fleet_dir),
     }
@@ -3839,6 +3847,50 @@ def doctor(
         payload["fleet_dispatches"] = _fleet_dispatch_report(fleet_dir)
         payload["fleet_bash_tail_probes"] = _fleet_bash_tail_probe_summary(fleet_dir)
     return payload
+
+
+def _remote_ci_cordon_report(repo: Path) -> dict:
+    configured_path = os.environ.get("GOALFLIGHT_REMOTE_CI_CONFIG")
+    config_path = (
+        Path(configured_path).expanduser() if configured_path
+        else repo / ".goal-flight" / "remote-ci.json"
+    )
+    if not config_path.is_file():
+        return {"configured": False, "cordoned_boxes": [], "unavailable_boxes": []}
+    try:
+        import goalflight_remote_ci
+
+        config = goalflight_remote_ci.load_config(config_path)
+        report = goalflight_remote_ci.health_census(config)
+    except Exception as exc:  # doctor keeps its other checks available
+        return {
+            "configured": True,
+            "cordoned_boxes": [],
+            "unavailable_boxes": [{"box": "all", "error": f"{type(exc).__name__}: {exc}"}],
+        }
+    cordoned_boxes = []
+    unavailable_boxes = []
+    for box in report.get("boxes", []):
+        if not isinstance(box, dict):
+            continue
+        name = str(box.get("box") or "unknown")
+        if box.get("status") == "cordoned" or box.get("cordoned") is True:
+            marker = box.get("cordon")
+            marker = marker if isinstance(marker, dict) else {}
+            cordoned_boxes.append({
+                "box": name,
+                "reason": marker.get("reason"),
+            })
+        elif box.get("status") in {"unknown", "unhealthy"}:
+            unavailable_boxes.append({
+                "box": name,
+                "error": box.get("error") or box.get("reason") or box.get("status"),
+            })
+    return {
+        "configured": True,
+        "cordoned_boxes": cordoned_boxes,
+        "unavailable_boxes": unavailable_boxes,
+    }
 
 
 def _fleet_auth_summary(
@@ -4007,6 +4059,18 @@ def verdict_summary(payload: dict) -> dict:
     return verdict_from_lines(collect_human_lines(payload))
 
 
+def _muse_sandbox_line(payload: dict) -> str | None:
+    muse = payload.get("muse") or {}
+    if not muse.get("present"):
+        return None
+    platform = payload.get("platform") or {}
+    available = platform.get("os_sandbox_available")
+    detail = "runner:sandbox-exec workspace-write"
+    if available is False:
+        detail += "; unavailable on this host, Muse dispatch refuses"
+    return status_line(available, "Muse worker sandbox", detail)
+
+
 def display_human_lines(lines: list[str], *, verbose: bool = False) -> list[str]:
     """Human text: silence [OK] unless --verbose. WARN/INFO stay."""
     visible = list(lines) if verbose else [line for line in lines if not line.startswith("[OK]")]
@@ -4061,6 +4125,7 @@ def collect_human_lines(payload: dict) -> list[str]:
         or session_status.get("install_hint")
         or "canonical session-status probe missing"
     )
+    remote_ci = payload.get("remote_ci") or {}
     lines = [
         status_line(session_ok, "session status", session_detail),
         status_line(
@@ -4328,6 +4393,18 @@ def collect_human_lines(payload: dict) -> list[str]:
         ]
     for host, item in (payload.get("host_goalflight_install") or {}).items():
         lines.append(status_line(item.get("ok"), f"{host} goal-flight host install", item.get("detail")))
+    for box in remote_ci.get("cordoned_boxes", []):
+        if not isinstance(box, dict):
+            continue
+        detail = f"reason={box.get('reason') or 'unspecified'}"
+        lines.append(status_line(None, f"remote-CI Studio {box.get('box')} cordoned", detail))
+    for box in remote_ci.get("unavailable_boxes", []):
+        if not isinstance(box, dict):
+            continue
+        lines.append(status_line(
+            None, f"remote-CI Studio {box.get('box')} health unavailable",
+            str(box.get("error") or "reason unavailable"),
+        ))
     for item in (payload.get("installed_skill_drift") or {}).get("entries", []):
         detail = (
             f"{item.get('path')} source={str(item.get('source_hash'))[:12]} "
@@ -4527,10 +4604,20 @@ def collect_human_lines(payload: dict) -> list[str]:
         records = rp.get("records_examined", 0)
         lines.append(status_line(True, "rate-pressure", f"no provider under pressure ({records} records examined)"))
 
+    muse_sandbox = _muse_sandbox_line(payload)
+    if muse_sandbox:
+        lines.append(muse_sandbox)
+
     return lines
 
 
 def main(argv: list[str] | None = None) -> int:
+    goalflight_checkout_guard.warn_if_dev_checkout(
+        checkout_root=Path(__file__).resolve().parent.parent
+    )
+    ambient_warning = goalflight_dispatch.ambient_grok_credentials_warning()
+    if ambient_warning:
+        print(f"goalflight_doctor: WARN: {ambient_warning}", file=sys.stderr)
     parser = argparse.ArgumentParser(description="goal-flight doctor")
     parser.add_argument("--project-root", default=os.getcwd())
     parser.add_argument("--json", action="store_true")

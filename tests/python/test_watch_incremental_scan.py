@@ -50,6 +50,31 @@ def _run_live_watcher(
     monkeypatch.setenv("GOALFLIGHT_MESSAGES_DIR", str(tmp_path / "messages"))
     monkeypatch.setenv("GOALFLIGHT_WAKE_LEDGER_DIR", str(tmp_path / "wake-ledger"))
     monkeypatch.setenv("GOAL_FLIGHT_PIDFILE_DIR", str(tmp_path / "pids"))
+    project_root = Path((dispatch_record or {}).get("project_root") or ROOT)
+    owner_label = "incremental-watch-test-controller"
+    # b-650-ownerless-attempts.md: terminal marker tests model the dispatch's recorded controller.
+    authority = watch.goalflight_journal.open_or_create_journal(project_root)
+    owner = authority.claim_or_renew_lease(
+        owner_label, principal={"principal_id": owner_label}
+    )
+    assert owner.committed and owner.value is not None, owner
+    prepared = authority.prepare_attempt(
+        DISPATCH_ID,
+        owner_controller_label=owner_label,
+        owner_session_nonce=owner.value.nonce,
+    )
+    assert prepared.committed and prepared.value is not None, prepared
+    started = authority.start_attempt(
+        prepared.value.attempt_id, prepared.value.launch_token
+    )
+    assert started.committed, started
+    claimed = watch.goalflight_ledger.claim_attempt_running(
+        project_root, DISPATCH_ID, 424242
+    )
+    assert claimed.lifecycle_state == watch.goalflight_journal.ATTEMPT_RUNNING, claimed
+    monkeypatch.setenv("GOALFLIGHT_PROJECT_ROOT", str(project_root))
+    monkeypatch.setenv("GOALFLIGHT_CONTROLLER_LABEL", owner_label)
+    monkeypatch.setenv("GOALFLIGHT_CONTROLLER_LEASE_NONCE", owner.value.nonce)
     payloads: list[dict] = []
     poll_sleeps = 0
     real_write_status = watch.write_status
@@ -77,6 +102,8 @@ def _run_live_watcher(
             str(status),
             "--dispatch-id",
             DISPATCH_ID,
+            "--project-root",
+            str(project_root),
             "--poll-secs",
             str(POLL_SECS),
             "--max-idle-secs",
@@ -167,11 +194,14 @@ def test_live_status_write_retains_worker_checkout_fields(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     dispatch_record = {
+        "dispatch_id": DISPATCH_ID,
+        "attempt_id": "watch-status-attempt",
         "project_root": str(tmp_path),
         "worker_cwd": str(tmp_path),
         "worktree_path": str(tmp_path),
         "worktree_seat": "seat-a",
     }
+    # b-650-ownerless-attempts.md: status retention must commit the attempt under its dispatch root.
 
     def append_terminal(_index: int, tail: Path) -> None:
         _append(tail, b"COMPLETE: incremental-watch - retained status metadata\n")
@@ -186,6 +216,7 @@ def test_live_status_write_retains_worker_checkout_fields(
 
     assert returncode == 0
     terminal_payload = payloads[-1]
+    assert terminal_payload["attempt_id"] == dispatch_record["attempt_id"]
     assert terminal_payload["worker_cwd"] == dispatch_record["worker_cwd"]
     assert terminal_payload["worktree_path"] == dispatch_record["worktree_path"]
     assert terminal_payload["worktree_seat"] == dispatch_record["worktree_seat"]
@@ -279,3 +310,171 @@ def test_live_entry_point_keeps_unbalanced_fence_state_across_polls(
     terminal_payload = payloads[-1]
     assert terminal_payload["terminal_marker"]["kind"] == "COMPLETE"
     assert terminal_payload["tail_scan"]["fence_unbalanced"] is True
+
+
+def test_scratch_budget_steers_once_until_the_sampled_size_doubles(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    dispatch_id = "scratch-budget-soft"
+    mailbox = tmp_path / "scratch-budget.steer.jsonl"
+    monkeypatch.setattr(
+        watch.goalflight_steer_mailbox, "steer_file",
+        lambda _dispatch_id: mailbox,
+    )
+    soft = watch.DEFAULT_SCRATCH_SOFT_BUDGET_BYTES
+    hard = watch.DEFAULT_SCRATCH_HARD_BUDGET_BYTES
+    sample = {
+        "bytes": soft + watch.SCRATCH_GIB_BYTES,
+        "complete": True,
+        "largest_subdirs": [
+            ("pytest-output", watch.SCRATCH_GIB_BYTES),
+            ("baseline-copy", watch.SCRATCH_GIB_BYTES // 2),
+            ("bundles", watch.SCRATCH_GIB_BYTES // 4),
+        ],
+    }
+
+    next_threshold = watch._enforce_scratch_budget_sample(
+        dispatch_id,
+        sample,
+        soft_budget_bytes=soft,
+        hard_budget_bytes=hard,
+        next_steer_bytes=soft,
+        dispatch_record=None,
+    )
+    entries = watch.goalflight_steer_mailbox.read_steer_entries(mailbox)
+    assert len(entries) == 1
+    assert "worker scratch is 4.00 GiB" in entries[0]["text"]
+    assert "pytest-output" in entries[0]["text"]
+    assert "baseline-copy" in entries[0]["text"]
+    assert "bundles" in entries[0]["text"]
+    assert "remote CI/studios" in entries[0]["text"]
+
+    # A replacement watcher reconstructs its threshold from the steer mailbox.
+    restored_threshold = watch._enforce_scratch_budget_sample(
+        dispatch_id,
+        sample,
+        soft_budget_bytes=soft,
+        hard_budget_bytes=hard,
+        next_steer_bytes=soft,
+        dispatch_record=None,
+    )
+    assert restored_threshold == next_threshold
+    assert len(watch.goalflight_steer_mailbox.read_steer_entries(mailbox)) == 1
+
+    below_double = dict(sample, bytes=next_threshold - 1)
+    next_threshold = watch._enforce_scratch_budget_sample(
+        dispatch_id,
+        below_double,
+        soft_budget_bytes=soft,
+        hard_budget_bytes=hard,
+        next_steer_bytes=next_threshold,
+        dispatch_record=None,
+    )
+    assert len(watch.goalflight_steer_mailbox.read_steer_entries(mailbox)) == 1
+
+    above_double = dict(sample, bytes=next_threshold + 1)
+    watch._enforce_scratch_budget_sample(
+        dispatch_id,
+        above_double,
+        soft_budget_bytes=soft,
+        hard_budget_bytes=hard,
+        next_steer_bytes=next_threshold,
+        dispatch_record=None,
+    )
+    assert len(watch.goalflight_steer_mailbox.read_steer_entries(mailbox)) == 2
+
+
+def test_hard_scratch_budget_posts_one_controller_notice(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import goalflight_messages as messages
+
+    dispatch_id = "scratch-budget-hard"
+    envelopes: list[dict] = []
+    posted: list[dict] = []
+    monkeypatch.setattr(messages, "default_messages_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        messages, "inbox_path", lambda _directory, _dispatch_id: tmp_path / "inbox.jsonl",
+    )
+    monkeypatch.setattr(
+        messages, "read_envelopes_tolerant",
+        lambda _path, **_kwargs: list(envelopes),
+    )
+
+    def post_message(**kwargs) -> dict:
+        posted.append(kwargs)
+        envelopes.append({"id": kwargs["event_id"], "ts": "2026-11-24T00:00:00Z"})
+        return envelopes[-1]
+
+    monkeypatch.setattr(messages, "post_message", post_message)
+    sample = {
+        "bytes": watch.DEFAULT_SCRATCH_HARD_BUDGET_BYTES + watch.SCRATCH_GIB_BYTES,
+        "complete": True,
+        "largest_subdirs": [],
+    }
+    record = {
+        "dispatch_id": dispatch_id,
+        "controller_label": "budget-test-controller",
+        "project_root": str(tmp_path),
+    }
+    limits = {
+        "soft_budget_bytes": watch.DEFAULT_SCRATCH_SOFT_BUDGET_BYTES,
+        "hard_budget_bytes": watch.DEFAULT_SCRATCH_HARD_BUDGET_BYTES,
+        "next_steer_bytes": sample["bytes"],
+        "dispatch_record": record,
+    }
+
+    watch._enforce_scratch_budget_sample(dispatch_id, sample, **limits)
+    watch._enforce_scratch_budget_sample(dispatch_id, sample, **limits)
+
+    assert len(posted) == 1
+    assert posted[0]["msg_type"] == "controller-notice"
+    assert posted[0]["dispatch_id"] == dispatch_id
+
+
+def test_scratch_size_walk_stops_at_time_and_entry_caps(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "scratch"
+    root.mkdir()
+    for index in range(10):
+        (root / f"artifact-{index}").write_bytes(b"x")
+
+    entry_limited = watch._sample_scratch_tree(
+        root, time_budget_s=10.0, max_entries=3,
+    )
+    assert entry_limited is not None
+    assert entry_limited["entries"] == 3
+    assert entry_limited["complete"] is False
+
+    ticks = iter(index / 10 for index in range(10))
+    time_limited = watch._sample_scratch_tree(
+        root,
+        time_budget_s=0.25,
+        max_entries=100,
+        monotonic=lambda: next(ticks),
+    )
+    assert time_limited is not None
+    assert time_limited["entries"] == 1
+    assert time_limited["complete"] is False
+
+
+def test_scratch_budget_defaults_and_config_and_environment_overrides(monkeypatch) -> None:
+    assert watch._scratch_budget_limits({}) == (
+        watch.DEFAULT_SCRATCH_SOFT_BUDGET_BYTES,
+        watch.DEFAULT_SCRATCH_HARD_BUDGET_BYTES,
+    )
+    monkeypatch.setattr(watch, "LOCAL_OVERRIDES", {
+        "scratch_soft_budget_gib": 2.5,
+        "scratch_hard_budget_gib": 8,
+    })
+    assert watch._scratch_budget_limits({}) == (
+        int(2.5 * watch.SCRATCH_GIB_BYTES),
+        8 * watch.SCRATCH_GIB_BYTES,
+    )
+    soft, hard = watch._scratch_budget_limits({
+        "GOALFLIGHT_SCRATCH_SOFT_BUDGET_GIB": "1.5",
+        "GOALFLIGHT_SCRATCH_HARD_BUDGET_GIB": "12",
+    })
+    assert soft == int(1.5 * watch.SCRATCH_GIB_BYTES)
+    assert hard == 12 * watch.SCRATCH_GIB_BYTES

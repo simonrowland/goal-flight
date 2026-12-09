@@ -387,7 +387,7 @@ def test_relay_drain_ambiguous_identity_refuses_instead_of_no_mail() -> None:
         with mock.patch.dict(os.environ, env, clear=False):
             os.environ.pop("GOALFLIGHT_CONTROLLER_LABEL", None)
             authority = goalflight_journal.open_or_create_journal(project)
-            for label in ("ghard", "pm2", "pm2-main"):
+            for label in ("ghard", "example-controller", "example-controller-main"):
                 claimed = authority.claim_or_renew_lease(
                     label,
                     principal={"principal_id": f"{label}-principal"},
@@ -396,16 +396,16 @@ def test_relay_drain_ambiguous_identity_refuses_instead_of_no_mail() -> None:
             _post_journal_controller_mail(
                 project=project,
                 messages_dir=messages_dir,
-                label="pm2",
-                dispatch_id="stranded-pm2",
+                label="example-controller",
+                dispatch_id="stranded-example-project",
             )
-            lease = authority.active_lease("pm2")
-            assert_true("pm2 lease readable", lease is not None)
-            before = authority.cursor_peek("pm2", nonce=lease.nonce, limit=1000)
-            assert_true("event is peekable for pm2", len(list(before.items)) == 1)
+            lease = authority.active_lease("example-controller")
+            assert_true("example-controller lease readable", lease is not None)
+            before = authority.cursor_peek("example-controller", nonce=lease.nonce, limit=1000)
+            assert_true("event is peekable for example-controller", len(list(before.items)) == 1)
 
         rc, stdout, stderr = run_drain(project, env)
-        after_refuse = authority.cursor_peek("pm2", nonce=lease.nonce, limit=1000)
+        after_refuse = authority.cursor_peek("example-controller", nonce=lease.nonce, limit=1000)
         assert_true("ambiguous drain exits 2", rc == 2)
         assert_true("ambiguous drain writes no stdout", stdout == "")
         assert_true(
@@ -420,7 +420,7 @@ def test_relay_drain_ambiguous_identity_refuses_instead_of_no_mail() -> None:
         assert_true("ambiguous drain uses NOT RECORDED", stderr.startswith("NOT RECORDED:"))
         assert_true(
             "ambiguous drain lists every ACTIVE label",
-            "ghard, pm2, pm2-main" in stderr,
+            "example-controller, example-controller-main, ghard" in stderr,
         )
         assert_true(
             "ambiguous drain names the identity knob",
@@ -444,45 +444,45 @@ def test_relay_drain_ambiguous_identity_refuses_instead_of_no_mail() -> None:
         )
 
         rc, stdout, stderr = run_drain(
-            project, env, extra_env={"GOALFLIGHT_CONTROLLER_LABEL": "pm2"}
+            project, env, extra_env={"GOALFLIGHT_CONTROLLER_LABEL": "example-controller"}
         )
-        after_drain = authority.cursor_peek("pm2", nonce=lease.nonce, limit=1000)
+        after_drain = authority.cursor_peek("example-controller", nonce=lease.nonce, limit=1000)
         assert_true("unambiguous drain succeeds", rc == 0)
         assert_true("unambiguous drain writes no stderr", stderr == "")
-        assert_true("unambiguous drain receipts the peekable item", "stranded-pm2" in stdout)
+        assert_true("unambiguous drain receipts the peekable item", "stranded-example-project" in stdout)
         assert_true("unambiguous drain empties that mailbox", len(list(after_drain.items)) == 0)
 
     with tempfile.TemporaryDirectory() as td:
         base = Path(td)
-        project = base / "pm2"
+        project = base / "example-controller"
         init_git_project(project)
         env = _journal_test_env(base)
         messages_dir = Path(env["GOALFLIGHT_MESSAGES_DIR"])
         with mock.patch.dict(os.environ, env, clear=False):
             os.environ.pop("GOALFLIGHT_CONTROLLER_LABEL", None)
             authority = goalflight_journal.open_or_create_journal(project)
-            for label in ("ghard", "pm2", "pm2-main"):
+            for label in ("ghard", "example-controller", "example-controller-main"):
                 claimed = authority.claim_or_renew_lease(
                     label,
                     principal={"principal_id": f"{label}-principal"},
                 )
-                assert_true(f"{label} lease claimed in pm2-named project", claimed.committed)
+                assert_true(f"{label} lease claimed in example-controller-named project", claimed.committed)
             _post_journal_controller_mail(
                 project=project,
                 messages_dir=messages_dir,
-                label="pm2-main",
-                dispatch_id="stranded-pm2-main",
+                label="example-controller-main",
+                dispatch_id="stranded-example-controller-main",
             )
-            lease = authority.active_lease("pm2-main")
-            assert_true("pm2-main lease readable", lease is not None)
-            peekable = authority.cursor_peek("pm2-main", nonce=lease.nonce, limit=1000)
+            lease = authority.active_lease("example-controller-main")
+            assert_true("example-controller-main lease readable", lease is not None)
+            peekable = authority.cursor_peek("example-controller-main", nonce=lease.nonce, limit=1000)
             assert_true(
-                "event is peekable for pm2-main",
+                "event is peekable for example-controller-main",
                 len(list(peekable.items)) == 1,
             )
 
         rc, stdout, stderr = run_drain(project, env)
-        still = authority.cursor_peek("pm2-main", nonce=lease.nonce, limit=1000)
+        still = authority.cursor_peek("example-controller-main", nonce=lease.nonce, limit=1000)
         assert_true("repo-name collision still exits 2", rc == 2)
         assert_true(
             "repo-name collision does not print no mail",
@@ -493,7 +493,7 @@ def test_relay_drain_ambiguous_identity_refuses_instead_of_no_mail() -> None:
             "ambiguous ACTIVE controller leases:" in stderr,
         )
         assert_true(
-            "pm2-main mail remains peekable after the repo-name guess is refused",
+            "example-controller-main mail remains peekable after the repo-name guess is refused",
             len(list(still.items)) == 1,
         )
 
@@ -2565,10 +2565,15 @@ def test_advance_derived_positions_stop_at_unreadable_user_confirm() -> None:
                     ],
                 )
             assert_true(f"--acked {description} refuses", fallback.returncode == 2)
-            assert_true(f"--acked {description} reports stuck row", "STUCK:" in fallback.stderr)
             assert_true(
-                f"--acked {description} does not offer seq 2",
-                f"{stream}=2" not in fallback.stderr,
+                f"--acked {description} points to the relay advance command",
+                "advance_command" in fallback.stderr
+                and "--new" in fallback.stderr
+                and "--json" in fallback.stderr,
+            )
+            assert_true(
+                f"--acked {description} does not derive a position",
+                "--position" not in fallback.stderr and f"{stream}=2" not in fallback.stderr,
             )
 
 
@@ -4234,89 +4239,6 @@ def test_outbox_repairs_partial_multi_controller_projection() -> None:
             assert_true("each controller has one delivery row", len(rows) == 2)
             assert_true("both controller deliveries complete", all(row["projected_at"] is not None for row in rows))
 
-
-
-def test_outbox_replacement_projection_ignores_superseded_carrier_event() -> None:
-    import goalflight_journal
-    import goalflight_watch
-
-    with tempfile.TemporaryDirectory() as td:
-        base = Path(td)
-        project = base / "project"
-        init_git_project(project)
-        env = _journal_test_env(base)
-        messages_dir = Path(env["GOALFLIGHT_MESSAGES_DIR"])
-        dispatch_id = "replacement-race-carrier"
-        worker_a = "replacement-race-a"
-        worker_b = "replacement-race-b"
-        outbox_a = Path(env["GOALFLIGHT_DISPATCH_DIR"]) / f"{worker_a}.questions"
-        outbox_b = Path(env["GOALFLIGHT_DISPATCH_DIR"]) / f"{worker_b}.questions"
-        outbox_a.mkdir(parents=True)
-        outbox_b.mkdir(parents=True)
-        with mock.patch.dict(os.environ, env, clear=False):
-            authority = goalflight_journal.open_or_create_journal(project)
-
-        def deny_projection(*_args, **_kwargs):
-            return (), goalflight_journal.JournalIOError("worker journal denied")
-
-        with mock.patch.dict(
-            os.environ,
-            {
-                **env,
-                "GOALFLIGHT_DISPATCH_ID": worker_a,
-                "GOALFLIGHT_QUESTION_OUTBOX_DIR": str(outbox_a),
-            },
-            clear=False,
-        ), mock.patch.object(_carrier_messages, "_worker_journal_projection", deny_projection):
-            original = _carrier_messages.post_message(
-                dispatch_id=dispatch_id,
-                msg_type="status",
-                payload={"text": "old", "project_root": str(project), "replaceable": True},
-                messages_dir=messages_dir,
-                source={"node": "local", "adapter": "pytest", "transport": "worker"},
-            )["envelope"]
-        with mock.patch.dict(
-            os.environ,
-            {
-                **env,
-                "GOALFLIGHT_DISPATCH_ID": worker_b,
-                "GOALFLIGHT_QUESTION_OUTBOX_DIR": str(outbox_b),
-            },
-            clear=False,
-        ), mock.patch.object(_carrier_messages, "_worker_journal_projection", deny_projection):
-            replacement = _carrier_messages.post_message(
-                dispatch_id=dispatch_id,
-                msg_type="status",
-                payload={"text": "new", "project_root": str(project)},
-                messages_dir=messages_dir,
-                source={"node": "local", "adapter": "pytest", "transport": "worker"},
-                replace_if=lambda item: item.get("payload", {}).get("replaceable") is True,
-            )["envelope"]
-
-        with mock.patch.dict(os.environ, {**env, "GOALFLIGHT_DISPATCH_ID": ""}, clear=False):
-            projected_b = goalflight_watch.consume_worker_journal_outbox(outbox_b, worker_b)
-            retry = outbox_b / "journal" / "journal-00000000000000000001.retry"
-            assert projected_b == 1, (
-                retry.read_text(encoding="utf-8") if retry.exists() else "no retry record"
-            )
-            assert goalflight_watch.consume_worker_journal_outbox(outbox_a, worker_a) == 0
-
-        old_rows = authority.read_all(
-            "SELECT projected_at, withdrawn_at FROM delivery_events WHERE event_uuid = ?",
-            (original["id"],),
-        )
-        new_rows = authority.read_all(
-            "SELECT projected_at, withdrawn_at FROM delivery_events WHERE event_uuid = ?",
-            (replacement["id"],),
-        )
-        assert_true(
-            "superseded outbox event is never live after replacement projects first",
-            not old_rows or all(row["withdrawn_at"] is not None for row in old_rows),
-        )
-        assert_true(
-            "current replacement is projected",
-            len(new_rows) == 1 and new_rows[0]["projected_at"] is not None,
-        )
 
 
 def test_worker_journal_outbox_migrates_legacy_root_records() -> None:

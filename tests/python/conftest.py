@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import re
+import shlex
 import shutil
+import subprocess
+import time
+import warnings
 from pathlib import Path
 
 import pytest
@@ -15,6 +21,10 @@ from support import capture_dispatch_sandbox_posture, has_main_driver
 TEST_DIR = Path(__file__).resolve().parent
 DRIVER_NAME = "test_script_style_modules.py"
 ISOLATED_TEST_FILE_ENV = "GOALFLIGHT_ISOLATED_TEST_FILE"
+_GOALFLIGHT_LABEL_PREFIX = "com.goalflight."
+_launchctl_run = subprocess.run
+_launchd_observation_status: bool | None = None
+_launchd_unavailable_warning_emitted = False
 
 
 ISOLATED_TEST_MODULES = tuple(
@@ -45,6 +55,307 @@ def pytest_configure(config: pytest.Config) -> None:
         "live_machine_state: do not isolate GOALFLIGHT_* machine paths "
         "(the test's subject is the live default)",
     )
+
+
+def _launchd_jobs() -> dict[str, int | None] | None:
+    """Return project launchd labels, or None when this process cannot observe launchd."""
+    global _launchd_observation_status
+    if _launchd_observation_status is True:
+        return None
+
+    deadline = time.monotonic() + 60
+    empty_denials = 0
+    while True:
+        try:
+            listed = _launchctl_run(
+                ["launchctl", "list"], capture_output=True, text=True,
+            )
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM, errno.ENOENT):
+                if _launchd_observation_status is False:
+                    raise AssertionError(
+                        "launchctl list failed after being observed; cannot verify leak state"
+                    ) from exc
+                _launchd_observation_status = True
+                return None
+            listed = None
+            empty_denials = 0
+        if listed is not None and listed.returncode == 0:
+            _launchd_observation_status = False
+            jobs = {}
+            for line in listed.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) < 3:
+                    parts = line.split()
+                if len(parts) < 3:
+                    continue
+                label = parts[-1]
+                if not label.startswith(_GOALFLIGHT_LABEL_PREFIX):
+                    continue
+                jobs[label] = int(parts[0]) if parts[0].isdigit() else None
+            return jobs
+
+        if listed is not None:
+            output = f"{listed.stdout or ''}\n{listed.stderr or ''}".lower()
+            denied = any(phrase in output for phrase in (
+                "operation not permitted", "permission denied", "not authorized",
+                "not privileged", "not allowed", "sandbox",
+            ))
+            empty_sandbox_denial = (
+                listed.returncode == 1
+                and not (listed.stdout or "").strip()
+                and not (listed.stderr or "").strip()
+            )
+            # The sandbox can report rc=1 with empty streams transiently. Require
+            # two adjacent failures before caching that launchd is unobservable.
+            if empty_sandbox_denial and _launchd_observation_status is None:
+                empty_denials += 1
+                if empty_denials >= 2:
+                    _launchd_observation_status = True
+                    return None
+            else:
+                empty_denials = 0
+            if denied:
+                if _launchd_observation_status is False:
+                    raise AssertionError(
+                        "launchctl list failed after being observed; cannot verify leak state"
+                    )
+                _launchd_observation_status = True
+                return None
+        if time.monotonic() >= deadline:
+            if _launchd_observation_status is False:
+                raise AssertionError(
+                    "launchctl list failed after being observed; cannot verify leak state"
+                )
+            _launchd_observation_status = True
+            return None
+        time.sleep(0.05)
+
+
+def _launchd_job_paths(label: str) -> tuple[Path, ...] | None:
+    """Read a job's program and arguments from launchctl print."""
+    for domain in (f"gui/{os.getuid()}", f"user/{os.getuid()}"):
+        try:
+            printed = _launchctl_run(
+                ["launchctl", "print", f"{domain}/{label}"],
+                capture_output=True, text=True, timeout=3,
+            )
+        except OSError:
+            continue
+        if printed.returncode != 0:
+            continue
+        paths = []
+        in_arguments = False
+        for line in printed.stdout.splitlines():
+            stripped = line.strip()
+            key, separator, value = stripped.partition("=")
+            if separator and key.strip() == "program":
+                values = shlex.split(value.strip())
+                paths.extend(Path(item) for item in values if Path(item).is_absolute())
+                continue
+            if separator and key.strip() == "arguments":
+                in_arguments = True
+                value = value.partition("{")[2]
+            elif in_arguments:
+                value = value if separator and key.strip().isdigit() else stripped
+            else:
+                continue
+            if in_arguments:
+                if "}" in value:
+                    value, _, _ = value.partition("}")
+                    in_arguments = False
+                for item in shlex.split(value.strip().rstrip(",")):
+                    if Path(item).is_absolute():
+                        paths.append(Path(item))
+        return tuple(paths)
+    return None
+
+
+def _session_temp_roots(config: pytest.Config) -> tuple[Path, ...]:
+    factory = getattr(config, "_tmp_path_factory", None)
+    if factory is None:
+        return ()
+    try:
+        root = factory.getbasetemp().resolve()
+    except (OSError, ValueError):
+        return ()
+    registered = getattr(config, "_remote_ci_managed_roots", set())
+    return tuple(dict.fromkeys((root, *(Path(item) for item in registered))))
+
+
+def _path_is_in_session_temp(path: Path, roots: tuple[Path, ...]) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path.absolute()
+    return any(resolved.is_relative_to(root) for root in roots)
+
+
+def _remove_new_temp_jobs(before, after, roots: tuple[Path, ...]):
+    """Remove only newly listed jobs with a program or argument under pytest's temp root."""
+    import goalflight_remote_ci_node as node
+
+    removed = []
+    unclassified = []
+    still_present = []
+    for label in sorted(after.keys() - before.keys()):
+        paths = _launchd_job_paths(label)
+        if paths is None or not paths:
+            current = _launchd_jobs()
+            if current is not None and label not in current:
+                continue
+            unclassified.append(label)
+            continue
+        if not any(_path_is_in_session_temp(path, roots) for path in paths):
+            continue
+        if node._remove_job(label):
+            removed.append(label)
+        else:
+            still_present.append(label)
+    return removed, unclassified, still_present
+
+
+def _remove_dead_capability_probes(jobs) -> None:
+    """Remove only orphan probes with a dead embedded PID and exact argv."""
+    import goalflight_remote_ci_node as node
+
+    pattern = re.compile(r"com\.goalflight\.capability-probe\.(\d+)\.[0-9a-fA-F]+\Z")
+    for label in jobs:
+        match = pattern.fullmatch(label)
+        if match is None:
+            continue
+        pid = int(match.group(1))
+        try:
+            os.kill(pid, 0)
+        except OSError as exc:
+            if exc.errno != errno.ESRCH:
+                continue
+        except OverflowError:
+            continue
+        else:
+            continue
+        arguments = _launchd_job_arguments(label)
+        if arguments == ("/usr/bin/true",):
+            node._remove_job(label)
+
+
+def _launchd_job_arguments(label: str) -> tuple[str, ...] | None:
+    """Read the exact argument vector from launchctl print."""
+    for domain in (f"gui/{os.getuid()}", f"user/{os.getuid()}"):
+        try:
+            printed = _launchctl_run(
+                ["launchctl", "print", f"{domain}/{label}"],
+                capture_output=True, text=True, timeout=3,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if printed.returncode != 0:
+            continue
+        arguments = []
+        in_arguments = False
+        for line in printed.stdout.splitlines():
+            stripped = line.strip()
+            if not in_arguments:
+                key, separator, value = stripped.partition("=")
+                if not separator or key.strip() != "arguments":
+                    continue
+                in_arguments = True
+                values = value.partition("{")[2]
+            else:
+                values = stripped
+            closed = "}" in values
+            values = values.partition("}")[0]
+            key, separator, value = values.strip().partition("=")
+            if separator and key.strip().isdigit():
+                values = value
+            try:
+                arguments.extend(shlex.split(values.strip().rstrip(",")))
+            except ValueError:
+                return None
+            if closed:
+                return tuple(arguments)
+        return None
+    return None
+
+
+def _warn_launchd_guard_unavailable() -> None:
+    global _launchd_unavailable_warning_emitted
+    if _launchd_unavailable_warning_emitted:
+        return
+    _launchd_unavailable_warning_emitted = True
+    warnings.warn(
+        "launchd leak assertion skipped: launchctl list is not observable in this session",
+        pytest.PytestWarning,
+        stacklevel=2,
+    )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def launchd_session_guard(request: pytest.FixtureRequest):
+    """Snapshot project labels and sweep test-temp jobs left by unguarded tests."""
+    before = _launchd_jobs()
+    if before is not None:
+        _remove_dead_capability_probes(before)
+        before = _launchd_jobs()
+    roots = _session_temp_roots(request.config)
+    state = {"jobs": before, "roots": roots}
+    yield state
+    if before is None:
+        return
+    after = _launchd_jobs()
+    if after is None:
+        _warn_launchd_guard_unavailable()
+        return
+    roots = _session_temp_roots(request.config)
+    removed, unclassified, still_present = _remove_new_temp_jobs(before, after, roots)
+    if unclassified or still_present:
+        pytest.fail(
+            "pytest session left launchd labels unverified or still present: "
+            f"unverified={unclassified} still_present={still_present} removed={removed}",
+            pytrace=False,
+        )
+
+
+@pytest.fixture(autouse=True)
+def launchd_temp_job_guard(
+    request: pytest.FixtureRequest,
+    launchd_session_guard,
+):
+    """Remove and fail on new project jobs whose program or wrapper uses pytest temp."""
+    explicit_fixtures = {
+        fixture_name
+        for marker in getattr(request.node, "iter_markers", lambda *_args: ())("usefixtures")
+        for fixture_name in marker.args
+    }
+    if (
+        "no_leftover_remote_ci_job" not in getattr(request, "fixturenames", ())
+        and "launchd_temp_job_guard" not in explicit_fixtures
+    ):
+        yield
+        return
+    session_before = launchd_session_guard["jobs"]
+    if session_before is None:
+        _warn_launchd_guard_unavailable()
+        yield
+        return
+    before = _launchd_jobs()
+    if before is None:
+        _warn_launchd_guard_unavailable()
+        yield
+        return
+    yield
+    after = _launchd_jobs()
+    if after is None:
+        _warn_launchd_guard_unavailable()
+        return
+    roots = _session_temp_roots(request.config)
+    protected = dict.fromkeys((*session_before, *before))
+    removed, unclassified, still_present = _remove_new_temp_jobs(protected, after, roots)
+    if removed or unclassified or still_present:
+        raise AssertionError(
+            f"{request.node.nodeid} leaked launchd jobs under pytest temp roots: "
+            f"removed={removed} unverified={unclassified} still_present={still_present}"
+        )
 
 
 @pytest.fixture(autouse=True)

@@ -12,8 +12,10 @@ from pathlib import Path
 
 root = Path(sys.argv[1])
 sys.path.insert(0, str(root / "scripts"))
+sys.path.insert(0, str(root / "tests" / "bash"))
 
 import goalflight_gate
+from ci_gate_honesty_fragments import read_required_fragments
 
 expected_default = (root / "tests" / "run.sh").resolve()
 actual_default = Path(goalflight_gate.DEFAULT_CMD[0]).resolve()
@@ -23,20 +25,11 @@ if goalflight_gate.DEFAULT_CMD != [str(expected_default)] or actual_default != e
     )
 
 runner_text = (root / "tests" / "run.sh").read_text(encoding="utf-8")
-required_fragments = (
-    "python3 tests/run_python.py",
-    "find tests/python -type f -name 'test_*.py'",
-    "$skip skipped",
-    "skill_structure_collected",
-    "-u GOALFLIGHT_ISOLATED_TEST_FILE",
-    'GOALFLIGHT_MESSAGES_DIR="$_GF_MESSAGES_BASE"',
-    'GOALFLIGHT_JOURNAL_DIR="$_GF_JOURNAL_BASE"',
-    'GOAL_FLIGHT_PIDFILE_DIR="$_GF_PIDFILE_BASE"',
-    'GOALFLIGHT_PIDFILE_DIR="$_GF_PIDFILE_BASE"',
-    'XDG_STATE_HOME="$_GF_XDG_BASE"',
-    "project-<10-hex>",
-    "passed files had case-level skips",
-)
+fragment_file = root / "tests" / "bash" / "ci-gate-honesty-runner-fragments.txt"
+try:
+    required_fragments = read_required_fragments(fragment_file)
+except ValueError as exc:
+    raise SystemExit(str(exc)) from exc
 for fragment in required_fragments:
     if fragment not in runner_text:
         raise SystemExit(f"tests/run.sh lost honest coverage/reporting fragment: {fragment}")

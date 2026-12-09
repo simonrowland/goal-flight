@@ -303,6 +303,326 @@ def test_finish_ledger_refuses_to_terminalize_stall_candidate() -> None:
     assert result is None
 
 
+def test_missing_record_terminal_routes_only_to_launching_controller(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    for key, value in _isolate_env(tmp_path).items():
+        monkeypatch.setenv(key, value)
+
+    authority = watch.goalflight_journal.open_or_create_journal(project)
+    owners = {}
+    for label in ("controller-a", "controller-b"):
+        claim = authority.claim_or_renew_lease(
+            label, principal={"principal_id": label}
+        )
+        assert claim.committed and claim.value is not None
+        owners[label] = claim.value
+    retired = authority.release_lease(
+        "controller-a",
+        nonce=owners["controller-a"].nonce,
+        reason="test_takeover",
+    )
+    assert retired.committed
+
+    monkeypatch.setenv("GOALFLIGHT_CONTROLLER_LABEL", "controller-b")
+    monkeypatch.setenv(
+        "GOALFLIGHT_CONTROLLER_LEASE_NONCE", owners["controller-b"].nonce
+    )
+    monkeypatch.setattr(
+        watch,
+        "_release_terminal_canonical_occupancy_registration",
+        lambda *_args, **_kwargs: None,
+    )
+    dispatch_id = "watch-missing-record-owner-route"
+    result = watch._finish_existing_ledger(
+        dispatch_id,
+        "failed",
+        "worker exited",
+        worker_still_alive=False,
+        agent="codex",
+        dispatch_record={
+            "dispatch_id": dispatch_id,
+            "project_root": str(project),
+            "controller_label": "controller-a",
+            "controller_session_id": owners["controller-a"].nonce,
+        },
+    )
+
+    assert result is None
+    authority.project_terminal_outbox(
+        messages_dir=Path(os.environ["GOALFLIGHT_MESSAGES_DIR"])
+    )
+    deliveries = authority.read_all(
+        """SELECT recipient_label, event_type FROM delivery_events
+           WHERE stream_id = ? AND withdrawn_at IS NULL""",
+        (dispatch_id,),
+    )
+    assert [
+        (str(row["recipient_label"]), str(row["event_type"]))
+        for row in deliveries
+    ] == [("controller-a", "blocked")]
+    attempt_owner = authority.read_all(
+        "SELECT owner_controller_label FROM dispatch_attempts WHERE dispatch_id = ?",
+        (dispatch_id,),
+    )
+    assert [str(row["owner_controller_label"]) for row in attempt_owner] == [
+        "controller-a"
+    ]
+
+
+def test_missing_record_rejects_unrelated_ambient_owner_and_records_attention(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    for key, value in _isolate_env(tmp_path).items():
+        monkeypatch.setenv(key, value)
+    authority = watch.goalflight_journal.open_or_create_journal(project)
+    claim = authority.claim_or_renew_lease(
+        "controller-b", principal={"principal_id": "controller-b"}
+    )
+    assert claim.committed and claim.value is not None
+    monkeypatch.setenv("GOALFLIGHT_CONTROLLER_LABEL", "controller-b")
+    monkeypatch.setenv("GOALFLIGHT_CONTROLLER_LEASE_NONCE", claim.value.nonce)
+
+    unowned_dispatch_id = "watch-missing-record-no-owner"
+    refused = watch._finish_existing_ledger(
+        unowned_dispatch_id,
+        "failed",
+        "worker exited",
+        worker_still_alive=False,
+        agent="codex",
+        dispatch_record={
+            "dispatch_id": unowned_dispatch_id,
+            "project_root": str(project),
+        },
+    )
+
+    assert refused is not None
+    assert refused["type"] == "TerminalCommitRefused"
+    assert authority.read_all(
+        "SELECT dispatch_id FROM dispatch_attempts WHERE dispatch_id = ?",
+        (unowned_dispatch_id,),
+    ) == []
+    assert authority.read_all(
+        "SELECT event_uuid FROM delivery_events WHERE stream_id = ?",
+        (unowned_dispatch_id,),
+    ) == []
+    attention = [
+        item
+        for item in authority.attention_items()
+        if item["item_type"] == "terminal_owner_unavailable"
+        and json.loads(str(item["payload_json"])).get("dispatch_id")
+        == unowned_dispatch_id
+    ]
+    assert len(attention) == 1
+    attention_payload = json.loads(str(attention[0]["payload_json"]))
+    assert attention_payload["state"] == "failed"
+    assert attention_payload["terminal_state"] == "error"
+    assert attention_payload["source"] == "watcher"
+    attention_deliveries = authority.read_all(
+        """SELECT recipient_label FROM delivery_events
+           WHERE stream_id = 'attention' AND event_uuid = ?
+             AND withdrawn_at IS NULL""",
+        (str(attention_payload["item_id"]),),
+    )
+    assert [str(row["recipient_label"]) for row in attention_deliveries] == ["*"]
+
+
+def test_unowned_attempt_refusal_attention_routes_to_recorded_owner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    for key, value in _isolate_env(tmp_path).items():
+        monkeypatch.setenv(key, value)
+    authority = watch.goalflight_journal.open_or_create_journal(project)
+    owners = {}
+    for label in ("controller-a", "controller-b"):
+        claim = authority.claim_or_renew_lease(
+            label, principal={"principal_id": label}
+        )
+        assert claim.committed and claim.value is not None
+        owners[label] = claim.value
+    retired = authority.release_lease(
+        "controller-a",
+        nonce=owners["controller-a"].nonce,
+        reason="test_takeover",
+    )
+    assert retired.committed
+    monkeypatch.setenv("GOALFLIGHT_CONTROLLER_LABEL", "controller-b")
+    monkeypatch.setenv(
+        "GOALFLIGHT_CONTROLLER_LEASE_NONCE", owners["controller-b"].nonce
+    )
+
+    dispatch_id = "watch-owner-gap-attention-owner"
+    prepared = authority.prepare_attempt(dispatch_id)
+    assert prepared.committed
+    refused = watch._finish_existing_ledger(
+        dispatch_id,
+        "failed",
+        "worker exited",
+        worker_still_alive=False,
+        agent="codex",
+        dispatch_record={
+            "dispatch_id": dispatch_id,
+            "project_root": str(project),
+            "controller_label": "controller-a",
+            "controller_session_id": owners["controller-a"].nonce,
+        },
+    )
+
+    assert refused is not None
+    assert refused["type"] == "TerminalCommitRefused"
+    attention = [
+        item
+        for item in authority.attention_items()
+        if item["item_type"] == "terminal_owner_unavailable"
+        and json.loads(str(item["payload_json"])).get("dispatch_id") == dispatch_id
+    ]
+    assert len(attention) == 1
+    attention_payload = json.loads(str(attention[0]["payload_json"]))
+    attention_deliveries = authority.read_all(
+        """SELECT recipient_label FROM delivery_events
+           WHERE stream_id = 'attention' AND event_uuid = ?
+             AND withdrawn_at IS NULL""",
+        (str(attention_payload["item_id"]),),
+    )
+    assert [str(row["recipient_label"]) for row in attention_deliveries] == [
+        "controller-a"
+    ]
+
+
+def _finish_grok_quota(tmp_path: Path, monkeypatch, *, cleanup=None):
+    import grok_seats
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    record_path = tmp_path / "dispatch.json"
+    record_path.write_text(
+        json.dumps(
+            {
+                "dispatch_id": "grok-quota-test",
+                "project_root": str(root),
+                "worker_cwd": str(root),
+                "engine": "grok",
+                "agent": "grok-code",
+                "effective_account": "seat-a",
+                "state": "quota_exhausted",
+            }
+        ),
+        encoding="utf-8",
+    )
+    marked: list[str] = []
+    monkeypatch.setattr(
+        grok_seats,
+        "_optional_mark_exhausted",
+        lambda: lambda seat: marked.append(seat),
+    )
+    monkeypatch.setattr(
+        watch.goalflight_ledger,
+        "record_path",
+        lambda _dispatch_id, create=False: record_path,
+    )
+    monkeypatch.setattr(watch.goalflight_ledger, "cmd_finish", lambda _args: 0)
+    if cleanup is not None:
+        monkeypatch.setattr(
+            watch, "_release_terminal_canonical_occupancy_registration", cleanup
+        )
+    return marked
+
+
+def test_watcher_quota_exhausted_marks_grok_account(tmp_path: Path, monkeypatch) -> None:
+    marked = _finish_grok_quota(tmp_path, monkeypatch, cleanup=lambda *_a, **_k: None)
+
+    result = watch._finish_existing_ledger(
+        "grok-quota-test", "quota_exhausted", "billing limit", worker_still_alive=False
+    )
+
+    assert result is None
+    assert marked == ["seat-a"]
+
+
+def test_canonical_cleanup_failure_does_not_hide_grok_quota_mark(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import goalflight_worktree_pool
+
+    marked = _finish_grok_quota(tmp_path, monkeypatch)
+    common = tmp_path / "repo" / ".git"
+    monkeypatch.setattr(watch.goalflight_ledger, "read_record", lambda _id: json.loads(
+        (tmp_path / "dispatch.json").read_text(encoding="utf-8")
+    ))
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "_canonical_lock_dispatch_is_terminal",
+        lambda _record: True,
+    )
+    monkeypatch.setattr(goalflight_worktree_pool, "_git_common_dir", lambda _root: common)
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "worktree_path_lock_path",
+        lambda _root: common / "goalflight-worktree.lock",
+    )
+
+    def cleanup_bug(_root, _lock):
+        raise NameError("cleanup bug")
+
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "drop_one_stale_worktree_item", cleanup_bug
+    )
+
+    result = watch._finish_existing_ledger(
+        "grok-quota-test", "quota_exhausted", "billing limit", worker_still_alive=False
+    )
+
+    assert result == {"type": "NameError", "message": "cleanup bug"}
+    assert marked == ["seat-a", "seat-a", "seat-a"]
+    assert "canonical occupancy release failed" in capsys.readouterr().err
+
+
+def test_canonical_cleanup_skip_is_reported(capsys) -> None:
+    watch._release_terminal_canonical_occupancy_registration(
+        "live-canonical-holder",
+        worker_still_alive=True,
+        dispatch_record=None,
+    )
+
+    assert "canonical occupancy release skipped" in capsys.readouterr().err
+
+
+def test_quota_note_failure_still_releases_canonical_registration(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import grok_seats
+
+    _finish_grok_quota(tmp_path, monkeypatch)
+    released = []
+
+    def fail_note(*_args, **_kwargs):
+        raise TypeError("bad quota record")
+
+    monkeypatch.setattr(grok_seats, "note_exhausted_if_proven", fail_note)
+    monkeypatch.setattr(
+        watch,
+        "_release_terminal_canonical_occupancy_registration",
+        lambda *args, **kwargs: released.append((args, kwargs)),
+    )
+
+    result = watch._finish_existing_ledger(
+        "grok-quota-test", "quota_exhausted", "billing limit", worker_still_alive=False
+    )
+
+    assert result is None
+    assert len(released) == 1
+    assert "grok-quota-test: TypeError" in capsys.readouterr().err
+
+
 def test_apply_wedge_does_not_kill_or_terminal_write() -> None:
     kills: list[tuple] = []
 
@@ -347,6 +667,27 @@ def _run_wedge_watcher(
     tail = tmp / "worker.tail"
     status = tmp / "watcher.status.json"
     env = _isolate_env(tmp)
+    with patch.dict(os.environ, env, clear=False):
+        if not watch.goalflight_ledger.record_path(
+            DISPATCH_ID, create=False
+        ).exists():
+            project_root = Path(
+                monkeypatch_argv[monkeypatch_argv.index("--project-root") + 1]
+            )
+            authority = watch.goalflight_journal.open_or_create_journal(
+                project_root
+            )
+            owner = authority.claim_or_renew_lease(
+                "watcher-test-controller",
+                principal={"principal_id": "watcher-test-controller"},
+            )
+            assert owner.committed and owner.value is not None
+            prepared = authority.prepare_attempt(
+                DISPATCH_ID,
+                owner_controller_label="watcher-test-controller",
+                owner_session_nonce=owner.value.nonce,
+            )
+            assert prepared.committed and prepared.value is not None
     payloads: list[dict] = []
     poll_sleeps = 0
     real_write_status = watch.write_status
@@ -621,6 +962,7 @@ def _write_dispatch_record(
         "schema": "goalflight.dispatch.v1",
         "dispatch_id": dispatch_id,
         "project_root": str(project_root),
+        "controller_label": "watcher-test-controller",
         "state": "running",
     }
     if worker_cwd is not None:

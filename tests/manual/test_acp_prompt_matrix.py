@@ -280,7 +280,7 @@ def main() -> int:
 
     if live_fleet and os.environ.get("GOALFLIGHT_LIVE_SSH") == "1":
         print("== fleet live (mac-studio) ==")
-        node = os.environ.get("GOALFLIGHT_FLEET_NODE", "mac-studio-256-1")
+        node = os.environ.get("GOALFLIGHT_FLEET_NODE", "studio-1.example")
         run_fleet_exec(node, SHORT_PROMPT, label=f"fleet/{node}/short", results=results)
         run_fleet_exec(node, LONG_PROMPT[:1500], label=f"fleet/{node}/long", results=results)
         run_fleet_exec(node, SENTINEL_PROMPT, label=f"fleet/{node}/sentinel", results=results)

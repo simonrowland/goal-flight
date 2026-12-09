@@ -27,6 +27,7 @@ import time
 import uuid
 
 import goalflight_compat
+import goalflight_checkout_guard
 import goalflight_compat as fcntl
 from goalflight_agent_limits import (
     AGENT_CAP_POOL,
@@ -1400,12 +1401,9 @@ def _lease_weight(lease: dict) -> float:
 def _account_cap(vendor: str, account: str, *, default: int | None = None) -> int:
     """Resolve the locally loaded account map, with legacy fallback."""
     vendor_key = cap_pool(normalize_agent(vendor))
-    configured = ACCOUNT_CAPS.get(vendor_key, {})
-    if account in configured:
-        return int(configured[account])
-    if "default" in configured:
-        return int(configured["default"])
-    return account_cap(vendor_key, account, default=default)
+    return account_cap(
+        vendor_key, account, default=default, configured_caps=ACCOUNT_CAPS
+    )
 
 
 def account_capacity_rows(
@@ -1868,6 +1866,17 @@ def cmd_acquire(args: argparse.Namespace) -> int:
         or "default"
     ).strip() or "default"
     model = getattr(args, "model", None)
+    pool = cap_pool(agent)
+    if account != "default" and _account_cap(pool, account) == 0:
+        print(json.dumps({
+            "decision": "wait",
+            "reason": "account_out_of_rotation",
+            "agent": agent,
+            "vendor": pool,
+            "account": account,
+            "account_cap": 0,
+        }, sort_keys=True))
+        return 2
     with StateLock():
         try:
             data = load_state()
@@ -1891,12 +1900,13 @@ def cmd_acquire(args: argparse.Namespace) -> int:
 
         leases = active_leases(data)
         max_total = args.max_total or prof["operating_cap"]
-        pool = cap_pool(agent)
         request_weight = model_weight(pool, model)
         legacy_agent_cap = DEFAULT_AGENT_CAPS.get(pool, DEFAULT_AGENT_CAPS.get(agent, 2))
         base_agent_cap = args.agent_cap or _account_cap(
             pool, account, default=legacy_agent_cap
         )
+        # Sample after lock admission: quota evidence published while we
+        # waited must participate in this decision.
         pressure = current_rate_pressure(args)
         agent_cap, adaptive_pressure = adaptive_agent_cap(agent, base_agent_cap, pressure)
         priority = (getattr(args, "priority", None) or "normal").strip().lower()
@@ -1948,7 +1958,11 @@ def cmd_acquire(args: argparse.Namespace) -> int:
             print(json.dumps(payload, sort_keys=True))
             return 2
         if account_active_weight + request_weight > lane_agent_cap:
-            configured_account = account in ACCOUNT_CAPS.get(pool, {})
+            configured_account = (
+                account != "default"
+                and _account_cap(pool, account)
+                != _account_cap(pool, "default")
+            )
             reason = "adaptive_rate_pressure" if adaptive_pressure else (
                 "account_worker_cap"
                 if account != "default" or configured_account
@@ -2370,9 +2384,14 @@ def cmd_status(args: argparse.Namespace) -> int:
     if by_account:
         print("accounts:")
         for key, row in by_account.items():
+            cap_text = (
+                "cap=0 (out of rotation)"
+                if row.get("base_cap") == 0
+                else f"cap={row['cap']}"
+            )
             print(
                 f"- {key} active={row['active']} weight={row['active_weight']} "
-                f"cap={row['cap']} remaining={row['remaining']}"
+                f"{cap_text} remaining={row['remaining']}"
             )
     unknown_ids = {row.get("lease_id") for row in unknown_claimant}
     for lease in payload["active"]:
@@ -2486,6 +2505,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    goalflight_checkout_guard.warn_if_dev_checkout(
+        checkout_root=Path(__file__).resolve().parent.parent
+    )
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

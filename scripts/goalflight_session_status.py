@@ -1026,12 +1026,26 @@ def claim_session(
         takeover=takeover,
         returning_self=returning_self,
     )
-    if (same_principal or returning_self) and incumbent is not None and not takeover:
+    renewing_incumbent = bool(
+        (same_principal or returning_self) and incumbent is not None and not takeover
+    )
+    if renewing_incumbent:
+        assert incumbent is not None
         candidate_nonce = incumbent.nonce
     elif session_id and (incumbent is None or session_id != incumbent.nonce):
         candidate_nonce = session_id
     else:
         candidate_nonce = uuid.uuid4().hex
+    if hold_lock and not renewing_incumbent and candidate_nonce == session_id:
+        # The lock holder must use the nonce the journal will commit. Rotate a
+        # session id that already belongs to an ended generation before locking.
+        used_nonce = authority.read_all(
+            """SELECT 1 FROM controller_leases
+               WHERE project_root = ? AND label = ? AND nonce = ?""",
+            (str(authority.project_root), resolved_label, candidate_nonce),
+        )
+        if used_nonce:
+            candidate_nonce = uuid.uuid4().hex
     holder: subprocess.Popen[str] | None = None
     needs_holder = bool(
         hold_lock
@@ -1349,6 +1363,13 @@ def claim_controller_startup(
                 "reason": "controller_label_conflict",
                 "conflicting_beacons": live["conflicting_beacons"],
             }
+        try:
+            import goalflight_worktree_pool
+            goalflight_journal.Journal(project_root).terminalize_boot_orphaned_attempts(
+                lock_identities=goalflight_worktree_pool.boot_orphaned_lock_identities(project_root)
+            )
+        except Exception as exc:
+            print(f"goalflight_session_status: orphan scan deferred ({type(exc).__name__})", file=sys.stderr)
         result = {"claimed": True, "session": record}
         if effective_label != resolved_label:
             result["adopted_label"] = effective_label

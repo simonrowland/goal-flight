@@ -123,11 +123,12 @@ Compose every judgment-bearing grok-executor Task prompt in this order:
 
 1. Open with `protocols/subagent-preamble.md` verbatim. Fill only
    repository path + north star. Repository path is the Mac checkout,
-   e.g. `/Users/simonrowland/Repos/<project>`.
+   e.g. `$HOME/Repos/<project>`; resolve `$HOME` on the user's registered
+   computer before passing absolute paths to tools.
 2. Immediately after the preamble, the grok-bot-only pin: executors
    default to the Grok Bot computer, **not** the user's Mac. Name
    `machineId` / "the user's registered computer" and absolute paths
-   under `/Users/simonrowland/Repos/...`. Every Read and Shell —
+   under the user's `$HOME/Repos/...`. Every Read and Shell —
    including the preamble's AGENTS.md / ORIENTATION.md reads — uses
    `machineId`. Do not clone the repo onto the box.
 3. Always pointer to `docs-private/rag/ORIENTATION.md` when present
@@ -385,7 +386,7 @@ or to tell another session to check mail.
 ## Mail RPC
 
 When the Grok controller cannot run Mac local-exec `listen`, peek and post
-through `scripts/goalflight_mail_rpc.py` on the journal host (Tailscale or
+through `scripts/goalflight_mail_rpc.py` on the journal host (VPN or
 loopback). The journal remains the store. The webhook above is still only a
 nudge: it does not carry mail bodies.
 

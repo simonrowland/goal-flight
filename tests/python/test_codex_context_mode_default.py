@@ -52,6 +52,10 @@ def test_codex_exec_disables_context_mode_by_default() -> None:
     with env("GOALFLIGHT_CODEX_CONTEXT_MODE", None):
         argv, _ = D.build_worker(_codex_args(), None, [])
     assert_true("disable override present by default", _DISABLE in argv)
+    assert_true(
+        "grok wait timeout absent from codex",
+        "--background-wait-timeout" not in argv,
+    )
     # poison: it must be a codex -c override pair
     idx = argv.index(_DISABLE)
     assert_true("override is a -c pair", argv[idx - 1] == "-c")

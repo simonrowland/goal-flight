@@ -269,3 +269,53 @@ def test_v17_status_sidecar_remains_a_compatible_change_view() -> None:
     assert not watch._status_payload_changed(legacy, next_poll)
     assert next_poll["schema"] == legacy["schema"]
     assert next_poll["worker_identity"] == legacy["worker_identity"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="libproc is macOS only")
+@pytest.mark.parametrize("failure", ["fd_list", "vnode"])
+def test_unreadable_native_open_files_query_only_failed_pid(tmp_path, monkeypatch, failure):
+    pid = os.getpid()
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text("{}\n")
+    class Function:
+        def __init__(self, function): self.function = function
+        def __call__(self, *args): return self.function(*args)
+    def info(_pid, flavor, arg, buffer, size):
+        if failure == "fd_list":
+            ctypes.set_errno(1)
+            return 0
+        words = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_uint32))
+        words[0], words[1] = 7, 1
+        return 8
+    def fdinfo(*args):
+        ctypes.set_errno(1)
+        return 0
+    fake = type("Libproc", (), {})()
+    fake.proc_pidinfo = Function(info)
+    fake.proc_pidfdinfo = Function(fdinfo)
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: fake)
+    monkeypatch.setattr(watch, "_worker_process_tree", lambda *args, **kwargs: (pid, pid + 1))
+    original = watch._native_open_file_paths
+    monkeypatch.setattr(watch, "_native_open_file_paths", lambda value: original(value) if value == pid else [])
+    calls = []
+    def lsof(command, **kwargs):
+        calls.append(command)
+        return _Result("n" + str(trace) + "\n")
+    monkeypatch.setattr(watch.wedge_watch, "run_lsof", lsof)
+    assert watch._trace_from_lsof(pid, (tmp_path,)) == trace
+    assert len(calls) == 1
+    assert calls[0][-2:] == ["-p", str(pid)]
+
+
+def test_watch_omitted_live_pid_never_uses_full_lsof(tmp_path, monkeypatch):
+    pid = os.getpid()
+    monkeypatch.setattr(watch, "_worker_process_tree", lambda *args, **kwargs: (pid,))
+    monkeypatch.setattr(watch, "_native_open_file_paths", lambda value: None)
+    calls = []
+    def omitted(command, **kwargs):
+        calls.append(command)
+        assert command[-2:] == ["-p", str(pid)]
+        return _Result("")
+    monkeypatch.setattr(watch.wedge_watch, "run_lsof", omitted)
+    assert watch._trace_from_lsof(pid, (tmp_path,)) is None
+    assert len(calls) == 1

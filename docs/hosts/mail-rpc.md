@@ -26,7 +26,7 @@ A pinned daemon label cannot relay or drain a different controller.
 | --- | --- |
 | `GOALFLIGHT_MAIL_RPC_TOKEN` | Required. At least 16 characters. Generate on the journal host. |
 | `GOALFLIGHT_MAIL_RPC_BIND` | Optional. Default `127.0.0.1:8787`. |
-| `GOALFLIGHT_MAIL_RPC_ALLOW_PUBLIC_BIND` | Set to `1` only to allow `0.0.0.0` or `::`. Otherwise those binds refuse to listen. A Tailscale address is an explicit bind, not a public wildcard. |
+| `GOALFLIGHT_MAIL_RPC_ALLOW_PUBLIC_BIND` | Set to `1` only to allow `0.0.0.0` or `::`. Otherwise those binds refuse to listen. A VPN address is an explicit bind, not a public wildcard. |
 | `GOALFLIGHT_CONTROLLER_LABEL` | Pin the mailbox. When set, a request header or body naming another label is **403**. |
 | `GOALFLIGHT_PROJECT_ROOT` | Optional default checkout on the journal host. |
 
@@ -51,8 +51,9 @@ Do this on the **journal host** (the machine that already holds
    ```
 
    Append the other daemon settings in that same file (`GOALFLIGHT_MAIL_RPC_BIND`,
-   `GOALFLIGHT_CONTROLLER_LABEL`, `GOALFLIGHT_PROJECT_ROOT`). For Tailscale,
-   bind that interface address, for example `100.x.y.z:8787`, not `0.0.0.0`.
+   `GOALFLIGHT_CONTROLLER_LABEL`, `GOALFLIGHT_PROJECT_ROOT`). For remote
+   access over a private network, bind that interface address, for example
+   `100.x.y.z:8787`, not `0.0.0.0`.
 
 2. Run the daemon from the Goal Flight checkout (or the pinned skill root).
 
@@ -83,7 +84,7 @@ Do this on the **journal host** (the machine that already holds
 
 3. On the Grok Bot side, set secret-request env **names** only:
 
-   - `MAIL_RPC_URL` — `http://<journal-host-tailscale-or-loopback>:8787`
+   - `MAIL_RPC_URL` — `http://<journal-host-private-address-or-loopback>:8787`
    - `MAIL_RPC_TOKEN` — the same token, stored as a Grok secret
 
    The client also accepts `GOALFLIGHT_MAIL_RPC_URL` and

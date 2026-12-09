@@ -670,9 +670,14 @@ marker = _last_line_is_terminal_marker(
     ignore_prefix_lines=prompt_lines,
     kimi_output=moonshot_family(agent),
     expected_dispatch_id=dispatch_id,
+    muse_output=agent == "muse",
 )
 lines = tail.read_text(encoding="utf-8", errors="replace").splitlines()
-raw_line = lines[int(marker["line"]) - 1] if marker else ""
+raw_line = (
+    f"{marker['kind']}: {marker['text']}"
+    if marker and agent == "muse"
+    else lines[int(marker["line"]) - 1] if marker else ""
+)
 if marker and marker_re.search(raw_line.strip()):
     print(f"{marker['line']}:{marker['kind']}:{marker['text']}")
     raise SystemExit(0)
@@ -707,6 +712,7 @@ marker = _last_line_is_terminal_marker(
     ignore_prefix_lines=prompt_lines,
     kimi_output=moonshot_family(agent),
     expected_dispatch_id=dispatch_id,
+    muse_output=agent == "muse",
 )
 if marker:
     print(f"{marker['line']}:{marker['kind']}:{marker['text']}")
@@ -745,6 +751,7 @@ marker = _final_terminal_marker(
     ignore_prefix_lines=prompt_lines,
     kimi_output=moonshot_family(agent),
     expected_dispatch_id=dispatch_id,
+    muse_output=agent == "muse",
 )
 if marker:
     print(f"{marker['line']}:{marker['kind']}:{marker['text']}")

@@ -12,9 +12,9 @@
     "result_tail_kib": 64
   },
   "boxes": {
-    "studio-1": {
-      "host": "studio-1",
-      "expected_hostname": "Studio-1",
+    "example-box-1": {
+      "host": "example-box-1",
+      "expected_hostname": "Example-Box-1",
       "python_interpreter": "/opt/homebrew/bin/python3",
       "p_cores": 28,
       "token_pool_size": 28,
@@ -36,9 +36,9 @@
       "env": {},
       "required_paths": []
     },
-    "studio-3": {
-      "host": "studio-3",
-      "expected_hostname": "Studio-3",
+    "example-box-3": {
+      "host": "example-box-3",
+      "expected_hostname": "Example-Box-3",
       "python_interpreter": "/opt/homebrew/bin/python3",
       "p_cores": 28,
       "token_pool_size": 28,
@@ -50,7 +50,7 @@
     }
   },
   "repo": "goal-flight",
-  "fallback": "local",
+  "fallback": "queue",
   "local_env": {"PATH": null},
   "repo_url": "git@github.com:simonrowland/goal-flight.git",
   "environment": {

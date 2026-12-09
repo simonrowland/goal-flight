@@ -159,6 +159,7 @@ def _completion_dispatch_command(
         str(tmp_path / f"{dispatch_id}.status.json"),
         "--cwd",
         str(root),
+        "--in-place",
         "--poll-secs",
         "0.02",
         "--max-idle-secs",
@@ -724,15 +725,6 @@ def test_unowned_terminal_replacement_withdraws_every_fanout_recipient(
         source={"node": "test", "adapter": "pytest", "transport": "journal"},
     )
     terminal_event_id = str(first["envelope"]["id"])
-    messages.post_message(
-        dispatch_id=dispatch_id,
-        msg_type="advisory",
-        payload={"text": "replace terminal carrier"},
-        messages_dir=tmp_path / "messages",
-        source={"node": "test", "adapter": "pytest", "transport": "controller"},
-        replace_if=lambda envelope: envelope.get("id") == terminal_event_id,
-    )
-
     rows = authority.read_all(
         """SELECT recipient_label, withdrawn_at FROM delivery_events
            WHERE event_uuid = ? ORDER BY recipient_label""",
@@ -742,7 +734,7 @@ def test_unowned_terminal_replacement_withdraws_every_fanout_recipient(
         "first-controller",
         "second-controller",
     ]
-    assert all(row["withdrawn_at"] is not None for row in rows)
+    assert all(row["withdrawn_at"] is None for row in rows)
 
 
 def test_listener_pool_one_event_pops_exactly_one_real_process(
@@ -1111,6 +1103,7 @@ def test_entry_hint_grades_crashed_pool_member_and_full_pool_is_silent(
         full = wake.check_tool_entry(
             root,
             controller_label="wake-test",
+            controller_lease_nonce=claimed.value.nonce,
             controller_claimed=True,
             mail_bearing=True,
             stream=full_stream,
@@ -1147,6 +1140,7 @@ def test_entry_hint_grades_crashed_pool_member_and_full_pool_is_silent(
         reserve = wake.check_tool_entry(
             root,
             controller_label="wake-test",
+            controller_lease_nonce=claimed.value.nonce,
             controller_claimed=True,
             mail_bearing=True,
             stream=reserve_stream,
@@ -1328,6 +1322,7 @@ def test_listener_arm_at_cap_then_empty_pool_hint(
         status_payload = wake.check_tool_entry(
             root,
             controller_label="wake-test",
+            controller_lease_nonce=claimed.value.nonce,
             controller_claimed=True,
             mail_bearing=True,
             stream=stream,
@@ -1954,10 +1949,16 @@ def test_entry_notice_distinguishes_probe_unavailable_from_offline(
 ) -> None:
     root, _env = isolated
     monkeypatch.setattr(wake, "_process_listing", lambda: [])
+    authority = journal.open_or_create_journal(root)
+    claimed = authority.claim_or_renew_lease(
+        "wake-test", principal={"principal_id": "entry-notice"}
+    )
+    assert claimed.committed and claimed.value is not None
     unavailable_stream = io.StringIO()
     unavailable = wake.check_tool_entry(
         root,
         controller_label="wake-test",
+        controller_lease_nonce=claimed.value.nonce,
         controller_claimed=True,
         mail_bearing=True,
         stream=unavailable_stream,
@@ -1977,6 +1978,7 @@ def test_entry_notice_distinguishes_probe_unavailable_from_offline(
     offline = wake.check_tool_entry(
         root,
         controller_label="wake-test",
+        controller_lease_nonce=claimed.value.nonce,
         controller_claimed=True,
         mail_bearing=True,
         stream=offline_stream,

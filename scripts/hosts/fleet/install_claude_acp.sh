@@ -32,9 +32,9 @@ else
 fi
 
 echo ""
-echo "Next (headless worker): mint a subscription token and persist it for ssh:"
-echo "  claude setup-token        # interactive once; prints a long-lived token"
-echo "  # add to this node's ~/.zshenv:  export CLAUDE_CODE_OAUTH_TOKEN=<token>"
-echo "  claude auth status --json # expect authMethod=oauth_token / apiProvider=firstParty"
-echo "  # (do NOT validate with 'claude -p' -- always API-billed)"
+echo "Remote Claude workers are disabled by owner policy."
+echo "An export in a shell startup file reaches every non-interactive SSH shell, so any 'set' or 'env' there prints the credential."
+echo "If a node's ~/.zshenv has the export line from the old recipe, delete it and revoke that token because it may already be in logs."
+echo "~/.zprofile and ~/.zshrc are not sourced for 'ssh host cmd', so moving the line there is not a fix for workers; delete it."
+echo "Re-enabling needs a launcher that reads the secret from a mode 0600 file at spawn time and applies it only to the claude exec's environment, never exporting it into the worker shell; that launcher is not built in this change."
 echo "On an interactive GUI machine, plain 'claude' / Claude.app first-run also works."

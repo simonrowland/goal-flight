@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -62,6 +63,41 @@ def _watcher_env(tmp: Path) -> dict[str, str]:
     env["GOALFLIGHT_WAKE_LEDGER_DIR"] = str(tmp / "wake-ledger")
     env["GOAL_FLIGHT_PIDFILE_DIR"] = str(tmp / "pids")
     env["GOALFLIGHT_PIDFILE_DIR"] = str(tmp / "pids")
+    return env
+
+
+def _owned_watcher_env(
+    tmp: Path, project_root: Path, dispatch_id: str, worker_pid: int
+) -> dict[str, str]:
+    env = _watcher_env(tmp)
+    project_root.mkdir(parents=True, exist_ok=True)
+    owner_label = "watch-idle-test-controller"
+    # b-650-ownerless-attempts.md: liveness tests must retain their dispatch-time owner at terminalization.
+    with patch.dict(os.environ, env, clear=False):
+        authority = goalflight_watch.goalflight_journal.open_or_create_journal(
+            project_root
+        )
+        owner = authority.claim_or_renew_lease(
+            owner_label, principal={"principal_id": owner_label}
+        )
+        assert owner.committed and owner.value is not None, owner
+        prepared = authority.prepare_attempt(
+            dispatch_id,
+            owner_controller_label=owner_label,
+            owner_session_nonce=owner.value.nonce,
+        )
+        assert prepared.committed and prepared.value is not None, prepared
+        started = authority.start_attempt(
+            prepared.value.attempt_id, prepared.value.launch_token
+        )
+        assert started.committed, started
+        claimed = goalflight_ledger.claim_attempt_running(
+            project_root, dispatch_id, worker_pid
+        )
+        assert claimed.lifecycle_state == goalflight_watch.goalflight_journal.ATTEMPT_RUNNING, claimed
+    env["GOALFLIGHT_PROJECT_ROOT"] = str(project_root)
+    env["GOALFLIGHT_CONTROLLER_LABEL"] = owner_label
+    env["GOALFLIGHT_CONTROLLER_LEASE_NONCE"] = owner.value.nonce
     return env
 
 
@@ -2166,7 +2202,9 @@ def test_newest_file_stat_failure_reaches_indeterminate(tmp_path: Path) -> None:
     status = tmp_path / "worker.status.json"
     worker = _run_quiet_sleeper(tmp_path)
     try:
-        env = _watcher_env(tmp_path)
+        env = _owned_watcher_env(
+            tmp_path, project_root, "newest-stat-fail", worker.pid
+        )
         env["GOALFLIGHT_TEST_PGROUP_CPU_PCT"] = "0.0"
         proc = subprocess.run(
             _watcher_cmd(
@@ -2233,7 +2271,9 @@ def test_canonical_root_writer_reaches_indeterminate_not_idle_timeout(
             time.sleep(0.05)
         assert progress.is_file(), "precondition failed: canonical-root worker wrote nothing"
         before = int(progress.read_text(encoding="utf-8"))
-        env = _watcher_env(tmp_path)
+        env = _owned_watcher_env(
+            tmp_path, project_root, "canonical-root-writer", worker.pid
+        )
         env["GOALFLIGHT_TEST_PGROUP_CPU_PCT"] = "0.0"
         proc = subprocess.run(
             _watcher_cmd(
@@ -2404,7 +2444,7 @@ def test_indeterminate_give_up_is_not_idle_timeout(tmp_path: Path) -> None:
     status = tmp_path / "worker.status.json"
     worker = _run_quiet_sleeper(tmp_path)
     try:
-        env = _watcher_env(tmp_path)
+        env = _owned_watcher_env(tmp_path, ROOT, "never-knew", worker.pid)
         env["GOALFLIGHT_TEST_PGROUP_CPU_PCT"] = "0.0"
         env["GOALFLIGHT_TEST_DISABLE_NATIVE_PROCESS_PROBES"] = "1"
         env["PATH"] = str(_descendant_ps_fail_bindir(tmp_path)) + os.pathsep + env.get(

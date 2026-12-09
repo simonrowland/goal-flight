@@ -123,7 +123,10 @@ def test_help_still_prints_full_map() -> None:
 def test_readonly_alias_is_accepted() -> None:
     with tempfile.TemporaryDirectory(prefix="gf-terse-ro-") as td:
         tmp = Path(td)
-        proc = _run_dispatch_cli("--readonly", "--cwd", str(tmp), env=_isolate_env(tmp))
+        proc = _run_dispatch_cli(
+            "--unregistered-forced", "--readonly", "--cwd", str(tmp),
+            env=_isolate_env(tmp),
+        )
     assert proc.returncode == 64, proc.stderr
     assert "unrecognized arguments" not in proc.stderr
     assert "no worker" in proc.stderr
@@ -137,7 +140,8 @@ def test_os_sandbox_readonly_alias_is_accepted() -> None:
     with tempfile.TemporaryDirectory(prefix="gf-terse-os-") as td:
         tmp = Path(td)
         proc = _run_dispatch_cli(
-            "--os-sandbox", "readonly", "--cwd", str(tmp), env=_isolate_env(tmp)
+            "--unregistered-forced", "--os-sandbox", "readonly", "--cwd", str(tmp),
+            env=_isolate_env(tmp)
         )
     assert proc.returncode == 64, proc.stderr
     assert "invalid --os-sandbox" not in proc.stderr
@@ -169,6 +173,17 @@ def test_refused_resume_ends_with_not_launched_marker() -> None:
     assert proc.stdout.splitlines()[-1].startswith("NOT LAUNCHED: "), proc.stdout
     assert "DISPATCH-LAUNCHED" not in proc.stdout
     assert "DISPATCH-START" not in proc.stdout
+
+
+def test_unknown_final_does_not_emit_launch_refusal_marker() -> None:
+    with tempfile.TemporaryDirectory(prefix="gf-final-unknown-") as td:
+        tmp = Path(td)
+        proc = _run_dispatch_cli("final", "missing-dispatch", env=_isolate_env(tmp))
+
+    assert proc.returncode != 0
+    assert "unknown dispatch id" in proc.stderr
+    assert "NOT LAUNCHED:" not in proc.stdout + proc.stderr
+    assert "LAUNCH STATE UNKNOWN:" not in proc.stdout + proc.stderr
 
 
 @pytest.mark.parametrize("shape", ["bash", "acp-detached", "acp-foreground"])
@@ -421,9 +436,9 @@ def test_routed_help_and_launch_classification_stay_consistent() -> None:
     # sentinel is plumbing, not an operator verb, so it is absent from both
     # help and routing but present here. `--stats` is the actual stats entry
     # point; its bare-word guard is a marker-only option-path entry, not a verb.
-    # `final` and `resume` remain the explicitly reviewed marker-only
-    # exceptions: their omission from this set affects failure-marker output,
-    # while both remain ordinary help/routing entries.
+    # `resume` remains an explicitly reviewed marker-only exception: its
+    # omission from this set preserves failure markers while it remains an
+    # ordinary help/routing entry. `final` is a read command and is guarded.
     main_tree = ast.parse(inspect.getsource(D.main))
     is_launch_assignment = next(
         node
@@ -441,10 +456,10 @@ def test_routed_help_and_launch_classification_stay_consistent() -> None:
         if (isinstance(item, ast.Constant) and isinstance(item.value, str))
         or (isinstance(item, ast.Name) and item.id == "DAEMON_SPAWN_ARG")
     }
-    final_resume_marker_exceptions = {"final", "resume"}
+    resume_marker_exception = {"resume"}
     option_marker_guards = {"stats"}
-    assert final_resume_marker_exceptions <= routed_handlers, (
-        "the marker-only exceptions must remain real positional commands"
+    assert resume_marker_exception <= routed_handlers, (
+        "the resume marker exception must remain a real positional command"
     )
     assert D.DAEMON_SPAWN_ARG not in routed | help_entries, (
         "the internal daemon sentinel must not become an operator command"
@@ -453,7 +468,7 @@ def test_routed_help_and_launch_classification_stay_consistent() -> None:
         "option marker guards must not silently become positional commands"
     )
     expected_marker_guard = (
-        (routed - final_resume_marker_exceptions)
+        (routed - resume_marker_exception)
         | {D.DAEMON_SPAWN_ARG}
         | option_marker_guards
     )

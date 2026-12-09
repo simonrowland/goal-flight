@@ -94,6 +94,14 @@ run_isolated_test_env() {
     XDG_STATE_HOME="$_GF_XDG_BASE" "$@"
 }
 
+print_captured_test_output() {
+  local output_file="$1"
+  local printed_skips
+  printed_skips="$(grep -Ec '^[[:space:]]*SKIP  ' "$output_file" || true)"
+  skip=$((skip + printed_skips))
+  sed 's/^/      /' "$output_file"
+}
+
 # Bash tests (tests/bash/test-*.sh)
 cd "$SCRIPT_DIR/bash"
 for test in test-*.sh; do
@@ -128,7 +136,7 @@ for test in test-*.sh; do
     pass=$((pass + 1))
   else
     echo "FAIL  tests/bash/$test"
-    cat "$_GF_TEST_ENV_BASE/goal-flight-test-$$.out" | sed 's/^/      /'
+    print_captured_test_output "$_GF_TEST_ENV_BASE/goal-flight-test-$$.out"
     fail=$((fail + 1))
     failed_tests+=("tests/bash/$test")
   fi
@@ -183,12 +191,13 @@ PY
     if run_isolated_test_env python3 tests/run_python.py > "$_GF_TEST_ENV_BASE/goal-flight-test-$$.out" 2>&1; then
       grep '^FLAKE  ' "$_GF_TEST_ENV_BASE/goal-flight-test-$$.out" | sed 's/^/      /' || true
       echo "PASS  tests/python (isolated Python module runner)"
+      skip=$((skip + $(grep -Ec '^[[:space:]]*SKIP  ' "$_GF_TEST_ENV_BASE/goal-flight-test-$$.out" || true)))
       grep -E '^===== .* failed =====$|^LOCAL EXTENSION (TESTS|ZONE):|^      [0-9]+ passed files had case-level skips$' \
         "$_GF_TEST_ENV_BASE/goal-flight-test-$$.out" | sed 's/^ */      /'
       pass=$((pass + 1))
     else
       echo "FAIL  tests/python (isolated Python module runner)"
-      cat "$_GF_TEST_ENV_BASE/goal-flight-test-$$.out" | sed 's/^/      /'
+      print_captured_test_output "$_GF_TEST_ENV_BASE/goal-flight-test-$$.out"
       fail=$((fail + 1))
       failed_tests+=("tests/python")
     fi
@@ -202,7 +211,7 @@ PY
       pass=$((pass + 1))
     else
       echo "FAIL  tests/python/test_script_style_modules.py (targeted meta-driver checks)"
-      cat "$_GF_TEST_ENV_BASE/goal-flight-meta-driver-$$.out" | sed 's/^/      /'
+      print_captured_test_output "$_GF_TEST_ENV_BASE/goal-flight-meta-driver-$$.out"
       fail=$((fail + 1))
       failed_tests+=("tests/python/test_script_style_modules.py")
     fi
@@ -263,7 +272,7 @@ if [ -d "$REPO_ROOT/tests/js" ]; then
       pass=$((pass + 1))
     else
       echo "FAIL  $test"
-      cat "$_GF_TEST_ENV_BASE/goal-flight-test-$$.out" | sed 's/^/      /'
+      print_captured_test_output "$_GF_TEST_ENV_BASE/goal-flight-test-$$.out"
       fail=$((fail + 1))
       failed_tests+=("$test")
     fi

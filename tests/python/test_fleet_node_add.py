@@ -125,7 +125,9 @@ def test_all_probes_use_allowlist() -> None:
     host = fleet_ssh.SshHostSpec(alias="x", hostname="x")
     for command_class, _extra in fleet_node.PROBE_PLAN:
         remote = fleet_ssh.build_remote_command(command_class, repo_root=str(ROOT))
-        fleet_ssh.build_ssh_command(host, remote, command_class=command_class)
+        fleet_ssh.build_ssh_command(
+            host, remote, command_class=command_class, repo_root=str(ROOT)
+        )
         fleet_ssh.assert_allowed(command_class)
 
 

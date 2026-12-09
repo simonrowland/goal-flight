@@ -633,8 +633,8 @@ def _parse_launch_receipt(
         raise DispatchError("launch_detached receipt missing remote_pid")
     if not payload.get("remote_status_path"):
         raise DispatchError("launch_detached receipt missing remote_status_path")
-    if not payload.get("worktree_path"):
-        raise DispatchError("launch_detached receipt missing worktree_path")
+    # The detached launcher returns as soon as the dispatcher is spawned. The
+    # worker creates its worktree asynchronously and publishes that path in status.
     if base_sha and payload.get("worktree_base_sha") != base_sha:
         raise DispatchError("launch_detached receipt base_sha mismatch")
     return payload
@@ -770,6 +770,7 @@ def acquire_lock_chain(
                 host,
                 cmd["argv"],
                 command_class=str(cmd["command_class"]),
+                repo_root=str(node_entry.get("repo_root") or ""),
             )
             if runner is not None:
                 with fleet_ssh.node_ssh_lock(preview.node_id, fleet_dir=fleet_dir):

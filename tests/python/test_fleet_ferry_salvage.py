@@ -74,6 +74,31 @@ def _files_from(argv: list[str]) -> list[str]:
     return path.read_text().splitlines()
 
 
+def test_version_preflight_does_not_bound_following_ferry_command() -> None:
+    remote = fleet_ssh.build_remote_command("git_fetch", repo_root=str(ROOT))
+    argv = fleet_ssh.build_ssh_command(
+        fleet_ssh.SshHostSpec(alias="studio", hostname="studio.local"),
+        remote,
+        command_class="git_fetch",
+        repo_root=str(ROOT),
+    )
+    original_run = ferry.subprocess.run
+    captured: dict[str, object] = {}
+
+    def complete_long_command(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(command, 0, "fetch completed", "")
+
+    ferry.subprocess.run = complete_long_command  # type: ignore[assignment]
+    try:
+        code, stdout, _stderr = ferry._run(argv, None)
+    finally:
+        ferry.subprocess.run = original_run
+
+    assert_true("ferry command completes", code == 0 and stdout == "fetch completed")
+    assert_true("ferry command has no whole-session timeout", captured.get("timeout") is None)
+
+
 def _remote_preflight_reply(
     argv: list[str],
     *,
@@ -2490,6 +2515,7 @@ def test_git_status_porcelain_allowlist_shape_is_narrow() -> None:
 def main() -> None:
     tests = (
         test_ferry_happy_path_both_directions_and_receipt,
+        test_version_preflight_does_not_bound_following_ferry_command,
         test_ferry_deny_requested_and_expanded_paths,
         test_direct_ferry_transfers_explicit_scratch_named_paths,
         test_ferry_rejects_path_tricks_and_symlink_escape,

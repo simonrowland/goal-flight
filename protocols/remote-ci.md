@@ -6,6 +6,29 @@ tool owns admission, queue order, arm lifecycle, receipts, and result files.
 The configuration is the only place for host names, remote paths, test
 commands, selection rules, and environment.
 
+### Pre-roll environment check
+
+Before changing the environment recipe in a live project config, run the
+candidate config through `env-check`:
+
+```shell
+python3 scripts/goalflight_remote_ci.py env-check \
+  --config <candidate-config.json> --collect <repository-relative-test-file>
+```
+
+If the candidate gate profile's `runner.test_command` or `runner.command`
+names exactly one test file, `--collect` can be omitted. Repeat `--box B` to
+limit the check to selected enabled boxes; by default every enabled box is
+checked. The command streams a snapshot of the candidate checkout through the
+configured node transport, prepares or reuses the managed environment cache,
+then runs `python -m pytest --version` with plugin autoload and
+`python -m pytest --collect-only -q <file>`. It prints one `OK` or `FAIL` line
+per box and exits nonzero if any box fails. It does not swap the live config or
+submit work through the daemon. A successful result is the required gate
+before rolling an environment change out to a live config. The shared venv
+cache lock is held only while `prepare_venv` verifies or builds the cache entry;
+it is released before pytest plugin loading and collection.
+
 ## Responsibility boundary
 
 Sandboxed workers submit through the state-dir spool; only the laptop daemon
@@ -18,7 +41,7 @@ skips when scanning requests.
 The worker-facing command is:
 
 ```shell
-"$GOALFLIGHT_REMOTE_RUN" --kind gate --cmd-id goalflight-full-gate -- ./tests/run.sh
+"$GOALFLIGHT_REMOTE_RUN" --kind gate --cmd-id goalflight-full-gate -- python3 -m pytest -q tests/python/test_remote_ci_transport.py
 ```
 
 Invoke the runner directly. Do not wrap the command in `bash -lc` or another
@@ -49,12 +72,21 @@ access. The wrapper forwards only these caller
 environment variables: `CI`, `EXERCISE_FAIL`, `LANG`, `LC_ALL`, `NODE_OPTIONS`,
 `PYTHONHASHSEED`, `PYTHONPATH`, and `TZ`. The node sets `TMPDIR` inside the
 leased slot. Repositories containing submodules, Git LFS pointers, or symlinks
-that target outside the snapshot (absolute or relative) run locally with a
-fallback reason; v1 does not ship those paths. The ordinary
+that target outside the snapshot (absolute or relative) are not shipped by v1;
+their handling follows the configured `fallback` policy. The ordinary
 `goalflight-remote-run` form accepts one command. Matched pairs use:
 
+New clients send their configured box names in the optional request `box_set`.
+The daemon intersects that set with its loaded project pool and excludes the
+project config's optional `deny_boxes`. An empty eligible set, or a set with no
+usable box such as a cordoned box, is refused before remote start; capacity
+pressure on an eligible box continues to wait under the admission policy.
+Requests without `box_set` use the daemon's full non-denied pool. During rollout,
+an old daemon ignores the additive `box_set` field, so the restriction applies
+after the daemon restart wave; deploy clients and daemons together.
+
 ```shell
-"$GOALFLIGHT_REMOTE_RUN" --pair --base <base-sha> --cmd-id goalflight-full-gate -- <pytest command>
+"$GOALFLIGHT_REMOTE_RUN" --pair --base <base-sha> --cmd-id goalflight-full-gate -- python3 -m pytest -q tests/python/test_remote_ci_transport.py
 ```
 
 Use the same direct invocation for matched pairs; do not wrap it in a login
@@ -72,31 +104,118 @@ same box; results classify each node as `regression`, `flake`, or
 `base-failing`. If either arm cannot complete remotely, a matched pair refuses
 with the reason and never runs either arm locally.
 
-In the default blocking admission mode, every failure before a verified command
-exit falls back to the local command: daemon/config or spool failure, no
-healthy box, expired token wait, source ship, provisioning, SSH, node, or setup
-failure. The local run honors `runner.timeout_seconds`, and its receipt records
-`route=local-fallback` and the reason. `GOALFLIGHT_REMOTE_CPU_ROUTE=local`
-forces `route=local`.
+Before publication, ordinary-command fallback follows the configured `fallback`
+policy. With `fallback: local`, an unavailable daemon can run the command locally;
+the receipt records `route=local-fallback` and the reason. `fallback: queue` and
+`fallback: fail` never start a local command. `GOALFLIGHT_REMOTE_CPU_ROUTE=local`
+forces `route=local` only when the configured policy allows local execution.
 
-Any missing, unverified, or ambiguous ordinary command outcome is resolved
-locally. The daemon best-effort cancels the remote run, but a late result never
-replaces the local verdict. Request IDs are unique to prevent an old result from
-being mistaken for a newer request; duplicate execution after an ambiguous
-transport failure is allowed.
+After publication, every request stays remote. Capacity, unknown health,
+admission-lock contention, and project drains wait within the request's configured
+budget. They never trigger local execution. The same absolute placement deadline
+applies to both matched-pair arms and all placement retries; snapshot preparation
+does not restart it. A deadline returns a remote-unavailable result for caller or
+controller handling. A fresh heartbeat or drain does not extend that deadline.
+
+If the config file identity differs from the running daemon's loaded identity,
+the daemon leaves new requests queued and the client waits for the daemon to
+reload within the request's result budget. It prints the file and daemon
+identities once. Invalid config and permanently unusable destinations fail
+without waiting for capacity.
 
 The object form of `admission` retains the default blocking behavior. With
 `"admission": "box"`, the daemon streams the snapshot to node `submit`, then
 returns to the laptop request queue and collects status and output on later passes.
-Node acceptance transfers execution ownership. Local fallback is allowed only
-after a definitive submit rejection and when `fallback` is `local`; an
-ambiguous submit remains unresolved and is retried with the same request and
-arm identity. An accepted ticket is never re-run locally.
+An ambiguous submit is reconciled using the same request and arm identity;
+accepted tickets remain on their owning box until collection or withdrawal.
+A ticket that expires before execution may be retried on another box within the
+same request budget. Published requests never fall back locally, including after
+a definitive submit rejection.
 
 Workers run targeted tests only. A targeted request contains the worker's new
 or changed test files and any explicitly named RED nodes, and is limited by
 `selection.max_targeted_files` (20 by default). A worker does not pass a test
 directory or duplicate the consumer-wide gate.
+
+Whole-tree runs are configured by command ID under
+`runner.command_overrides`. Set `whole_suite: true` to make that ID run the
+repository's `tests/` directory without applying `selection.require_selector`
+or `selection.max_targeted_files`. The caller supplies only the pytest command;
+the configured `pytest_args` are added before `tests/`. Every other command ID
+keeps the normal selector and file-count checks. `pytest_args` is an argv array,
+so marker expressions with spaces are one item, for example `"not nightly"`.
+Use `wall_timeout_seconds` to set a separate wall-clock limit for that command;
+`runner.timeout_seconds` remains its process-tree CPU budget.
+
+Whole-suite commands also fetch complete JUnit XML and pytest report-log files
+into `paths.result_dir/artifacts/<command-id>/<request-id>/<arm>/`. The client
+result receipt contains their paths, byte sizes, and SHA-256 digests under
+`result_artifacts`. The client keeps the newest five runs per command ID. Each
+artifact defaults to a 128 MiB cap, so a run can transfer at most 256 MiB of
+artifact data. The node checks both files while the workload runs; crossing the
+cap stops and clears the workload with an `artifact-limit` result naming the
+file and size. Set
+`runner.env.GOALFLIGHT_REMOTE_CI_MAX_RESULT_ARTIFACT_BYTES` to a positive byte
+count to change the cap. The pytest environment must support `--report-log`.
+Whole-suite commands must invoke `pytest` or `python -m pytest` directly; shell wrappers are rejected.
+
+Set `exclusive_per_box: true` on a command override to allow at most one such
+run per physical box at a time, across all projects using that box. Other
+exclusive runs remain in the existing admission queue until the active one
+releases its seat. For an exclusive whole-suite command, the queue bound is the
+larger of its wall timeout and the client result budget; the global
+`admission.max_wait_seconds` does not withdraw it early.
+
+For checkouts that need sibling repositories, configure
+`boxes.<box>.seat_sibling_links` with one-component names and absolute paths on
+the box. For example, `Sample-App` creates `seats/s-NN/Sample-App` as a symlink
+beside the checkout. Seat preparation reapplies each link after sweeping
+slot siblings on every lease, including in-place updates and re-mints. Names
+cannot be
+`.`, `..`, `retained`, or the configured `checkout_basename`.
+
+Sample-Project can use command-specific PR and nightly suites with an excerpt like
+this (merge the keys into its existing config; this is documentation only).
+Keep its existing checkout name and replace the sibling target with the actual
+absolute path on each eligible box:
+
+```json
+{
+  "checkout_basename": "checkout",
+  "boxes": {
+    "example-gate": {
+      "min_free_gib": 55,
+      "seat_sibling_links": {
+        "Sample-App": "/Users/ci/Repos/Sample-App"
+      }
+    }
+  },
+  "runner": {
+    "pytest_workers_cap": 6,
+    "self_cap": 6,
+    "command_overrides": {
+      "sample-project-pr": {
+        "whole_suite": true,
+        "pytest_args": ["-n", "6", "--dist", "loadgroup", "-m", "not nightly"],
+        "wall_timeout_seconds": 12600,
+        "exclusive_per_box": true
+      },
+      "sample-project-nightly": {
+        "whole_suite": true,
+        "pytest_args": ["-n", "6", "--dist", "loadgroup", "-m", "nightly"],
+        "wall_timeout_seconds": 21600,
+        "exclusive_per_box": true
+      }
+    }
+  }
+}
+```
+
+Invoke one tier with a bare pytest command, for example:
+
+```shell
+"$GOALFLIGHT_REMOTE_RUN" --kind gate --cmd-id sample-project-pr -- python3 -m pytest
+```
 
 The train or controller runs the consumer-wide matched pair once, after the
 review verdict exists:
@@ -106,9 +225,9 @@ review verdict exists:
 3. BASE adds `base_collection_option`, normally
    `--continue-on-collection-errors`, so a collection `ImportError` is retained
    as a RED result instead of being hidden by an early collection stop.
-4. Both arms use the same verified box, or both run locally if either remote
-   arm cannot produce a clean verdict. A completed remote BASE is never mixed
-   with a local CANDIDATE.
+4. Both arms use the same verified box. If either remote arm cannot produce a
+   clean verdict, the matched-pair command refuses; it never runs either arm
+   locally.
 5. The verdict is GREEN only when both arms are green. A BASE collection
    ImportError is RED even when the process exit code and ordinary test summary
    are zero. A RED matched-pair gate exits with the first nonzero candidate/base
@@ -145,85 +264,79 @@ Roll out protocol v5 in this order:
 1. Check the controller skill out at the release commit while the current
    daemon remains running. Updating files does not change the code already
    loaded by that process.
-2. **BOOTSTRAP (first rollout):** daemons predating protocol v5 do not
-   understand `drain.request` and cannot drain themselves. They do not
-   write `daemon.status.json`; the old PID is in the configured `daemon.pid_file`
-   (`daemon.pid`). Set `CFG` to the project's config and `PROJECT` to its
-   LaunchAgent project name. This script polls every 15 seconds, requires an
-   empty request spool (ignoring `.local.json` receipts), and checks the
-   configured repo's leases. An unreadable row or a row without `repo` is busy.
-   It repeats both checks immediately before kickstart and prints the old PID
-   from the configured pid file:
+2. Restart the controller daemon through the client-side drain command. The
+   hold is written by the freshly deployed client, so it also works while the
+   current daemon is running older code. New submissions wait before creating
+   spool requests; already queued work continues on the old daemon. Do not use
+   a bare `launchctl kickstart -k` while the daemon may be busy:
 
    ```sh
-   CFG=<project-config>
-   PROJECT=<project>
-   python3 - "$CFG" "$PROJECT" <<'PY'
-   import json, os, subprocess, sys, time
-   from pathlib import Path
-   config_path = Path(sys.argv[1])
-   project = sys.argv[2]
-   config = json.loads(config_path.read_text())
-   requests = Path(config["paths"]["queue_dir"])
-   repo = config.get("repo") or "default"
-   pid_file = Path(config["daemon"]["pid_file"])
-
-   def quiescent():
-       queued = [path for path in requests.glob("*.json")
-                 if not path.name.endswith(".local.json")] if requests.exists() else []
-       if queued:
-           return False
-       listed = subprocess.run(
-           [sys.executable, "scripts/goalflight_remote_ci.py",
-            "--config", str(config_path), "list"],
-           check=True, capture_output=True, text=True,
-       )
-       leases = json.loads(listed.stdout)
-       if not isinstance(leases, list):
-           return False
-       for row in leases:
-           if not isinstance(row, dict):
-               return False
-           row_repo = row.get("repo")
-           state = row.get("state")
-           if (not isinstance(row_repo, str) or not row_repo
-                   or not isinstance(state, str)
-                   or state.casefold() == "unreadable"):
-               return False
-           if row_repo == repo and state.casefold() != "released":
-               return False
-       return True
-
-   while True:
-       if not quiescent():
-           time.sleep(15)
-           continue
-       pid_record = json.loads(pid_file.read_text())
-       old_pid = pid_record.get("pid")
-       if not isinstance(old_pid, int) or isinstance(old_pid, bool) or old_pid <= 0:
-           raise SystemExit(f"invalid daemon PID in {pid_file}")
-       if not quiescent():
-           time.sleep(15)
-           continue
-       print(f"old daemon PID: {old_pid}", flush=True)
-       subprocess.run([
-           "launchctl", "kickstart", "-k",
-           f"gui/{os.getuid()}/com.goalflight.remote-ci.{project}",
-       ], check=True)
-       break
-   PY
+   python3 scripts/goalflight_remote_ci.py --config <project-config> \
+     drain --restart --timeout 1800
    ```
 
-   Under continuous load, reaching both empty conditions may take a
-   while. There is a small residual race: a request can be claimed between the
-   final checks and the kickstart. The final checks are immediately followed
-   by the kickstart, so that interval is short, but the check and kill are not
-   atomic; detect this case by checking lease records for the same
-   `request_id` having run twice.
-
-   After bootstrap, verify `daemon.status.json` reports `running` with a PID
-   different from the saved old PID, and verify
+   The drain waits for two zero in-flight checks, then restarts the daemon. It
+   verifies a changed PID and start token against the live process, and verifies
+   that the same daemon remains `running` a few seconds later. While a fresh
+   `drain.json` hold is present, the daemon starts no new spool work; requests
+   it already admitted finish normally. The daemon checks the hold under the
+   shared drain lock immediately before admission. If the daemon admits a
+   request first, its spool record remains visible to the drain census until
+   processing finishes; the hold publisher does not wait for the full request.
+   A timeout before kickstart clears only its own hold and leaves the daemon
+   alone; a successor-verification timeout happens after the restart. Verify
+   `daemon.status.json` reports `running` with a PID different from the saved old PID, and verify
    `git -C <deployed-checkout> rev-parse HEAD` is the intended release commit.
+   The in-flight census counts every published request that is not durably
+   abandoned, plus abandoned requests whose box-pinned blocking or resident work has not been
+   confirmed cancelled, and every non-released lease for this project. A
+   terminal result alone does not prove that remote work stopped. When a client
+   reaches `REMOTE_UNAVAILABLE`, it writes no result or abandonment tombstone;
+   the daemon is the only result writer, and the request and result remain
+   untouched at the client deadline. The daemon checks `caller_identity` while
+   polling, refuses resident submission after the caller dies, and cancels an
+   admitted blocking command. The request stays in the census until the node
+   confirms cancellation and releases its lease, after which the daemon
+   publishes the terminal result. An explicit cancellation marker still stops
+   a blocking command. A submitting ticket remains in flight while its
+   publication is ambiguous. An unreadable lease row or unknown evidence is
+   busy. The census counts only non-dot `*.json` request files; the permanent lock,
+   held-client records and temporary request source stay as dot-files inside
+   `requests`, where the sandbox already grants client writes. A submitting
+   client that has recorded its hold is excluded while it waits. Health and
+   drain output report the daemon's loaded `config_identity` (`sha256`,
+   `mtime_ns`, and `size_bytes`). The final
+   census, kickstart and successor verification share the exclusive lock. For
+   a `--swap-config` that changes only `host`, `remote_exec`, `env`, or
+   `expected_hostname` on some boxes, with the box set unchanged, the wait is
+   scoped to those changed boxes: each must have no non-released lease, spool
+   request, or resident ticket, and no spool request may be unplaced. Leases on
+   unchanged boxes do not block that swap. The changed-box census reads both
+   the live and staged routes and is repeated under the exclusive lock before
+   the config replacement and kickstart; if work appears, the drain keeps
+   waiting. Other config changes are rejected by the existing validator. The
+   wait is bounded only by `--timeout`, and a give-up clears its hold and names
+   the blocking leases or boxes. SSH control paths include a digest of each
+   box's transport fields, including `env`, so an env-only edit gets a fresh
+   ControlMaster without exposing environment values.
+
+   If a request with possible work belongs to an unreachable box, drain
+   immediately refuses and names the box and request IDs. This includes a
+   blocking request pinned to a box before its upload or node ticket is
+   published. The default refusal is safe: the operator can restore connectivity
+   and retry so the daemon can confirm cancellation. `drain --abandon-unreachable` is an explicit opt-in that
+   records the accepting operator, UTC time, and affected boxes in each request
+   tombstone, then permits the restart. The remote task may continue running
+   and consume resources or cause side effects until the box is reachable and
+   the daemon can cancel it. The tombstone remains authoritative, so later
+   reconciliation will not run the request again or replace its client result.
+
+   New requests and results carry an `attempt_id`. A result matches a request
+   by request ID and project; when both records have an `attempt_id`, the values
+   must also match. If either record lacks the field, the daemon uses the
+   request-ID-and-project match for compatibility with older clients and
+   daemons. Readers ignore unknown fields, so older code can read records that
+   include `attempt_id`.
 3. On later deployments, request a graceful daemon drain by writing the
    current daemon PID to `<paths.state_dir>/drain.request`.
    The daemon stops claiming spool requests, finishes requests it already owns,
@@ -293,22 +406,26 @@ carry the controller's configured `daemon.poll_seconds`. After admission, the
 holder waits for `command.json` for the basis lookup (30 seconds), bundle
 preparation (300 seconds), bundle upload (300 seconds), and a polling margin of
 `max(30, 2 × poll_seconds + 10)` seconds. These bounds match the controller's
-local bundle operations without extending the admission budget. Direct SSH operations reuse established connections where available;
-otherwise they open a fresh connection.
+local bundle operations without extending the admission budget. Direct SSH
+control operations may reuse an established connection when available. Source
+bundle uploads and explicit stdout/stderr fetches use fresh connections, keeping
+bulk transfers separate from small control RPCs. Inline status tails remain
+bounded by the configured cap
+(64 KiB per stream), and the protocol has no separate artifact download path.
 
 Controller status checks for queued runs and active workloads honor
 `daemon.poll_seconds`. The node's local token-file retry remains capped at one
 second because it does not cross SSH and keeps a freed token responsive.
 
-After an enqueue returns beyond the admission deadline, the controller reads
-lease status before deciding whether to start or withdraw: admitted or later
-leases continue through the normal start/watch path, and only queued leases are
-withdrawn. Release and command start serialize on `command.lock`. If a holder
-admits between the status read and release, release wins before command start
-and the controller falls back for a run that never started; the race cannot
-start a second workload. Each daemon's cached helper source matches the
-controller code loaded by that daemon; use the stop-update-start deploy order
-above so the controller and helper are upgraded together.
+The controller reads lease status before deciding whether to start or withdraw
+at the request's configured timeout: admitted or later leases continue through
+the normal start/watch path, and only queued leases are withdrawn after that
+timeout. Release and command start serialize on `command.lock`. If a holder
+admits between the status read and release, release wins before command start;
+the request then ends at its configured timeout without starting a local run.
+Each daemon's cached helper source matches the controller code loaded by that
+daemon; use the stop-update-start deploy order above so the controller and
+helper are upgraded together.
 
 ### Bounded result streams
 
@@ -365,7 +482,7 @@ Minimal request shape:
   "request_id": "request-<unique-id>",
   "kind": "gate",
   "command_id": "goalflight-full-gate",
-  "command": ["./tests/run.sh"],
+  "command": ["python3", "-m", "pytest", "-q", "python/test_remote_ci_transport.py"],
   "base_sha": "<optional-base-commit-sha>",
   "repo_root": "<absolute-worker-worktree>",
   "cwd_relative": "tests",
@@ -384,16 +501,19 @@ routes it through `run_matched_pair`. The result is a JSON file with schema
 `LOCAL_FALLBACK_REQUIRED`), both arm records, sorted new/fixed node ids, and
 measured hostnames. Each completed arm includes its `bundle_bytes` and receipt
 with parsed pass/fail/skip counts. The wrapper returns the command's exit
-status for a verified remote verdict, or the local command's exit status after
-fallback.
+status for a verified remote verdict. It returns the local command's exit
+status only when `fallback: local` runs that command locally. With
+`fallback: queue`, `LOCAL_FALLBACK_REQUIRED` exits 69 and does not run the
+command locally.
 
 The wrapper and remote command run in bounded sessions. In blocking mode, an
-ambiguous remote outcome resolves locally. In box mode, the wrapper waits across
-host sleep using awake monotonic deadlines. If the wrapper is withdrawn or
-gives up, it marks the spool request cancelled and the daemon calls node
-`cancel`, releasing the ticket's basis hold. A daemon restart re-adopts queued,
-running, or finished-uncollected tickets from durable request state. Resident
-tickets are not reaped as orphaned runs.
+ambiguous remote outcome resolves locally only with `fallback: local`; with
+`fallback: queue`, it exits 69 without starting a local process. In box mode,
+the wrapper waits across host sleep using awake monotonic deadlines. If the
+wrapper is withdrawn or gives up, it marks the spool request cancelled and the
+daemon calls node `cancel`, releasing the ticket's basis hold. A daemon restart
+re-adopts queued, running, or finished-uncollected tickets from durable request
+state. Resident tickets are not reaped as orphaned runs.
 
 ### Resident box admission
 
@@ -418,6 +538,26 @@ again after `daemon.poll_seconds`, allowing other queued requests to be
 submitted. A terminal receipt and bounded stdout/stderr tails are fetched from
 the node's retained result body before the final result is written once.
 
+If collection fails after a resident lease is released, the daemon keeps the
+request `SUBMITTED` and retries collection with 1, 2, 4, and 8 second backoff.
+It allows at most five collection attempts or ten minutes from the first
+failure, whichever comes first. The retry count, deadline, workload return
+code, and last collection error are stored with the resident arm, so a daemon
+restart continues the same bounded retry. After the bound, the daemon publishes
+`LOCAL_FALLBACK_REQUIRED` with `fallback_reason: "missing-output"` and an arm
+status of `missing-output`. A known workload exit code remains on that arm. If
+the node reports `died` without a known exit code, the arm keeps return code 2
+and the error begins `exit-unknown, output missing`; other collection failures
+begin `missing-output:`. Receipt hostname or digest validation errors remain
+setup failures and are not retried as missing output.
+
+The remote wrapper returns 69 for `missing-output` and asks the caller to retry
+remotely; it does not run the command locally. Single-arm output retains the
+daemon result and its workload exit code. Matched-pair `--json` output includes
+each arm's status and return code, plus its receipt or missing-output reason,
+and preserves the daemon's terminal result file. Pair failure differences are
+not reported when either arm has no receipt.
+
 ## Node admission and recovery
 
 Every project sharing a physical box uses the same node managed root and
@@ -427,33 +567,62 @@ Admission is allowed while either measured CPU use is below 95% or load1 is
 below twice the physical core count, provided a token is free and the host
 memory/CPU floor does not refuse capacity. A box is full only when CPU use is
 at least 95% and load1 is at least twice the physical core count. This is the
-owner rule (2026-10-19). The checked-in 28-core Studio config sets each token
+owner rule (2026-10-19). The checked-in 28-core example config sets each token
 cap to 28; project configs may set a different cap. Box choice ranks
-eligible measured headroom and rotates ties across boxes. The configured server is verified during
-placement. Pinned connections preserve verification of the configured server;
-verification failures refuse the run. Admitted runs keep using the server that
-was verified at admission.
-Receipts retain the expected and measured hostnames. On completion, the daemon
-verifies that the status sample and receipt agree on the measured hostname, then
-retains the receipt if that host differs from the expected one.
+eligible measured headroom and rotates ties across boxes. The configured
+server is verified during placement. The work-creating RPC and admitted
+follow-up operations stay pinned to the measured SSH peer address from that
+verification. Control operations also check the expected hostname.
+Verification failures refuse the run. Receipts retain the expected and measured
+hostnames. On completion, the daemon verifies that the status sample and
+receipt agree on the measured hostname, then retains the receipt if that host
+differs from the expected one.
 The receipt records `box_id` and `expected_hostname` for the admitted placement
 and `measured_hostname` for the host that ran it. Python, Node, and Git
 are checked before admission; a missing tool makes the box ineligible.
 Command requests bootstrap a cached venv from `test_requirements`, hashing
 recursively included `-r`/`--requirement` and `-c`/`--constraint` files plus
-interpreter identity. Each box and repo has one bare mirror under
+interpreter identity. A project profile can instead select
+`environment.project_file` from the checked out tree; the file content,
+selected extras, and interpreter identity key that venv, and the node installs
+only the selected dependencies inside it. Each project run clones that cache
+into its lease scratch directory, installs the checkout editable with
+`--no-deps`, and removes the private venv when the lease ends. The profile
+receipt records whether the private environment used an APFS clone or a full
+copy fallback. Receipts expose each active exact version or Git commit under
+`pinned_packages`, with the installed version or commit and a match flag.
+Each box and repo has one bare mirror under
 `<managed-root>/repos/<repo>/mirror.git`, immutable base trees under
-`bases/<commit>`, and an atomic `bases/current` commit pointer. A seat is
-re-created as a same-volume APFS clone from its selected base. Its checkout
-gets its own Git metadata and index, with object alternates to the mirror; a
-clone failure is a typed setup failure and never falls back to a full copy.
-Active leases pin their base generations and any bundle prerequisite commits.
-The next run re-clones its seat from the base, so prior ignored files and
-outputs do not survive reuse.
+`bases/<commit>`, and an atomic `bases/current` commit pointer. Seats persist
+between leases. Each lease checks out the requested commit, cleans ignored and
+untracked outputs, and reapplies overlays and sibling links. Sparse checkout,
+initialized submodules, an unusable checkout, or a failed update forces a
+re-mint from a clean base. Legacy unstamped generations are rebuilt before use.
+New bases carry a format stamp beside the generation, outside the checkout.
+
+Minting uses a same-volume APFS clone, with a deadline-bounded plain-copy
+fallback. Each seat has its own Git metadata and index, with object alternates
+to the mirror. The lease records `in-place`, `apfs-clone`, or `plain-copy`.
+Active leases pin the workload commit and mint-base commit separately, as well
+as bundle prerequisites. Seats age from their recorded mint time and re-mint
+from the newest base after seven days. An unchanged current base is refreshed
+with the same clone/copy path; the seat's new mint time prevents repeated
+age-out on the next lease. Healthy idle seats retain their checkouts and pin
+their mint bases, subject to the bounded base-generation retention policy.
 
 The remote watcher uses three bounded phases. Setup has a 300-second budget,
-execution uses `runner.timeout_seconds`, and finalization has a separate
-300-second budget to collect the node's result after execution or cancellation.
+execution allows `runner.timeout_seconds` of process-tree CPU time, and
+finalization has a separate 300-second budget to collect the node's result
+after execution or cancellation. The node's default wall backstop is
+`max(3 × runner.timeout_seconds, runner.timeout_seconds + 6 hours)`; a command
+override's `wall_timeout_seconds` replaces that backstop for its runs. CPU time
+tracks workload independent of Studio co-tenancy; wall time is the escape hatch
+for a wedged workload that consumes no CPU. The node reports whether the CPU or
+wall limit fired, elapsed wall and CPU seconds, and the last stdout byte count.
+Its lease heartbeat lets the client wait through the configured wall cap while
+the node continues to report admitted execution; a stale heartbeat restores the
+bounded result deadline. The client never treats an accepted node run as safe
+for local fallback.
 The node starts its 300-second setup budget after receiving the command. This is
 separate from the workload timeout, so a short workload timeout cannot cut off
 provisioning and a long workload does not extend provisioning indefinitely. The
@@ -470,71 +639,77 @@ entries. Expiry returns `status: setup-failed` with
 when the pool lock remains held.
 
 The node writes durable PID + incarnation token + run directory before it
-accepts the command. The workload inherits the token flock, and the node also
-keeps an explicit lease state. `admitted`, `running`, and `draining` reserve
-the token index and the slot whether or not the flock is still held. Closing
-a file descriptor does not release capacity. Cleanup sets `draining` under
-the admission lock, kills the tree, and writes `released` under that same
-lock only after the tree is proved dead. `UNKNOWN` stays `draining`. One
-host-level authority file pins the managed root; a second root on that box
-is rejected. Reaping and lease listing read node state through the same
-`remote_exec` primitive, including leases still stored under
+accepts the command. The workload runs as a detached child with its own
+session and process group; stdin is detached and stdout/stderr go to the run
+files. The parent records the child's PID, start token, and process group in
+the lease and fsyncs both identity records before opening the command gate.
+The command and its descendants inherit a unique
+`GOALFLIGHT_REMOTE_CI_LEASE=<lease-id>` marker. Cleanup scans same-uid process
+arguments with macOS `KERN_PROCARGS2`, checks each match against its PID and
+kernel start token, and also scans the recorded process group for ordinary
+children. It signals each verified PID, then repeats the census and holds
+capacity until both proofs are empty. An incomplete or unreadable census
+stays `draining`.
+
+`admitted`, `running`, and `draining` reserve the token index and slot whether
+or not the flock is still held. Closing a file descriptor does not release
+capacity. One host-level authority file pins the managed root; a second root
+on that box is rejected. Reaping and lease listing read node state through the
+same `remote_exec` primitive, including leases still stored under
 `<managed-root>/admission/runs/` from the layout before runs moved to
 `<managed-root>/runs/`. There is no controller-side copy of the lease and no
 request-state mirror. A live owner that has dropped the lease releases it on
-its next reap or admission wait. Another host still treats that live owner
-as busy. An admitted holder that never receives a command or a release drops
-the token after 30 seconds. A holder killed before the workload starts is
-released on the next admission once the slot is proved empty. After the
-command deadline, reap kills the workload's own session: SIGTERM, a short
-grace, then SIGKILL. `clear` does the same before the deadline and appends
-an audit line.
+its next reap or admission wait. Another host still treats that live owner as
+busy. An admitted holder that never receives a command or release drops the
+token after 30 seconds. A holder killed before the workload starts is released
+on the next admission once the slot is proved empty. A dead holder is reaped
+immediately when its group can be verified and killed. `clear` does the same
+before the deadline and appends an audit line.
 
-Cancellation compares all identity fields, requires `expected_owner`, and asks
-the proven holder to kill its own workload tree. It never signals a guessed
-PID. A stale owner cannot cancel a lease owned by a different controller.
-Reaping also requires proof that the
-owning controller is dead before it cancels a live holder; liveness from
-another controller host or an unavailable probe is unknown and cannot
-authorize that cancellation. A dead holder is reaped immediately: its
-launchd job is removed and its tree is killed. The token stays until that
-tree is proved dead. A cwd snapshot that misses the occupant, or that cannot
-prove a matching pid is gone, keeps capacity. A launch intent is durable before submit. The workload wrapper's first act
-is to record its pid, start token, and coalition. An intent whose job is
-not listed is released only when that incarnation is dead and its coalition
-has no members. A missing identity is unknown: it is held for a bounded
-window from the intent time, then still kept and marked unproven. An empty
-cwd is not that proof. A launchctl or cwd command that times out is unknown
-and keeps capacity. Past
-the deadline the same kill records the deadline outcome.
-Cleanup signals a process in a slot only when that slot's
-current lease is the run being cleaned, so a stale reap cannot kill the next
-occupant. An unresolved slot stays reserved.
+Cancellation checks all identity fields, requires `expected_owner`, and asks
+the proven holder to terminate verified process incarnations for that lease.
+It never signals a guessed PID. A stale owner cannot cancel a lease owned by a different
+controller. Reaping also requires proof that the owning controller is dead
+before it cancels a live holder; liveness from another controller host or an
+unavailable probe is unknown and cannot authorize that cancellation. Cleanup
+is scoped to the lease marker and its recorded process group, so a stale reap
+cannot kill the next occupant. A descendant that clears its marker, starts a
+separate session, and leaves the managed seat can escape both process censuses;
+a process still using the seat as its current directory continues to block
+release through the existing cwd check.
 
-The workload is a launchd job (`launchctl submit`), not a child of the
-holder. The job label is written to the lease before submit, and the
-workload waits until that lease also records the coalition id. launchd gives
-that job its own resource coalition. Descendants
-inherit the coalition across `fork`, `setsid`, and a parent exiting.
-`proc_listcoalitions` is not in libproc. Members are enumerated without root
-by `proc_listallpids` plus `proc_pidinfo` flavor 20
-(`PROC_PIDCOALITIONINFO`): two `uint64` ids and three reserved fields, 40
-bytes. The first id is the resource coalition. On this Mac (uid 501, no
-root) a submitted `/bin/sleep` landed in coalition `(35944, 35945)` while
-the login session was `(5738, 5739)` (891 processes). After the job's
-parent exited, the setsid child was reparented to pid 1 and was still the
-only member of the job coalition. A grandchild spawned from a `SIGTERM`
-handler was in the same coalition. Cleanup signals each member only when
-its pid, start time, and coalition still match the incarnation recorded for
-it, including the `SIGKILL` after the grace period. A failed, partial, or
-inconsistent member read is unknown, not an empty tree. Exit status is taken
-from `launchctl list` before the job is removed; a missing status is not
-success. A failed `launchctl remove` stays on the draining lease and reap
-retries it. The login-session coalition
-is never a kill target. If submit does not yield a private coalition, or
-the pid list cannot be read, the lease stays `draining`. That is the
-residual: a workload that was not launched as its own job cannot be named
-without sweeping the session, so it is left held.
+Older leases with `launch_label` continue through the launchd listing,
+coalition, cancellation, and GC compatibility path until those leases drain.
+New runs do not call `launchctl submit`. Health, enqueue, and status each run a
+bounded reap pass for process-group leases, so their recovery does not depend
+on the resident GUI admit-loop agent. The launchd compatibility path remains
+available through explicit clear and GC operations. Node health depends on the
+configured Python, Node, Git, and load checks, not a GUI login.
+
+Rollback caveat: an older node helper cannot reap a
+`launch_method: process-group` lease and fails closed, leaving its token and
+seat reserved. Before rolling back the helper, clear every such lease with the
+current helper using its run directory and lease token, then confirm status is
+`released`. If rollback has already happened, reinstall the current
+content-addressed helper and run the same clear/status sequence. Do not delete
+the lease or free its token by hand.
+
+To check detached survival on a node, use the currently installed
+content-addressed helper from `<managed-root>/helpers/remote-ci/` and run both
+phases through SSH. The first SSH call exits after launching the workload; the
+second waits for its receipt and confirms the process exited:
+
+```sh
+NODE_HELPER='<managed-root>/helpers/remote-ci/goalflight_remote_ci_node-<sha>.py'
+MANAGED_ROOT='<managed-root>'
+TEST_ID=$(ssh example-box-1 "python3 '$NODE_HELPER' survival-test --managed-root '$MANAGED_ROOT' launch" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["test_id"])')
+ssh example-box-1 "python3 '$NODE_HELPER' survival-test --managed-root '$MANAGED_ROOT' verify '$TEST_ID'"
+```
+
+Finding: remote worker dispatch started on a Studio may still need a GUI login
+and an unlocked login keychain for its credentials. This node workload change
+does not alter that dispatch path.
 
 Each repo's seats are `repos/<repo>/seats/s-01`…`s-N`, not a checkout per SHA
 and not under `$HOME`. The controller passes `repo` from its config (omitted
@@ -546,6 +721,25 @@ body can be deleted. Released run bodies are capped by age and count;
 A conflicting cap still refuses enqueue; list and reap do not, so a corrected
 config can recover.
 
+The node's `gc` operation and resident admission loop also run a bounded
+payload pass. It keeps admitted, queued, running, cancelling, unreadable, and
+unreconciled leases untouched. A released lease is eligible only after its
+result is durably indexed and six hours have passed since release. That grace
+exceeds the 8,820-second maximum client result deadline, while the indexed
+result receipt and capped stdout/stderr tails remain available for late status
+and fetch requests. The pass removes the source bundle, leftover workload
+scratch, and an obsolete seat checkout only when the free slot marker still
+names that lease. A healthy persistent checkout with a valid recorded mint
+base survives this six-hour cleanup. It caps stored stream files to the configured result tail and keeps
+lease/result/exit metadata. Whole run bodies retain the existing success/failure
+ages and count caps (seven days for success, fourteen for failure).
+
+Each pass stops at eight seconds or 2 GiB of logical file bytes. Dry runs report
+the same candidate byte totals by class. Repository GC keeps the current base,
+the two newest generations, and every lease-pinned generation; it removes older
+unpinned generations under the repo pool lock. The resident admission loop
+repeats GC every ten minutes.
+
 A finished run names one of four outcomes in `result.json` `status`. They are not interchangeable, and a capacity refusal is never a dead workload:
 
 | Outcome | `status` | exit | Meaning |
@@ -553,7 +747,7 @@ A finished run names one of four outcomes in `result.json` `status`. They are no
 | Refused to start | `capacity-refused` | 75 | Retryable. Memory or CPU floor, or the pool cannot start the job. Not death. Exit 77 is not used. |
 | Workload died | `died` | the process exit, or 2 when the process never produced one | A verified command exit is a RED verdict. If the exit is unknown or the box is unverified, the wrapper falls back locally. |
 | Cancelled | `cancelled` | 130 | An owner cancelled the run. |
-| Deadline | `deadline` | 124 | The run's deadline passed. |
+| Deadline | `killed-by-deadline` | 124 | The CPU or wall limit passed; `deadline_kind` is `cpu` or `wall`, with elapsed wall/CPU seconds and the last progress byte count. |
 
 The host guard refuses a start by writing `<managed-root>/admission/resource-floor.json` as `{"refuse": "capacity"}`. The node does not exec, frees the token, and records `capacity-refused`. A normal completion is `status: completed` with the workload's exit code.
 
@@ -567,3 +761,57 @@ The disconnected automatic chunking helper and its unused settings were
 removed. Bounded selections and explicit `-v` remain project policy.
 See [the runbook](../docs/remote-ci-runbook.md) for the complete schema,
 migration, identity fencing, and recovery commands.
+
+## Patch a Studio
+
+A cordon marker belongs to the Studio user's `~/.goal-flight/remote-ci-cordon.json`,
+so it is shared by every project using that box and survives reboot. It remains
+in place until `uncordon` is run. Cordon and uncordon use the configured SSH
+route, pin it to the responding peer address, and check the measured hostname
+against the box's `expected_hostname` before changing the marker. They do not
+wait for a project drain or a configuration swap.
+
+Use the installed skill's wrapper and point it at a project config containing
+the target box. This works from any current directory:
+
+```sh
+REMOTE_CI="$HOME/.goal-flight/skill/bin/goalflight-remote-ci"
+CONFIG="/path/to/project/.goal-flight/remote-ci.json"
+BOX=example-box-3
+"$REMOTE_CI" --config "$CONFIG" cordon "$BOX" --reason "macOS security update"
+"$REMOTE_CI" --config "$CONFIG" cordon-status "$BOX"
+```
+
+Upgrade the remote-CI client daemons for all projects before cordoning. Older
+clients do not recognize the additive cordoned health flag; with only a
+cordoned box available, they report an unknown health probe and cannot queue
+through that box.
+
+Repeat `cordon-status` until it reports `"empty": true` and
+`"in_flight_count": 0`. The node reads its own lease state, including work
+from every project; queued, admitted, running, draining, and active uploads
+remain visible. Cordon rejects new admissions with reason `cordoned`, while
+work admitted earlier finishes normally.
+
+Install the update through the Studio's normal authenticated maintenance
+route:
+
+```sh
+ssh <studio-ssh-alias> 'sudo softwareupdate --install --all --restart'
+```
+
+After it reboots, verify that `cordon-status` still reports the marker. The
+command checks the measured hostname against `expected_hostname` before it
+returns. Then return the Studio to the pool explicitly:
+
+```sh
+"$REMOTE_CI" --config "$CONFIG" uncordon "$BOX"
+"$REMOTE_CI" --config "$CONFIG" health
+```
+
+Health reports a cordoned box with status `cordoned`, which is an unavailable
+placement rather than a health failure. The additive v5 node response also
+uses `status: unknown` and `reason: cordoned` for older clients, so they skip
+the box without treating the normal response as a transport failure. When the
+project has a remote-CI config, `goalflight doctor` also lists cordoned Studios
+as informational status lines.

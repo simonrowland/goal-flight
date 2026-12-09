@@ -397,11 +397,12 @@ def test_refresh_records_every_account_including_unreachable_ones(
     def reader(*, auth_path, timeout_s, account):
         if account == "seat":
             raise RuntimeError("reader exploded")
-        return {"ok": True, "used_percent": 12.0}
+        return {"ok": True, "used_percent": 12.0, "reset_at": NOW + 3600}
 
     path = tmp_path / "s.json"
     document = seats.refresh_states(path=path, now=NOW, reader=reader)
     assert document["seats"][""]["used_percent"] == 12.0
+    assert document["seats"][""]["reset_at"] == NOW + 3600
     # A reader failure says headroom is unknown, not that the saved login died.
     assert document["seats"]["seat"]["ok"] is False
     assert document["seats"]["seat"]["probe_state"] == "unknown"

@@ -942,6 +942,59 @@ def test_name_only_reconnect_discards_historical_ambient_nonce(
     assert len({row["nonce"] for row in rows}) == 3
 
 
+@pytest.mark.parametrize("hold_lock", [False, True])
+def test_join_reuses_session_id_after_lease_release(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, hold_lock: bool
+) -> None:
+    root = _root(monkeypatch, tmp_path)
+    monkeypatch.setenv(task.ALLOW_VOLATILE_PROJECT_ROOT_ENV, str(tmp_path))
+    identities = {
+        71001: {"pid": 71001, "start_token": "previous-controller"},
+        71002: {"pid": 71002, "start_token": "restarted-controller"},
+    }
+    monkeypatch.setattr(
+        sessions,
+        "_controller_process_identity",
+        identities.get,
+    )
+    lock_nonces: list[str] = []
+    stopped_holders: list[object] = []
+
+    def start_lock_holder(_root: Path, *, nonce: str, **_kwargs) -> object:
+        lock_nonces.append(nonce)
+        return object()
+
+    monkeypatch.setattr(sessions, "_start_lock_holder", start_lock_holder)
+    monkeypatch.setattr(
+        sessions, "_stop_lock_holder", lambda holder: stopped_holders.append(holder)
+    )
+    session_id = "reused-session-id"
+
+    first = sessions.join_controller(
+        root, "alpha", pid=71001, session_id=session_id, hold_lock=hold_lock
+    )
+    assert first["joined"] is True
+    assert first["session"]["id"] == session_id
+    assert sessions.release_session(root, pid=71001)["released"] is True
+
+    rejoined = sessions.join_controller(
+        root, "alpha", pid=71002, session_id=session_id, hold_lock=hold_lock
+    )
+
+    assert rejoined["joined"] is True, rejoined
+    assert rejoined["session"]["generation"] == first["session"]["generation"] + 1
+    assert rejoined["session"]["id"] != session_id
+    rows = journal.Journal(root).lease_records(include_ended=True)
+    assert len(rows) == 2
+    assert [row["state"] for row in rows].count("ACTIVE") == 1
+    assert len({row["nonce"] for row in rows}) == 2
+    if hold_lock:
+        assert lock_nonces == [first["session"]["id"], rejoined["session"]["id"]]
+        assert stopped_holders == []
+    else:
+        assert lock_nonces == []
+
+
 def test_controller_startup_reconnects_dead_pid_lease_without_takeover(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

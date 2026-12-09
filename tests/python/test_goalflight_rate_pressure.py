@@ -294,7 +294,7 @@ def test_detect_try_again_at_pattern():
 
 def test_limit_signature_carries_measured_kind_and_timing_evidence():
     """Exhausted specimen is verbatim from the 2026-08-05
-    seat-probe-d78343/ctrl-registry tails under /tmp/goal-flight-501/dispatch.
+    synthetic seat-probe/controller-registry tails under the test temporary directory.
     The transient specimen uses the standard HTTP 429 + Retry-After carrier;
     the generic rate-limit line deliberately supplies no distinguishing fact.
     """
@@ -493,17 +493,17 @@ def _three_openai_seat_billing():
         "min_reader_version": 1,
         "accounts": [
             {
-                "account_key": "25ca6b",
+                "account_key": "000001",
                 "limit_pool_id": "openai-simon",
                 "agent_labels": shared_labels,
             },
             {
-                "account_key": "cf9f50",
+                "account_key": "000002",
                 "limit_pool_id": "openai-tim",
                 "agent_labels": shared_labels,
             },
             {
-                "account_key": "d78343",
+                "account_key": "000003",
                 "limit_pool_id": "openai-default",
                 "agent_labels": shared_labels,
             },
@@ -558,7 +558,7 @@ def test_real_ledger_distribution_treats_default_as_placeholder():
     """The measured default records fall back by label, never one cross-provider seat."""
     distribution = {
         "claude": {"default": 2},
-        "codex": {"25ca6b": 85, "default": 11, "cf9f50": 19, "d78343": 10, "4c9435": 5},
+        "codex": {"000001": 85, "default": 11, "000002": 19, "000003": 10, "000004": 5},
         "codex-acp": {None: 8},
         "cursor": {"default": 3},
         "grok-code": {"default": 61},
@@ -601,8 +601,8 @@ def test_real_ledger_distribution_treats_default_as_placeholder():
         counts.get("provider-ambiguous:anthropic-session"),
         2,
     )
-    assert_eq("real OpenAI seat one", counts.get("account:openai:25ca6b"), 85)
-    assert_eq("real OpenAI seat two", counts.get("account:openai:cf9f50"), 19)
+    assert_eq("sample OpenAI seat one", counts.get("account:openai:000001"), 85)
+    assert_eq("sample OpenAI seat two", counts.get("account:openai:000002"), 19)
     assert_eq(
         "configured ambiguous labels retain provider-separated ambiguous keys",
         {agent: rp._budget_key_for_record({"account": "default"}, agent, pool_map=pool_map)
@@ -618,7 +618,7 @@ def test_real_ledger_distribution_treats_default_as_placeholder():
     # recommended_caps (no actuator).
     out = rp.recommend(counts, {label: 10 for label in rp.AGENT_TO_PROVIDER}, pool_map=pool_map)
     entries = {entry["budget_key"]: entry for entry in out["providers_under_pressure"]}
-    ledger_entry = entries["account:openai:cf9f50"]
+    ledger_entry = entries["account:openai:000002"]
     assert_eq(
         "real ledger alias resolves every OpenAI dispatch label",
         ledger_entry["labels"],
@@ -675,15 +675,15 @@ def test_pressure_isolated_by_dispatch_seat_with_shared_labels():
     records = []
     for idx in range(3):
         record = _build_record("codex", "blocked_session_limit", recent_iso, f"dead-{idx}")
-        record.update({"effective_account": "cf9f50", "account": "cf9f50"})
+        record.update({"effective_account": "000002", "account": "000002"})
         records.append(record)
     for idx in range(41):
         record = _build_record("codex", "complete", recent_iso, f"live-{idx}")
-        record.update({"effective_account": "25ca6b", "account": "25ca6b"})
+        record.update({"effective_account": "000001", "account": "000001"})
         records.append(record)
 
     counts = rp.pressure_per_provider(records, window_seconds=600, now_ts=now, pool_map=pool_map)
-    assert_eq("only the exhausted seat is pressured", counts, {"account:openai:cf9f50": 3})
+    assert_eq("only the exhausted seat is pressured", counts, {"account:openai:000002": 3})
 
 
 def test_pressure_account_preference_fallback_and_model_scope():
@@ -699,13 +699,13 @@ def test_pressure_account_preference_fallback_and_model_scope():
     recent_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now - 60))
 
     effective = _build_record("codex", "blocked_session_limit", recent_iso, "effective")
-    effective.update({"effective_account": "25ca6b", "account": "cf9f50"})
+    effective.update({"effective_account": "000001", "account": "000002"})
     account = _build_record("codex", "blocked_session_limit", recent_iso, "account")
-    account["account"] = "cf9f50"
+    account["account"] = "000002"
     label = _build_record("grok", "blocked_session_limit", recent_iso, "label")
     model = _build_record("codex", "failed", recent_iso, "model")
     model.update({
-        "effective_account": "cf9f50",
+        "effective_account": "000002",
         "error": "ERROR: Selected model is at capacity. Please try a different model.",
     })
 
@@ -719,8 +719,8 @@ def test_pressure_account_preference_fallback_and_model_scope():
         "seat fallback order plus label/model exceptions",
         counts,
         {
-            "account:openai:25ca6b": 1,
-            "account:openai:cf9f50": 1,
+            "account:openai:000001": 1,
+            "account:openai:000002": 1,
             "pool:grok-house": 1,
             "agent:codex": 1,
         },
@@ -732,7 +732,7 @@ def test_unknown_account_is_own_key_but_missing_billing_keeps_legacy_key():
     now = time.time()
     recent_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now - 60))
     record = _build_record("codex", "blocked_session_limit", recent_iso, "unknown")
-    record["account"] = "4c9435"
+    record["account"] = "000004"
 
     configured = rp.pressure_per_provider(
         [record],
@@ -758,10 +758,10 @@ def test_unknown_account_is_own_key_but_missing_billing_keeps_legacy_key():
         now_ts=now,
         pool_map={"codex": "openai-default"},
     )
-    assert_eq("unknown configured seat gets its own key", configured, {"account:openai:4c9435": 1})
+    assert_eq("unknown configured seat gets its own key", configured, {"account:openai:000004": 1})
     assert_eq("missing billing keeps provider key", missing, {"provider:openai": 1})
     assert_eq("empty billing keeps provider key", empty, {"provider:openai": 1})
-    assert_eq("plain configured map still isolates unknown seat", plain_configured_map, {"account:openai:4c9435": 1})
+    assert_eq("plain configured map still isolates unknown seat", plain_configured_map, {"account:openai:000004": 1})
 
 
 def test_pressure_recommend_round_trip_caps_pool_and_declared_seat():
@@ -1109,6 +1109,30 @@ def test_collect_records_reads_files():
             p.unlink()
         runs.rmdir()
         state_dir.rmdir()
+
+
+def test_collect_records_skips_record_deleted_after_listing():
+    with tempfile.TemporaryDirectory() as td:
+        runs = Path(td) / "runs.d"
+        runs.mkdir()
+        vanished = runs / "vanished.json"
+        survivor = runs / "survivor.json"
+        vanished.write_text('{"dispatch_id":"vanished"}', encoding="utf-8")
+        survivor.write_text('{"dispatch_id":"survivor"}', encoding="utf-8")
+        original = Path.read_text
+
+        def delete_during_read(path, *args, **kwargs):
+            if path == vanished:
+                path.unlink()
+                raise FileNotFoundError(path)
+            return original(path, *args, **kwargs)
+
+        Path.read_text = delete_during_read
+        try:
+            records = rp.collect_records(Path(td))
+        finally:
+            Path.read_text = original
+        assert_eq("vanished row absent", records, [{"dispatch_id": "survivor"}])
 
 
 def test_collect_records_rejects_malformed_record() -> None:

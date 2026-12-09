@@ -161,6 +161,32 @@ def test_same_account_resume_is_preferred(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert "--resume-reconstruction" not in argv
 
 
+def test_grok_resume_refuses_zero_cap_account_with_fresh_dispatch_guidance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    record = _record(tmp_path)
+    conf = tmp_path / "capacity.local.json"
+    conf.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("GOALFLIGHT_CAPACITY_CONF", str(conf))
+    monkeypatch.setattr(
+        D.goalflight_capacity, "ACCOUNT_CAPS", {"grok": {"old": 0}}
+    )
+
+    with pytest.raises(D.DispatchUsageError) as exc:
+        D._resume_launch_argv(
+            _source(record),
+            child_dispatch_id="grok-child",
+            prompt_path=Path(record["prompt_path"]),
+            resume_args=_resume_args(),
+        )
+    message = str(exc.value)
+    assert "resume refused" in message
+    assert "old" in message
+    assert "cap=0" in message
+    assert str(conf) in message
+    assert "re-dispatch fresh on another account" in message
+
+
 def test_invalid_grok_target_refuses_before_resume_side_effects(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -481,7 +507,14 @@ def test_fallback_uses_measured_selector_not_configured_order(
     )
 
     assert _option(argv, "--account") == "good"
-    assert calls == [{"model": None, "exclude": {"old"}, "named_only": True}]
+    assert calls == [
+        {
+            "model": None,
+            "exclude": {"old"},
+            "named_only": True,
+            "project_root": Path(record["worker_cwd"]),
+        }
+    ]
 
 
 def test_resume_model_override_reaches_grok_admission(

@@ -226,16 +226,16 @@ function fleetPayload(overrides) {
     remote: { available: true, history_excluded: 0, nodes: [], workers: [] },
     controllers: [],
     projects: [{
-      project_id: "kiln-abc123",
-      name: "kiln",
+      project_id: "sample-repo-abc123",
+      name: "sample-repo",
       registered: true,
       last_seen: "2030-01-01T00:02:00Z",
       skill_version: "1.3.0",
       history_excluded: 0,
-      parent_project_id: "kiln-abc123",
-      parent_name: "kiln",
+      parent_project_id: "sample-repo-abc123",
+      parent_name: "sample-repo",
       worktree_name: null,
-      repo_identity: "github.com/simonrowland/kiln",
+      repo_identity: "github.com/simonrowland/sample-repo",
       queue: {
         depth: 7,
         lanes: [{ agent: "codex", count: 5 }, { agent: "claude", count: 2 }],
@@ -260,9 +260,9 @@ function controllerRow(overrides) {
     controller_key: "ctl",
     label: "ctl",
     project_id: "p",
-    project_name: "battery-tool-v2",
+    project_name: "sample-tool-v2",
     parent_project_id: "p",
-    parent_name: "battery-tool-v2",
+    parent_name: "sample-tool-v2",
     controller_liveness_state: "ALIVE",
     in_flight_count: 1,
     owned_live: 1,
@@ -971,7 +971,7 @@ print(json.dumps({
   const { byId } = loadConsole(kept, attentionPayload({ items: [] }));
   const all = [byId.machine, byId.fleet, byId["live-status"]].map((node) => node.textContent).join("|");
   assert("incomplete last-good fleet still shows prior rows plus the error", [
-    all.includes("kiln") || all.includes("local-"),
+    all.includes("sample-repo") || all.includes("local-"),
     all.includes("budget:TimeoutExpired"),
     all.includes("Untrusted: fleet"),
   ].every(Boolean));
@@ -984,17 +984,17 @@ print(json.dumps({
     registry_deep_sampled: 4,
     registry_unsampled: 436,
     registry_unsampled_projects: [
-      { name: "kiln-old", project_id: "kiln-old-aaa", repo_identity: null, last_seen: null },
+      { name: "sample-repo-old", project_id: "sample-repo-old-aaa", repo_identity: null, last_seen: null },
       { name: "papers-propulsion", project_id: "pp-bbb", repo_identity: null, last_seen: null },
-      { name: "project", project_id: "project-b6a85f68da", repo_identity: "github.com/simonrowland/regolith-pyrolysis-simulator", last_seen: null },
+      { name: "project", project_id: "project-b6a85f68da", repo_identity: "github.com/simonrowland/sample-project-analysis", last_seen: null },
       { name: "project", project_id: "project-95bdb94978", repo_identity: null, last_seen: null },
     ],
   }), attentionPayload({ items: [] }));
   assert("truncated registry names omitted projects", [
     byId.machine.textContent.includes("+436 registered projects unsampled"),
-    byId.machine.textContent.includes("kiln-old"),
+    byId.machine.textContent.includes("sample-repo-old"),
     byId.machine.textContent.includes("papers-propulsion"),
-    byId.machine.textContent.includes("simonrowland/regolith-pyrolysis-simulator"),
+    byId.machine.textContent.includes("simonrowland/sample-project-analysis"),
     byId.machine.textContent.includes("project · 95bdb94978"),
     !/\bproject, project\b/.test(byId.machine.textContent),
   ].every(Boolean));
@@ -1813,8 +1813,8 @@ async function testInteractiveHistoryAndKeyedRows() {
       fleetPayload({
         controllers: [
           {
-            controller_key: "p:battery-tool-v2",
-            label: "battery-tool-v2",
+            controller_key: "p:sample-tool-v2",
+            label: "sample-tool-v2",
             project_id: "p",
             project_name: "battery",
             parent_project_id: "p",
@@ -1824,7 +1824,7 @@ async function testInteractiveHistoryAndKeyedRows() {
             owned_live: 0,
             last_seen: "2026-01-01T00:00:00Z",
             generation: 1,
-            retire_command: "python3 scripts/goalflight_session_status.py --retire battery-tool-v2",
+            retire_command: "python3 scripts/goalflight_session_status.py --retire sample-tool-v2",
           },
           {
             controller_key: "p:battery-main",
@@ -1852,15 +1852,15 @@ async function testInteractiveHistoryAndKeyedRows() {
     );
     assert("controllers panel shows live rows and collapses dead leftovers", [
       liveLabels.includes("battery-main"),
-      !liveLabels.includes("battery-tool-v2"),
+      !liveLabels.includes("sample-tool-v2"),
       toggle && toggle.textContent.includes("1 dead"),
       toggle && toggle.getAttribute("aria-expanded") === "false",
-      !byId["fleet-section"].textContent.includes("--retire battery-tool-v2"),
+      !byId["fleet-section"].textContent.includes("--retire sample-tool-v2"),
     ].every(Boolean));
     toggle.click();
     assert("dead controller disclosure shows the retire command", [
-      byId["fleet-section"].textContent.includes("battery-tool-v2"),
-      byId["fleet-section"].textContent.includes("python3 scripts/goalflight_session_status.py --retire battery-tool-v2"),
+      byId["fleet-section"].textContent.includes("sample-tool-v2"),
+      byId["fleet-section"].textContent.includes("python3 scripts/goalflight_session_status.py --retire sample-tool-v2"),
       toggle.getAttribute("aria-expanded") === "true",
     ].every(Boolean));
     void api;
@@ -1936,23 +1936,23 @@ async function testInteractiveHistoryAndKeyedRows() {
       fleetPayload({
         projects: [
           projectRow(mainWorkers, {
-            project_id: "battery", name: "battery-tool-v2",
-            parent_project_id: "battery", parent_name: "battery-tool-v2", worktree_name: null,
-            repo_identity: "github.com/timdrpp/battery-tool-v2"
+            project_id: "battery", name: "sample-tool-v2",
+            parent_project_id: "battery", parent_name: "sample-tool-v2", worktree_name: null,
+            repo_identity: "github.com/sample-org/sample-tool-v2"
           }),
           projectRow(adapterWorkers, {
             project_id: "bt-adapter", name: "bt-adapter",
-            parent_project_id: "battery", parent_name: "battery-tool-v2", worktree_name: "bt-adapter",
-            repo_identity: "github.com/timdrpp/battery-tool-v2"
+            parent_project_id: "battery", parent_name: "sample-tool-v2", worktree_name: "bt-adapter",
+            repo_identity: "github.com/sample-org/sample-tool-v2"
           }),
         ],
         controllers: [{
           controller_key: "battery:webui",
           label: "webui",
           project_id: "battery",
-          project_name: "battery-tool-v2",
+          project_name: "sample-tool-v2",
           parent_project_id: "battery",
-          parent_name: "battery-tool-v2",
+          parent_name: "sample-tool-v2",
           controller_liveness_state: "ALIVE",
           in_flight_count: 2,
           owned_live: 2,
@@ -1964,7 +1964,7 @@ async function testInteractiveHistoryAndKeyedRows() {
       attentionPayload({ items: [] })
     );
     assert("worktree projects group under the parent repo band", [
-      byId.fleet.textContent.includes("timdrpp/battery-tool-v2"),
+      byId.fleet.textContent.includes("sample-org/sample-tool-v2"),
       byId.fleet.textContent.includes("2 checkouts") || byId.fleet.textContent.includes("bt-adapter"),
       byId.fleet.textContent.includes("webui-adapter"),
     ].every(Boolean));
@@ -1975,16 +1975,16 @@ async function testInteractiveHistoryAndKeyedRows() {
     assert("controller expansion lists owned workers by worktree name, not a raw path", [
       byId["fleet-section"].textContent.includes("webui-main"),
       byId["fleet-section"].textContent.includes("webui-adapter"),
-      byId["fleet-section"].textContent.includes("timdrpp/battery-tool-v2 / bt-adapter"),
+      byId["fleet-section"].textContent.includes("sample-org/sample-tool-v2 / bt-adapter"),
       !byId["fleet-section"].textContent.includes("/Users/"),
     ].every(Boolean));
   }
 
   {
-    const shared = "github.com/timdrpp/battery-tool-v2";
+    const shared = "github.com/sample-org/sample-tool-v2";
     const cloneA = projectRow([workerRow({ dispatch_id: "clone-a-live" })], {
-      project_id: "bt-main", name: "battery-tool-v2",
-      parent_project_id: "bt-main", parent_name: "battery-tool-v2",
+      project_id: "bt-main", name: "sample-tool-v2",
+      parent_project_id: "bt-main", parent_name: "sample-tool-v2",
       repo_identity: shared,
     });
     const cloneB = projectRow([workerRow({ dispatch_id: "bt-verify-live" })], {
@@ -2002,10 +2002,10 @@ async function testInteractiveHistoryAndKeyedRows() {
       parent_project_id: "scratch-right", parent_name: "scratch",
       repo_identity: null,
     });
-    const solo = projectRow([workerRow({ dispatch_id: "kiln-live" })], {
-      project_id: "kiln-id", name: "kiln-checkout",
-      parent_project_id: "kiln-id", parent_name: "kiln-checkout",
-      repo_identity: "github.com/simonrowland/kiln",
+    const solo = projectRow([workerRow({ dispatch_id: "sample-repo-live" })], {
+      project_id: "sample-repo-id", name: "sample-repo-checkout",
+      parent_project_id: "sample-repo-id", parent_name: "sample-repo-checkout",
+      repo_identity: "github.com/simonrowland/sample-repo",
     });
     const { byId } = loadConsole(
       fleetPayload({ projects: [cloneA, cloneB, unlinkedA, unlinkedB, solo] }),
@@ -2019,13 +2019,13 @@ async function testInteractiveHistoryAndKeyedRows() {
       .filter((node) => node.className === "proj-path")
       .map((node) => node.textContent);
     assert("separate clones of one GitHub repo share one owner/name band", [
-      titles.filter((title) => title === "timdrpp/battery-tool-v2").length === 1,
+      titles.filter((title) => title === "sample-org/sample-tool-v2").length === 1,
       fleetText.includes("2 checkouts"),
       fleetText.includes("clone-a-live"),
       fleetText.includes("bt-verify-live"),
     ].every(Boolean));
     assert("multi-checkout children show a display label and live worker count", [
-      titles.includes("battery-tool-v2"),
+      titles.includes("sample-tool-v2"),
       titles.includes("bt-verify"),
       pathBits.filter((text) => text.includes("1 live")).length >= 2,
     ].every(Boolean));
@@ -2040,9 +2040,9 @@ async function testInteractiveHistoryAndKeyedRows() {
       pathBits.filter((text) => text === "2 checkouts").length === 1,
     ].every(Boolean));
     assert("a repo with one checkout renders flat, without a nested checkout list", [
-      titles.includes("simonrowland/kiln"),
+      titles.includes("simonrowland/sample-repo"),
       !fleetText.includes("1 checkouts"),
-      fleetText.includes("kiln-live"),
+      fleetText.includes("sample-repo-live"),
     ].every(Boolean));
     // Mutation control: parent-checkout grouping cannot unify these clones.
     assert("parent ids stay distinct so a directory lens would have split the clones", [
@@ -2053,7 +2053,7 @@ async function testInteractiveHistoryAndKeyedRows() {
   }
 
   {
-    const shared = "github.com/timdrpp/battery-tool-v2";
+    const shared = "github.com/sample-org/sample-tool-v2";
     const live = projectRow([workerRow({ dispatch_id: "bt-live" })], {
       project_id: "bt-live-id", name: "bt-live",
       repo_identity: shared,
@@ -2076,7 +2076,7 @@ async function testInteractiveHistoryAndKeyedRows() {
       attentionPayload({ items: [] })
     );
     assert("multi-checkout repos collapse idle checkouts by default", [
-      byId.fleet.textContent.includes("timdrpp/battery-tool-v2"),
+      byId.fleet.textContent.includes("sample-org/sample-tool-v2"),
       byId.fleet.textContent.includes("2 checkouts"),
       byId.fleet.textContent.includes("bt-live"),
       !byId.fleet.textContent.includes("bt-idle"),
@@ -2097,7 +2097,7 @@ async function testInteractiveHistoryAndKeyedRows() {
   }
 
   {
-    const repo = "github.com/timdrpp/battery-tool-v2";
+    const repo = "github.com/sample-org/sample-tool-v2";
     const labeled = (dispatchId, label, extras) => workerRow(Object.assign({
       dispatch_id: dispatchId,
       controller_label: label,
@@ -2119,8 +2119,8 @@ async function testInteractiveHistoryAndKeyedRows() {
           controller_state: "unowned",
         }),
       ], {
-        project_id: "battery", name: "battery-tool-v2",
-        parent_project_id: "battery", parent_name: "battery-tool-v2",
+        project_id: "battery", name: "sample-tool-v2",
+        parent_project_id: "battery", parent_name: "sample-tool-v2",
         repo_identity: repo,
       })],
       controllers: [

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import builtins
 import contextlib
+import contextvars
 import datetime as dt
 import errno
 import glob
@@ -430,11 +431,7 @@ def volatile_project_root_match(project_root: Path | str) -> tuple[Path, Path] |
 
 def _strip_managed_worktree(path: Path) -> Path:
     resolved = _resolve_loose(path)
-    parts = resolved.parts
-    for index, part in enumerate(parts[:-2]):
-        if part == ".claude" and parts[index + 1] == "worktrees":
-            return _resolve_loose(Path(*parts[:index]))
-    return resolved
+    return _git_canonical_root(resolved) or resolved
 
 
 def _git_checkout_marker_present(start: Path) -> bool:
@@ -460,6 +457,57 @@ def _git_checkout_marker_present(start: Path) -> bool:
         if parent == current:
             return False
         current = parent
+
+
+# Long-lived processes (supervisors, listeners, watchers) resolve the project
+# root on every tick, and each resolution forked two `git rev-parse` children:
+# measured ~1.5 git forks per second per supervisor, ~15% CPU each across ~17
+# controllers (2026-11-15 fleet overload). A checkout's toplevel and common dir
+# do not change while it exists, so successful answers are cached briefly.
+# Safety: a hit is reused only while `<toplevel>/.git` still has the same
+# (device, inode, mtime) as when cached, so a removed or replaced checkout
+# (for example a hollowed seat) is re-asked at once. Failures are never cached,
+# so every refusal path below behaves exactly as before.
+_GIT_ROOT_CACHE_TTL_S = 30.0
+_GIT_ROOT_CACHE: dict[str, tuple[float, tuple[int, int, int], Path, str]] = {}
+
+
+def _git_dir_signature(top: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(top / ".git")
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns)
+
+
+def _git_rev_parse_roots(start: Path) -> tuple[Path, str]:
+    """Return (toplevel, raw --git-common-dir) for ``start``; raises like check_output."""
+    key = str(start)
+    now = time.monotonic()
+    cached = _GIT_ROOT_CACHE.get(key)
+    if cached is not None:
+        cached_at, signature, top, common_raw = cached
+        if now - cached_at < _GIT_ROOT_CACHE_TTL_S and _git_dir_signature(top) == signature:
+            return top, common_raw
+        _GIT_ROOT_CACHE.pop(key, None)
+    top = Path(
+        subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(start),
+            text=True,
+            stderr=subprocess.PIPE,
+        ).strip()
+    )
+    common_raw = subprocess.check_output(
+        ["git", "rev-parse", "--git-common-dir"],
+        cwd=str(start),
+        text=True,
+        stderr=subprocess.PIPE,
+    ).strip()
+    signature = _git_dir_signature(top)
+    if signature is not None:
+        _GIT_ROOT_CACHE[key] = (now, signature, top, common_raw)
+    return top, common_raw
 
 
 def _git_canonical_root(start: Path, *, refuse_unknown: bool = False) -> Path | None:
@@ -492,20 +540,7 @@ def _git_canonical_root(start: Path, *, refuse_unknown: bool = False) -> Path | 
     subdirectory walked out of the repo.
     """
     try:
-        top = Path(
-            subprocess.check_output(
-                ["git", "rev-parse", "--show-toplevel"],
-                cwd=str(start),
-                text=True,
-                stderr=subprocess.PIPE,
-            ).strip()
-        )
-        common_raw = subprocess.check_output(
-            ["git", "rev-parse", "--git-common-dir"],
-            cwd=str(start),
-            text=True,
-            stderr=subprocess.PIPE,
-        ).strip()
+        top, common_raw = _git_rev_parse_roots(start)
     except OSError as exc:
         if refuse_unknown:
             raise TaskError(
@@ -613,7 +648,7 @@ def resolve_project_root(value: str | None = None) -> Path:
     EXPLICIT root (``--project-root <path>`` or ``GOALFLIGHT_PROJECT_ROOT``) got
     only ``_strip_managed_worktree``, which strips this tool's own
     ``.claude/worktrees/...`` layout and nothing else, so an operator's worktree
-    (``~/worktrees/bt-verify``, ``~/Repos/kiln-dofgran``) resolved to itself and
+    (``~/worktrees/bt-verify``, ``~/Repos/sample-repo-dofgran``) resolved to itself and
     was handed its own task store. Each fork then minted its own id sequence, so
     the same ``b-1141`` named different rows in different worktrees and ids cited
     between controllers pointed at the wrong work.
@@ -652,10 +687,31 @@ def resolve_project_root_for_read(value: str | None = None) -> Path | None:
     return _resolve_project_root(value, for_write=False)
 
 
+_PROJECT_ROOT_CACHE = contextvars.ContextVar("project_root_cache", default=None)
+
+
+@contextlib.contextmanager
+def _cache_project_roots():
+    """Reuse successful identities only for one dispatch invocation."""
+    token = _PROJECT_ROOT_CACHE.set({})
+    try:
+        yield
+    finally:
+        _PROJECT_ROOT_CACHE.reset(token)
+
+
 def _resolve_project_root(value: str | None = None, *, for_write: bool) -> Path | None:
     """Shared identity for write (refuse) and read (None) project-root resolution."""
     explicit = value or os.environ.get("GOALFLIGHT_PROJECT_ROOT")
     start = Path(explicit) if explicit else Path.cwd()
+    # Lexical normalization across a symlink can name a different directory.
+    # Let the original stat/git probes decide every input containing "..".
+    cache = None if ".." in start.parts else _PROJECT_ROOT_CACHE.get()
+    key = (os.path.abspath(start), tuple(sorted(
+        (name, value) for name, value in os.environ.items() if name.startswith("GIT_")
+    )))
+    if cache is not None and key in cache:
+        return cache[key]
     try:
         is_dir = start.is_dir()
     except OSError as exc:
@@ -685,8 +741,13 @@ def _resolve_project_root(value: str | None = None, *, for_write: bool) -> Path 
     if canonical is None:
         # Existing non-git directory: the path itself is the identity (tests,
         # non-git trees). This is not a fallback from a failed probe.
-        return _strip_managed_worktree(start)
-    return _strip_managed_worktree(canonical)
+        root = _strip_managed_worktree(start)
+    else:
+        root = _strip_managed_worktree(canonical)
+    if cache is not None:
+        cache[key] = root
+        cache[(os.path.abspath(root), key[1])] = root
+    return root
 
 
 def _durable_state_base() -> Path:
@@ -787,7 +848,7 @@ def _parse_utc_iso(value: Any) -> dt.datetime | None:
 
 
 def _project_registry_entry(project_root: Path, *, skill_version: str | None, now: str) -> dict[str, Any]:
-    root = _strip_managed_worktree(project_root).resolve(strict=False)
+    root = resolve_project_root(str(project_root.expanduser())).resolve(strict=False)
     # Repo identity is resolved HERE, once per registry write, and stored as a
     # scalar: consumers (fleet console grouping, aggregates) must never shell
     # git per row or per tick. None when the checkout has no origin.
@@ -811,11 +872,18 @@ def _upsert_project_registry_impl(
     throttle_s: int | float = 0,
     now: str | None = None,
 ) -> dict[str, Any]:
-    root = _strip_managed_worktree(project_root).resolve(strict=False)
+    now_text = now or utc_now()
+    entry = _project_registry_entry(project_root, skill_version=skill_version, now=now_text)
+    root = Path(entry["project_root"])
+    if volatile_project_root_match(root) is not None:
+        return {
+            "ok": True,
+            "project_root": str(root),
+            "projects_index": str(project_registry_index_path()),
+            "skipped": "volatile_project_root",
+        }
     store_dir = resolve_task_store_dir(root)
     store_meta_path = store_dir / "store-meta.json"
-    now_text = now or utc_now()
-    entry = _project_registry_entry(root, skill_version=skill_version, now=now_text)
     entry["store_dir"] = str(store_dir)
 
     existing_meta = _read_json_object(store_meta_path)
@@ -891,6 +959,89 @@ def read_project_registry() -> list[dict[str, Any]]:
     if not isinstance(projects, LIST_TYPE):
         return []
     return [dict(item) for item in projects if isinstance(item, dict)]
+
+
+def report_vanished_project_registry() -> dict[str, Any]:
+    """Classify registry roots and report journal files under stored keys."""
+    import goalflight_journal
+
+    index_path = project_registry_index_path()
+    try:
+        payload = json.loads(index_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        payload = {"projects": []}
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise TaskError(
+            f"project registry unreadable: {index_path}: {type(exc).__name__}: {exc}"
+        ) from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("projects"), LIST_TYPE):
+        raise TaskError(f"project registry has an invalid shape: {index_path}")
+
+    projects: list[dict[str, Any]] = []
+    journals_dir = goalflight_journal.journals_index_dir()
+    for index, row in enumerate(payload["projects"]):
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("project_root"), str)
+            or not row["project_root"].strip()
+        ):
+            raise TaskError(
+                f"project registry contains an invalid project row at index {index}: {index_path}"
+            )
+        raw_root = row.get("project_root")
+        try:
+            root = Path(raw_root).expanduser()
+            root_presence = _path_presence(root)
+        except (RuntimeError, ValueError):
+            root_presence = "unknown"
+        try:
+            classification = classify_registry_root(raw_root)
+        except (OSError, RuntimeError, ValueError):
+            classification = "unreachable"
+
+        raw_store_dir = row.get("store_dir")
+        store_key: str | None = None
+        journal_path: Path | None = None
+        journal_status = "unknown"
+        if isinstance(raw_store_dir, str) and raw_store_dir.strip():
+            try:
+                store_key = Path(raw_store_dir).expanduser().name
+                if store_key and store_key not in {".", ".."}:
+                    journal_path = journals_dir / store_key / goalflight_journal.JOURNAL_FILE_NAME
+                    info = os.stat(journal_path)
+                    journal_status = "present" if stat.S_ISREG(info.st_mode) else "not_regular"
+            except OSError as exc:
+                journal_status = (
+                    "missing"
+                    if exc.errno in _REGISTRY_ABSENT_ERRNOS
+                    else "unreadable"
+                )
+            except (RuntimeError, ValueError):
+                journal_status = "unreadable"
+        projects.append(
+            {
+                "project_root": raw_root,
+                "classification": classification,
+                "root_presence": root_presence,
+                "vanished": classification == "prunable",
+                "store_key": store_key,
+                "journal_path": str(journal_path) if journal_path is not None else None,
+                "journal_status": journal_status,
+                "has_durable_journal": (
+                    True if journal_status == "present"
+                    else False if journal_status in {"missing", "not_regular"}
+                    else None
+                ),
+            }
+        )
+    vanished_rows = [row for row in projects if row["vanished"]]
+    return {
+        "projects_index": str(index_path),
+        "project_count": len(projects),
+        "vanished_count": len(vanished_rows),
+        "projects": projects,
+        "vanished_rows": vanished_rows,
+    }
 
 
 _REGISTRY_ABSENT_ERRNOS = {errno.ENOENT, errno.ENOTDIR}
@@ -5508,18 +5659,20 @@ def _post_task_store_nudge(
             },
         }
 
-        def is_current_kind(envelope: dict) -> bool:
-            return gm._is_task_store_nudge_replacement(
-                envelope,
-                replacement_identity,
-            )
-
         def is_duplicate(envelope: dict) -> bool:
             envelope_payload = envelope.get("payload")
-            return is_current_kind(envelope) and isinstance(envelope_payload, dict) and str(
-                envelope_payload.get("dedup_key") or ""
-            ) == key
+            return (
+                gm._is_task_store_nudge_replacement(
+                    envelope,
+                    replacement_identity,
+                )
+                and isinstance(envelope_payload, dict)
+                and str(envelope_payload.get("dedup_key") or "") == key
+            )
 
+        # Keep task-store carriers append-only: the journal may already have
+        # assigned an older snapshot, and rewriting the file would erase the
+        # row before its controller has consumed it.
         gm.post_message(
             dispatch_id=dispatch_id,
             msg_type="user_need",
@@ -5534,7 +5687,6 @@ def _post_task_store_nudge(
             messages_dir=messages_dir,
             source={"node": "local", "adapter": "task-store", "transport": transport},
             skip_if=is_duplicate,
-            replace_if=is_current_kind,
         )
     except Exception as exc:
         if failure_key not in _NEXT_NUDGE_LOGGED_FAILURES:
@@ -5702,6 +5854,11 @@ def _cmd_maintain_registry(_store: TaskStore, args: argparse.Namespace) -> int:
         f"pruned={result['pruned']} wrote={result['wrote']} "
         f"dry_run={result['dry_run']} backup={result['backup'] or 'none'}"
     )
+    return 0
+
+
+def _cmd_registry_report(_store: TaskStore | None, _args: argparse.Namespace) -> int:
+    print(json.dumps(report_vanished_project_registry(), ensure_ascii=False, sort_keys=True))
     return 0
 
 
@@ -6161,6 +6318,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     maintain_registry.add_argument("--json", action="store_true")
     maintain_registry.set_defaults(func=_cmd_maintain_registry)
+
+    sub.add_parser(
+        "registry-report",
+        help="READ-ONLY: list vanished project roots and journal status under each stored key.",
+    ).set_defaults(func=_cmd_registry_report)
     return parser
 
 
@@ -6168,6 +6330,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.func is _cmd_registry_report:
+            return args.func(None, args)
         store = TaskStore(resolve_project_root(args.project_root))
         try:
             import goalflight_messages

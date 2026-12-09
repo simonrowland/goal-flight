@@ -18,25 +18,75 @@ def codex_plugins_off_args() -> list[str]:
     return ["-c", "features.plugins=false"]
 
 
+def _resolve_real_user_home() -> Path:
+    """Resolve the user home, preferring the passwd database.
+
+    The shared uv cache is the controller's cache (see
+    ``shared_worker_uv_cache_dir``), so the passwd home wins when
+    ``getpwuid`` succeeds even if ``HOME`` points at a seat override.
+    Fall back to an absolute ``HOME`` (then ``USERPROFILE`` on Windows)
+    only when the passwd lookup fails, as in Seatbelt seats where
+    ``getpwuid`` raises ``KeyError`` for uid 501.
+    """
+    try:
+        import pwd
+    except ImportError:
+        pass
+    else:
+        try:
+            return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=False)
+        except (KeyError, OSError, OverflowError):
+            pass
+    for raw in (os.environ.get("HOME", ""), os.environ.get("USERPROFILE", "")):
+        candidate = raw.strip()
+        if candidate and Path(candidate).is_absolute():
+            return Path(candidate).resolve(strict=False)
+    raise RuntimeError(
+        "goalflight_codex_sandbox: cannot resolve user home; "
+        "set HOME (or USERPROFILE on Windows) to the user home directory"
+    )
+
+
 try:
-    import pwd
-except ImportError:  # Windows has no passwd database; USERPROFILE is its home.
-    _REAL_USER_HOME = Path(os.environ["USERPROFILE"]).resolve(strict=False)
+    _REAL_USER_HOME: Path | None = _resolve_real_user_home()
+except RuntimeError:
+    # Defer the clear error until a home-dependent helper is actually
+    # needed so ``codex_plugins_off_args`` (the review-job bootstrap path)
+    # stays importable in seats where neither HOME nor pwd resolves.
+    _REAL_USER_HOME = None
+if _REAL_USER_HOME is not None:
+    _SHARED_WORKER_UV_CACHE_DIR: Path | None = (
+        _REAL_USER_HOME / ".cache" / "uv"
+    ).resolve(strict=False)
 else:
-    _REAL_USER_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve(strict=False)
-_SHARED_WORKER_UV_CACHE_DIR = (
-    _REAL_USER_HOME / ".cache" / "uv"
-).resolve(strict=False)
+    _SHARED_WORKER_UV_CACHE_DIR = None
+
+
+def _real_user_home() -> Path:
+    global _REAL_USER_HOME, _SHARED_WORKER_UV_CACHE_DIR
+    if _REAL_USER_HOME is not None:
+        return _REAL_USER_HOME
+    resolved = _resolve_real_user_home()
+    _REAL_USER_HOME = resolved
+    _SHARED_WORKER_UV_CACHE_DIR = (resolved / ".cache" / "uv").resolve(
+        strict=False
+    )
+    return resolved
 
 
 def shared_worker_uv_cache_dir() -> Path:
     """Return uv's controller cache, captured before any worker HOME override."""
-    return _SHARED_WORKER_UV_CACHE_DIR
+    global _SHARED_WORKER_UV_CACHE_DIR
+    if _SHARED_WORKER_UV_CACHE_DIR is not None:
+        return _SHARED_WORKER_UV_CACHE_DIR
+    resolved = (_real_user_home() / ".cache" / "uv").resolve(strict=False)
+    _SHARED_WORKER_UV_CACHE_DIR = resolved
+    return resolved
 
 
 def shared_worker_uv_cache_symlink() -> Path | None:
     """Return a cache component that is a symlink under the real user home."""
-    path = _REAL_USER_HOME
+    path = _real_user_home()
     for component in (".cache", "uv"):
         path /= component
         if path.is_symlink():

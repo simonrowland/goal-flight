@@ -1127,11 +1127,24 @@ def test_supervise_cli_default_heartbeat_lands_and_bounds_refuse(
     monkeypatch.setattr(wake, "_process_listing", process_listing)
     monkeypatch.setattr(supervise, "RealHost", lambda **_kwargs: SimpleNamespace())
     calls: list[dict[str, object]] = []
+    open_reader_calls = 0
+    original_open_reader = journal.Journal.open_reader
+
+    def counted_open_reader(cls, project_root, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal open_reader_calls
+        open_reader_calls += 1
+        return original_open_reader(project_root, **kwargs)
+
+    monkeypatch.setattr(
+        journal.Journal, "open_reader", classmethod(counted_open_reader)
+    )
 
     def run_with_holder(**kwargs: object) -> int:
         holder = kwargs["host"]._journal_holder
         assert holder.connection is not None
         assert not holder.connection.in_transaction
+        assert kwargs["host"]._nonce_reader() is None
+        assert open_reader_calls == len(calls) + 1
         calls.append(kwargs)
         return 0
 
@@ -3782,6 +3795,175 @@ def test_real_host_signal_wakes_blocking_wait(
     assert host.stop_signum == signal.SIGTERM
     assert result.lines == []
     assert result.exits == []
+
+
+def test_real_host_coalesces_unarmed_lock_observations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def live_waiters(*_args: object, **_kwargs: object) -> list[object]:
+        nonlocal calls
+        calls += 1
+        return []
+
+    monkeypatch.setattr(supervise.wake, "live_waiters", live_waiters)
+    host = supervise.RealHost(
+        project_root=tmp_path,
+        controller_label="bugs",
+        lease_nonce="nonce-1",
+        nonce_reader=lambda: "nonce-1",
+    )
+    child = host.spawn("backup", _python_child("import time; time.sleep(5)"))
+    try:
+        host._observe_locks([child])
+        host._observe_locks([child])
+        assert calls == 1
+
+        host._last_lock_observation_at = (
+            time.monotonic() - supervise.LOCK_OBSERVATION_INTERVAL_S
+        )
+        host._observe_locks([child])
+        assert calls == 2
+    finally:
+        host.kill_all()
+
+
+def test_idle_supervisor_stays_blocked_and_mail_wakes_promptly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pin idle CPU/wakeup bounds while retaining subsecond mail delivery."""
+    monkeypatch.setattr(supervise.wake, "live_waiters", lambda *args, **kwargs: [])
+
+    class IdleHost(supervise.RealHost):
+        lines: list[str]
+        idle_started: float | None
+        idle_cpu_started: float | None
+        idle_waitups: int
+        idle_wall_s: float | None
+        idle_cpu_s: float | None
+        stop_timer: threading.Timer | None
+
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(**kwargs)
+            self.lines = []
+            self.idle_started = None
+            self.idle_cpu_started = None
+            self.idle_waitups = 0
+            self.idle_wall_s = None
+            self.idle_cpu_s = None
+            self.stop_timer = None
+
+        def write_stdout(self, line: str) -> bool:
+            self.lines.append(line)
+            return True
+
+        def wait(
+            self, children: list[object], timeout_s: float
+        ) -> supervise.WaitResult:
+            if self.idle_started is not None:
+                self.idle_waitups += 1
+            result = super().wait(children, timeout_s)
+            if (
+                self.idle_started is None
+                and children
+                and all(getattr(child, "armed", False) for child in children)
+            ):
+                self.idle_started = time.monotonic()
+                self.idle_cpu_started = time.process_time()
+                self.stop_timer = threading.Timer(
+                    6.0, self._on_signal, args=(signal.SIGTERM, None)
+                )
+                self.stop_timer.daemon = True
+                self.stop_timer.start()
+            if self.stop_signum is not None and self.idle_started is not None:
+                self.idle_wall_s = time.monotonic() - self.idle_started
+                assert self.idle_cpu_started is not None
+                self.idle_cpu_s = time.process_time() - self.idle_cpu_started
+            return result
+
+    idle_host = IdleHost(
+        project_root=tmp_path,
+        controller_label="idle-supervisor",
+        lease_nonce="idle-nonce",
+        nonce_reader=lambda: "idle-nonce",
+    )
+    quiet_child = _python_child(
+        "import time\n"
+        "print('{\"kind\":\"armed\"}', flush=True)\n"
+        "time.sleep(20)\n"
+    )
+    try:
+        idle_code = supervise.run_supervisor(
+            project_root=tmp_path,
+            controller_label="idle-supervisor",
+            lease_nonce="idle-nonce",
+            host=idle_host,
+            heartbeat_s=3600.0,
+            coverage_s=3600.0,
+            items=[("backup", quiet_child)],
+        )
+    finally:
+        if idle_host.stop_timer is not None:
+            idle_host.stop_timer.cancel()
+        idle_host.kill_all()
+
+    assert idle_code == 128 + signal.SIGTERM
+    assert idle_host.idle_wall_s is not None and idle_host.idle_wall_s >= 6.0
+    assert idle_host.idle_cpu_s is not None
+    cpu_percent = idle_host.idle_cpu_s / idle_host.idle_wall_s * 100
+    assert cpu_percent < 3.0, f"idle supervisor used {cpu_percent:.3f}% CPU"
+    wakeups_per_min = idle_host.idle_waitups / idle_host.idle_wall_s * 60
+    assert wakeups_per_min <= 10.0, (
+        f"idle supervisor woke {wakeups_per_min:.3f} times per minute"
+    )
+
+    class MailHost(supervise.RealHost):
+        lines: list[str]
+
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(**kwargs)
+            self.lines = []
+
+        def write_stdout(self, line: str) -> bool:
+            self.lines.append(line)
+            if '"kind":"event"' in line:
+                self._stop = True
+            return True
+
+    mail_host = MailHost(
+        project_root=tmp_path,
+        controller_label="mail-supervisor",
+        lease_nonce="mail-nonce",
+        nonce_reader=lambda: "mail-nonce",
+    )
+    mail_child = _python_child(
+        "import time\n"
+        "print('{\"kind\":\"armed\"}', flush=True)\n"
+        "time.sleep(0.05)\n"
+        "print('{\"kind\":\"event\",\"payload\":{\"type\":\"result\",\"id\":\"mail-1\"}}', flush=True)\n"
+        "time.sleep(20)\n"
+    )
+    mail_started = time.monotonic()
+    try:
+        mail_code = supervise.run_supervisor(
+            project_root=tmp_path,
+            controller_label="mail-supervisor",
+            lease_nonce="mail-nonce",
+            host=mail_host,
+            heartbeat_s=3600.0,
+            coverage_s=3600.0,
+            items=[("stream", mail_child)],
+        )
+        mail_elapsed = time.monotonic() - mail_started
+    finally:
+        mail_host.kill_all()
+
+    assert mail_code == 0
+    assert mail_elapsed < 1.0
+    assert any('"id":"mail-1"' in line for line in mail_host.lines)
 
 
 def test_real_host_closed_stdout_wakes_wait_with_quiet_child(

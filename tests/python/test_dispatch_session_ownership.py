@@ -636,7 +636,7 @@ def test_dispatch_registration_paths_refuse_volatile_root_outside_scope(
     assert str(outside.resolve()) in result["message"]
 
 
-def test_dispatch_main_returns_visible_label_in_use_before_launch(
+def test_dispatch_main_refuses_stale_controller_before_launch(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     root, authority = _state(monkeypatch, tmp_path)
@@ -672,11 +672,10 @@ def test_dispatch_main_returns_visible_label_in_use_before_launch(
         ]
     )
     holder.close()
-    assert code == 73
+    assert code == 2
     error = capsys.readouterr().err
-    assert "label in use" in error
-    assert "goalflight_dispatch.py" in error
-    assert "--takeover" in error
+    assert "controller not connected; reconnect as:" in error
+    assert "--controller-startup" in error
 
 
 def test_dispatch_help_exposes_takeover_command(

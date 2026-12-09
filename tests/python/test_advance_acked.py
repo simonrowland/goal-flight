@@ -750,7 +750,7 @@ def test_acked_uses_last_display_and_leaves_later_event_pending(
     assert _pending(authority, "battery-webui") == [("events", 2)]
 
 
-def test_acked_without_relay_refuses_with_exact_position_command(
+def test_acked_without_relay_refuses_without_fresh_peek(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _set_state_env(monkeypatch, tmp_path)
@@ -763,14 +763,176 @@ def test_acked_without_relay_refuses_with_exact_position_command(
         "battery-webui",
         "not displayed",
     )
+    monkeypatch.setattr(
+        gm,
+        "controller_cursor_peek",
+        lambda *args, **kwargs: pytest.fail("--acked must not fresh-peek"),
+    )
     rc, _, stderr = _advance(
         project, "battery-webui", "--acked", "--json", nonce=lease.nonce
     )
     assert rc != 0
-    assert "exact per-position command" in stderr
-    assert "--stream-snapshot" in stderr
-    assert "--position" in stderr
+    assert "no relay display recorded" in stderr
+    assert "relay" in stderr and "--new" in stderr and "--json" in stderr
+    assert "advance_command" in stderr
+    assert "--stream-snapshot" not in stderr
+    assert "--position" not in stderr
     assert _pending(authority, "battery-webui") == [(STREAM, 1)]
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("failure_point", ["write", "flush"])
+@pytest.mark.parametrize("prior_receipt", [False, True])
+def test_relay_output_failure_does_not_save_or_replace_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    json_output: bool,
+    failure_point: str,
+    prior_receipt: bool,
+) -> None:
+    _set_state_env(monkeypatch, tmp_path)
+    project = _git_project(tmp_path)
+    authority = journal.open_or_create_journal(project)
+    _claim(authority, "battery-webui")
+    messages_dir = Path(os.environ["GOALFLIGHT_MESSAGES_DIR"])
+    _post(project, messages_dir, "battery-webui", "first", dispatch_id="events")
+    if prior_receipt:
+        rc, _, stderr = _relay(project, "battery-webui", "--json")
+        assert rc == 0, stderr
+        _post(
+            project,
+            messages_dir,
+            "battery-webui",
+            "second",
+            dispatch_id="events",
+            allow_duplicate=True,
+        )
+
+    shown_path = gm._relay_shown_record_path(
+        project_root=project,
+        controller_label="battery-webui",
+        session_id="pytest-session",
+    )
+    earlier_receipt = shown_path.read_bytes() if prior_receipt else None
+
+    class FailingStdout:
+        def write(self, value: str) -> int:
+            if failure_point == "write":
+                raise BrokenPipeError("simulated output failure")
+            return len(value)
+
+        def flush(self) -> None:
+            if failure_point == "flush":
+                raise BrokenPipeError("simulated flush failure")
+
+    argv = [
+        "relay",
+        "--project-root",
+        str(project),
+        "--controller-label",
+        "battery-webui",
+    ]
+    if json_output:
+        argv.append("--json")
+    with contextlib.redirect_stdout(FailingStdout()):
+        rc = gm.main(argv)
+
+    assert rc == 2
+    if earlier_receipt is None:
+        assert not shown_path.exists()
+    else:
+        assert shown_path.read_bytes() == earlier_receipt
+
+
+def test_relay_snapshot_prepare_refusal_does_not_print_or_save_receipt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_state_env(monkeypatch, tmp_path)
+    project = _git_project(tmp_path)
+    authority = journal.open_or_create_journal(project)
+    _claim(authority, "battery-webui")
+    _post(
+        project,
+        Path(os.environ["GOALFLIGHT_MESSAGES_DIR"]),
+        "battery-webui",
+        "shown only if snapshot preparation succeeds",
+        dispatch_id="events",
+    )
+    shown_path = gm._relay_shown_record_path(
+        project_root=project,
+        controller_label="battery-webui",
+        session_id="pytest-session",
+    )
+
+    def refuse_snapshot(**_kwargs) -> tuple[Path, Path]:
+        raise PermissionError("read-only state directory")
+
+    monkeypatch.setattr(gm, "_prepare_relay_shown_snapshot", refuse_snapshot)
+    rc, stdout, stderr = _relay(project, "battery-webui", "--json")
+
+    assert rc == 2
+    assert stdout == ""
+    assert "could not save displayed snapshot" in stderr
+    assert not shown_path.exists()
+
+
+def test_relay_commits_receipt_after_output_flush(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_state_env(monkeypatch, tmp_path)
+    project = _git_project(tmp_path)
+    authority = journal.open_or_create_journal(project)
+    _claim(authority, "battery-webui")
+    _post(
+        project,
+        Path(os.environ["GOALFLIGHT_MESSAGES_DIR"]),
+        "battery-webui",
+        "relay output",
+        dispatch_id="events",
+    )
+
+    state: dict[str, object] = {}
+    prepare_snapshot = gm._prepare_relay_shown_snapshot
+    commit_snapshot = gm._commit_relay_shown_snapshot
+
+    def prepare(**kwargs) -> tuple[Path, Path]:
+        prepared = prepare_snapshot(**kwargs)
+        state["prepared"] = prepared
+        return prepared
+
+    def commit(prepared: tuple[Path, Path], **kwargs) -> None:
+        assert state.get("flushed") is True
+        commit_snapshot(prepared, **kwargs)
+        assert prepared[0].is_file()
+        state["committed"] = True
+
+    class TrackingStdout(io.StringIO):
+        def flush(self) -> None:
+            prepared = state.get("prepared")
+            assert isinstance(prepared, tuple)
+            assert not prepared[0].exists()
+            assert prepared[1].is_file()
+            state["flushed"] = True
+            super().flush()
+
+    monkeypatch.setattr(gm, "_prepare_relay_shown_snapshot", prepare)
+    monkeypatch.setattr(gm, "_commit_relay_shown_snapshot", commit)
+    stdout = TrackingStdout()
+    with contextlib.redirect_stdout(stdout):
+        rc = gm.main(
+            [
+                "relay",
+                "--project-root",
+                str(project),
+                "--controller-label",
+                "battery-webui",
+                "--json",
+            ]
+        )
+
+    assert rc == 0
+    assert stdout.getvalue()
+    assert state.get("committed") is True
 
 
 def test_concurrent_sessions_keep_separate_relay_snapshots(
@@ -835,8 +997,9 @@ def test_idless_callers_cannot_use_each_others_relay_display(
     )
     assert rc != 0
     assert "GOALFLIGHT_CONTROLLER_SESSION_ID" in stderr
-    assert "exact per-position command" in stderr
-    assert "--stream-snapshot" in stderr and "--position" in stderr
+    assert "relay" in stderr and "--new" in stderr and "--json" in stderr
+    assert "advance_command" in stderr
+    assert "--stream-snapshot" not in stderr and "--position" not in stderr
     assert _pending(authority, "battery-webui") == [("events", 1), ("events", 2)]
 
 
@@ -978,7 +1141,9 @@ def test_acked_does_not_skip_unshown_mail_on_another_stream(
         project, "battery-webui", "--acked", "--json", nonce=lease.nonce
     )
     assert rc != 0
-    assert "exact per-position command" in stderr
+    assert "no relay display recorded" in stderr
+    assert "advance_command" in stderr
+    assert "--stream-snapshot" not in stderr and "--position" not in stderr
     assert _pending(authority, "battery-webui") == [("aaa-shown", 1), ("zzz-unshown", 1)]
 
 

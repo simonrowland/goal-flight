@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import subprocess
 import sys
 import time
@@ -53,6 +54,7 @@ class ReaderSpec:
 READERS = (
     ReaderSpec("codex", "codex", "codex_usage.py"),
     ReaderSpec("grok", "grok", "grok_usage.py"),
+    ReaderSpec("muse", "muse", "muse_usage.py"),
     # The ext-zone reader (scripts/ext/kimi_usage.py) and its payload contract
     # (source "kimi_code_usages", label "kimi-code") are not ours to rename; the
     # dispatch handle is "moonshot", so the DISPLAY label maps at this boundary.
@@ -473,6 +475,193 @@ def _usage_remaining(
     return text, remaining_value, used
 
 
+def _window_remaining_percent(window: Mapping[str, Any]) -> float | None:
+    remaining_percent = _number(window.get("remaining_percent"))
+    if remaining_percent is not None:
+        return min(100.0, max(0.0, remaining_percent))
+    used_percent = _number(window.get("used_percent"))
+    if used_percent is None:
+        used_text = window.get("used")
+        if isinstance(used_text, str) and used_text.strip().endswith("%"):
+            used_percent = _number(used_text)
+    if used_percent is not None:
+        return _percent_remaining(used_percent)
+
+    remaining = _number(window.get("remaining"))
+    if remaining is None:
+        return None
+    limit = _number(window.get("limit"))
+    if limit is not None and limit > 0:
+        return min(100.0, max(0.0, 100.0 * remaining / limit))
+    raw_remaining = window.get("remaining")
+    if isinstance(raw_remaining, str) and "/" in raw_remaining:
+        left, _, right = raw_remaining.partition("/")
+        numerator, denominator = _number(left), _number(right)
+        if numerator is not None and denominator is not None and denominator > 0:
+            return min(100.0, max(0.0, 100.0 * numerator / denominator))
+    if isinstance(raw_remaining, str) and " " in raw_remaining:
+        remaining = _number(raw_remaining.split(maxsplit=1)[0])
+    if isinstance(raw_remaining, str) and raw_remaining.strip().endswith("%"):
+        return min(100.0, max(0.0, remaining))
+    if 0.0 <= remaining <= 100.0:
+        return remaining
+    return None
+
+
+def _quota_window_mappings(row: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    mappings: list[Mapping[str, Any]] = [row]
+    sources = [row]
+    usage = row.get("usage")
+    if isinstance(usage, Mapping):
+        sources.append(usage)
+        mappings.append(usage)
+    for source in tuple(sources):
+        for key in ("primary", "secondary", "weekly"):
+            nested = source.get(key)
+            if isinstance(nested, Mapping):
+                sources.append(nested)
+                mappings.append(nested)
+
+    for source in sources:
+        windows = source.get("windows")
+        if isinstance(windows, list):
+            mappings.extend(
+                window for window in windows if isinstance(window, Mapping)
+            )
+        for prefix in ("primary", "secondary", "weekly"):
+            window = {
+                target: source[source_key]
+                for target, source_key in (
+                    ("remaining_percent", f"{prefix}_remaining_percent"),
+                    ("used_percent", f"{prefix}_used_percent"),
+                    ("remaining", f"{prefix}_remaining"),
+                    ("used", f"{prefix}_used"),
+                    ("reset_at", f"{prefix}_reset_at"),
+                )
+                if source_key in source
+            }
+            if window:
+                mappings.append(window)
+    return mappings
+
+
+def _binding_quota_window(
+    row: Mapping[str, Any],
+) -> tuple[float | None, float | None]:
+    """Return the least remaining reported window and its reset time."""
+    candidates = []
+    for window in _quota_window_mappings(row):
+        remaining = _window_remaining_percent(window)
+        if remaining is None:
+            continue
+        resets = _reset_candidates(window)
+        reset_at = min(resets) if resets else None
+        candidates.append((remaining, reset_at))
+    if not candidates:
+        return None, None
+    return min(
+        candidates,
+        key=lambda item: (
+            item[0],
+            item[1] if item[1] is not None else float("inf"),
+        ),
+    )
+
+
+def worker_burn_pct_per_day(engine: str) -> float:
+    """Read the shared worker burn rate, with measured per-engine defaults."""
+    if engine == "grok":
+        return 0.0
+    default = 4.0 if engine == "codex" else 0.0
+    configured_path = os.environ.get("GOALFLIGHT_ROUTING_STATE", "").strip()
+    path = (
+        Path(configured_path).expanduser()
+        if configured_path
+        else Path.home() / ".goal-flight" / "routing-state.json"
+    )
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    if not isinstance(state, Mapping) or "worker_burn_pct_per_day" not in state:
+        return default
+
+    configured = _number(state.get("worker_burn_pct_per_day"))
+    if configured is None or configured < 0:
+        if engine == "codex":
+            print(
+                "goalflight_usage: configured worker_burn_pct_per_day is invalid; "
+                "using 4.0 %/day for codex",
+                file=sys.stderr,
+            )
+        return default
+    return configured
+
+
+def rank_accounts_by_reset_need(
+    rows: Sequence[Mapping[str, Any]],
+    live_counts: Mapping[str, object] | None,
+    now: float,
+    b: float | None,
+) -> list[str]:
+    """Rank accounts by remaining binding-window need, highest first."""
+    burn_rate = _number(b)
+    if burn_rate is None or burn_rate < 0:
+        burn_rate = 0.0
+    current = _number(now)
+    if current is None:
+        current = time.time()
+
+    account_windows: dict[str, tuple[float, float | None]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if "account" in row:
+            raw_account = row.get("account")
+        elif "seat" in row:
+            raw_account = row.get("seat")
+        else:
+            continue
+        account = "" if raw_account is None else str(raw_account).strip()
+        remaining, reset_at = _binding_quota_window(row)
+        if remaining is None:
+            continue
+        previous = account_windows.get(account)
+        if previous is None or (
+            remaining,
+            reset_at if reset_at is not None else float("inf"),
+        ) < (
+            previous[0],
+            previous[1] if previous[1] is not None else float("inf"),
+        ):
+            account_windows[account] = (remaining, reset_at)
+
+    # Premise: quota not spent by reset is lost. If R is remaining quota and D
+    # is days to reset, plain need is R/D (%/day): 11% in 0.01 d is 1100 %/day,
+    # ahead of 18% in 1.5 d at 12 %/day. With n live workers burning b %/day
+    # each, n*b*D percentage points are expected to be spent before reset;
+    # spread over D days, load-aware need is R/D - n*b (%/day). A new worker
+    # subtracts b, so re-ranking water-fills similar accounts. For example,
+    # A at 11% in 0.01 d with n=5,b=40 has 900 %/day; B at 12% in 0.01 d
+    # with n=0 has 1200 %/day and ranks first. Unknown resets follow measured
+    # resets and fall back to remaining percent. The 4 %/day Codex default
+    # comes from 70-minute usage deltas on 2026-11-24: 000004 rose 84->88%
+    # across ~22 live workers (0.0026 %/worker-minute * 1440 = 3.7 %/day),
+    # 000003 measured 3.7 %/day, and 000005 measured 2.6 %/day; integer
+    # percentage readings support rounding the default to 4 %/day.
+    ranked = []
+    for account, (remaining, reset_at) in account_windows.items():
+        if reset_at is None or reset_at <= current:
+            ranked.append((1, -remaining, account))
+            continue
+        days_to_reset = (reset_at - current) / 86400.0
+        live = _number((live_counts or {}).get(account)) or 0.0
+        need = remaining / days_to_reset - live * burn_rate
+        ranked.append((0, -need, account))
+    ranked.sort()
+    return [account for _, _, account in ranked]
+
+
 def _apply_reported_headroom(
     row: dict[str, object], record: Mapping[str, Any]
 ) -> None:
@@ -515,7 +704,14 @@ def _apply_reported_headroom(
 def _normalize_codex(record: Mapping[str, Any], now: float) -> dict[str, object]:
     del now
     account = _label(record.get("seat"))
-    reset_at = parse_reset(record.get("reset_at"))
+    usage = record.get("usage")
+    usage_mapping = usage if isinstance(usage, Mapping) else record
+    binding_remaining, binding_reset_at = _binding_quota_window(record)
+    reset_at = (
+        binding_reset_at
+        if binding_remaining is not None
+        else _usage_binding_reset(usage_mapping) or parse_reset(record.get("reset_at"))
+    )
     failure = _failed_record(record)
     if failure is not None:
         remaining, flag = failure
@@ -529,8 +725,19 @@ def _normalize_codex(record: Mapping[str, Any], now: float) -> dict[str, object]
         _preserve_codex_weekly_fields(row, record)
         return row
 
-    used = _number(record.get("used_percent"))
-    if used is None:
+    remaining, remaining_value, used = _usage_remaining(usage_mapping)
+    if binding_remaining is not None and (
+        remaining_value is None or not math.isclose(remaining_value, binding_remaining)
+    ):
+        remaining_value = binding_remaining
+        used = 100.0 - binding_remaining
+        remaining = f"{_format_number(binding_remaining)}%"
+    elif remaining_value is None and usage_mapping is not record:
+        used = _number(record.get("used_percent"))
+        if used is not None:
+            remaining_value = _percent_remaining(used)
+            remaining = f"{_format_number(remaining_value)}%"
+    if remaining_value is None or remaining is None:
         row = _row(
             "codex",
             account=account,
@@ -539,13 +746,16 @@ def _normalize_codex(record: Mapping[str, Any], now: float) -> dict[str, object]
         )
         _preserve_codex_weekly_fields(row, record)
         return row
-    remaining_value = _percent_remaining(used)
-    flags = ("walled",) if used >= 100 or remaining_value <= 0 else ()
+    flags = (
+        ("walled",)
+        if (used is not None and used >= 100) or remaining_value <= 0
+        else ()
+    )
     row = _row(
         "codex",
         account=account,
-        remaining=f"{_format_number(remaining_value)}%",
-        used=f"{_format_number(min(100.0, max(0.0, used)))}%",
+        remaining=remaining,
+        used=_used_text(used),
         reset_at=reset_at,
         flags=flags,
     )
@@ -682,6 +892,46 @@ def _normalize_grok(record: Mapping[str, Any], now: float) -> dict[str, object]:
         account=account,
         remaining=f"{_format_number(remaining_value)}%",
         used=f"{_format_number(min(100.0, max(0.0, used)))}%",
+        reset_at=reset_at,
+        flags=flags,
+    )
+
+
+def _normalize_muse(record: Mapping[str, Any], now: float) -> dict[str, object]:
+    del now
+    if record.get("ok") is False or record.get("error"):
+        return unavailable_row("muse")
+    usage = record.get("usage", record)
+    usage_mapping = usage if isinstance(usage, Mapping) else None
+    if usage_mapping is None:
+        return unavailable_row("muse")
+    if (
+        usage_mapping.get("reason") == "no_allowance"
+        and usage_mapping.get("allowance", object()) is None
+    ):
+        return _row(
+            "muse",
+            account=None,
+            remaining="no metered allowance",
+            used=None,
+            reset_at=None,
+            flags=(),
+        )
+    remaining, remaining_value, used = _usage_remaining(usage_mapping)
+    used_text, _, _ = _usage_remaining(usage_mapping, render="used")
+    resets = _reset_candidates(usage_mapping)
+    reset_at = min(resets) if resets else None
+    flags = (
+        ("walled",)
+        if (remaining_value is not None and remaining_value <= 0)
+        or (used is not None and used >= 100)
+        else ()
+    )
+    return _row(
+        "muse",
+        account=None,
+        remaining=remaining or "unknown",
+        used=used_text,
         reset_at=reset_at,
         flags=flags,
     )
@@ -906,6 +1156,7 @@ def _normalize_claude(record: Mapping[str, Any], now: float) -> dict[str, object
 NORMALIZERS = {
     "codex": _normalize_codex,
     "grok": _normalize_grok,
+    "muse": _normalize_muse,
     "kimi": _normalize_kimi,
     "cursor": _normalize_cursor,
     "claude": _normalize_claude,
@@ -1025,7 +1276,7 @@ def collect_usage(
             rows.append(row)
     if ledger_records is None:
         try:
-            ledger_records = goalflight_ledger.read_records()
+            ledger_records = goalflight_ledger.read_records(vanished="absent")
         except (OSError, ValueError):
             ledger_records = []
     return overlay_dispatch_evidence(rows, ledger_records)
@@ -1495,10 +1746,15 @@ def render_table(
     if capacity_rows:
         lines.append("capacity by account:")
         for key, capacity in sorted(capacity_rows.items()):
+            cap_text = (
+                "cap=0 (out of rotation)"
+                if capacity.get("base_cap") == 0
+                else f"cap={capacity.get('cap', '?')}"
+            )
             lines.append(
                 f"{key}: active={capacity.get('active', 0)} "
                 f"weight={capacity.get('active_weight', 0)} "
-                f"cap={capacity.get('cap', '?')} "
+                f"{cap_text} "
                 f"remaining={capacity.get('remaining', 0)}"
             )
 

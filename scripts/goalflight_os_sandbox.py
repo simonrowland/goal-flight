@@ -208,6 +208,54 @@ def _scheme_string(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def macos_codex_read_only_remote_ci_profile(
+    environment: Mapping[str, str] | None = None,
+) -> tuple[str, list[str]]:
+    """Build Codex's read-only remote-CI profile around its native sandbox bypass."""
+    env = os.environ if environment is None else environment
+    codex_home = str(env.get("CODEX_HOME") or "").strip()
+    if not codex_home:
+        codex_home = str(Path(env.get("HOME") or Path.home()) / ".codex")
+    spool = str(env.get("GOALFLIGHT_REMOTE_CI_SPOOL_DIR") or "").strip()
+    if not spool:
+        raise OsSandboxError("read-only Codex remote-CI requires a configured spool")
+    tmpdir = str(env.get("TMPDIR") or "").strip()
+    if not tmpdir:
+        raise OsSandboxError("read-only Codex remote-CI requires a worker TMPDIR")
+
+    roots = [
+        codex_home,
+        str(Path(spool).expanduser() / "requests"),
+        str(Path(spool).expanduser() / "results"),
+        tmpdir,
+        "/dev",
+    ]
+    question_outbox = str(env.get("GOALFLIGHT_QUESTION_OUTBOX_DIR") or "").strip()
+    if question_outbox:
+        roots.append(question_outbox)
+
+    write_roots: list[str] = []
+    for raw in roots:
+        try:
+            root = str(Path(raw).expanduser().resolve(strict=False))
+        except (OSError, RuntimeError) as exc:
+            raise OsSandboxError(
+                f"cannot resolve Codex remote-CI write root {raw!r}: {exc}"
+            ) from exc
+        if root not in write_roots:
+            write_roots.append(root)
+    write_filters = "\n".join(
+        f"  (subpath {_scheme_string(root)})" for root in write_roots
+    )
+    profile_text = f"""(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write*
+{write_filters})
+"""
+    return profile_text, write_roots
+
+
 def goalflight_worker_channel_roots() -> list[str]:
     """Paths a sandboxed worker needs in order to SEND mail.
 
@@ -306,6 +354,10 @@ def _agent_state_roots(
             # standard HOME/.cache fallback when no XDG cache variable exists).
             xdg_cache_home / "grok",
         ])
+    if "muse" in label or "muse" in binary:
+        xdg_data_home = Path(env.get("XDG_DATA_HOME") or home / ".local" / "share")
+        # Muse's session index and resumable JSONL logs live in this directory.
+        roots.append(xdg_data_home / "muse")
     if "cursor" in label or "cursor" in binary:
         roots.extend([
             home / ".cursor",
@@ -337,6 +389,7 @@ def macos_write_roots(
     agent: str | None = None,
     command: str = "",
     environment: Mapping[str, str] | None = None,
+    cursor_data_dir: str | os.PathLike[str] | None = None,
 ) -> list[str]:
     roots: list[str] = []
     env = os.environ if environment is None else environment
@@ -367,7 +420,7 @@ def macos_write_roots(
     if profile == OS_SANDBOX_WORKSPACE_WRITE:
         roots.append(cwd)
         label = (agent or "").lower()
-        if label in {"codex", "codex-acp"}:
+        if label in {"codex", "codex-acp", "muse"}:
             roots.extend(linked_worktree_writable_roots(cwd))
     if grok_bash_read_only:
         private_tmp = str(env.get("TMPDIR") or "").strip()
@@ -420,6 +473,22 @@ def macos_write_roots(
                 f"inside allowed temp root {root!r}; move the worktree or use off"
             )
     roots.extend(temp_roots)
+    if (
+        profile == OS_SANDBOX_READ_ONLY
+        and cursor_data_dir is not None
+        and ("cursor" in label or "cursor" in binary)
+    ):
+        cursor_data = Path(cursor_data_dir).expanduser()
+        cursor_temp_base = Path(goalflight_compat.temp_base()).resolve(strict=False)
+        if (
+            not cursor_data.is_symlink()
+            and cursor_data.name.startswith("goalflight-cursor-data-")
+            and cursor_data.resolve(strict=False).parent == cursor_temp_base
+            and cursor_data.is_dir()
+        ):
+            # The launcher passes only the directory it created for this
+            # dispatch. Never authorize an inherited Cursor data environment.
+            roots.append(str(cursor_data.resolve(strict=False)))
     if grok_bash_read_only:
         # The worker reads its steer mailbox without creating or taking the
         # writer lock. Its only added state write is the exact question outbox
@@ -480,6 +549,7 @@ def macos_sandbox_profile(
     agent: str | None = None,
     command: str = "",
     environment: Mapping[str, str] | None = None,
+    cursor_data_dir: str | os.PathLike[str] | None = None,
 ) -> tuple[str, list[str]]:
     if profile not in {OS_SANDBOX_READ_ONLY, OS_SANDBOX_WORKSPACE_WRITE}:
         raise OsSandboxError(f"unsupported macOS sandbox profile: {profile!r}")
@@ -489,6 +559,7 @@ def macos_sandbox_profile(
         agent=agent,
         command=command,
         environment=environment,
+        cursor_data_dir=cursor_data_dir,
     )
     grok_state_files: set[str] = set()
     grok_parent_filters = ""
@@ -542,6 +613,7 @@ def prepare_os_sandbox_command(
     os_sandbox: str | None = OS_SANDBOX_OFF,
     agent: str | None = None,
     environment: Mapping[str, str] | None = None,
+    cursor_data_dir: str | os.PathLike[str] | None = None,
 ) -> PreparedOsSandboxCommand:
     requested = os_sandbox or OS_SANDBOX_OFF
     profile = preflight_os_sandbox(requested)
@@ -561,6 +633,7 @@ def prepare_os_sandbox_command(
         agent=agent,
         command=command,
         environment=environment,
+        cursor_data_dir=cursor_data_dir,
     )
     sandbox_exec = shutil.which("sandbox-exec")
     if sandbox_exec is None:

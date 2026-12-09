@@ -39,6 +39,15 @@ import goalflight_wake as wake  # noqa: E402
 
 def _env(tmp: Path) -> dict[str, str]:
     env = os.environ.copy()
+    env.update(
+        {
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "user.name",
+            "GIT_CONFIG_VALUE_0": "Dispatch Queue Test",
+            "GIT_CONFIG_KEY_1": "user.email",
+            "GIT_CONFIG_VALUE_1": "dispatch-queue-test@example.invalid",
+        }
+    )
     state = tmp / "state"
     env["GOALFLIGHT_STATE_DIR"] = str(state)
     # Autouse isolation pins GOALFLIGHT_DISPATCH_DIR to pytest's tmp_path.
@@ -4804,6 +4813,8 @@ def test_b065_concurrent_double_restore_second_exhausts() -> None:
         tmp = Path(td)
         env = _b065_env(tmp)
         old_env = os.environ.copy()
+        original_cleanup = D._release_terminal_canonical_occupancy_registration
+        cleanup_calls: list[tuple[str, object]] = []
         try:
             os.environ.clear()
             os.environ.update(env)
@@ -4872,6 +4883,11 @@ def test_b065_concurrent_double_restore_second_exhausts() -> None:
             assert ok2 is False, "recovery_count>=1 must refuse second restore"
             assert not (queue / f"{dispatch_id}.json").exists()
             # Exhaustion path for linked pre-spawn with count>=1 → worker_dead.
+            D._release_terminal_canonical_occupancy_registration = (
+                lambda dispatch_id, **kwargs: cleanup_calls.append(
+                    (dispatch_id, kwargs.get("worker_still_alive"))
+                )
+            )
             action = D._act_on_orphan_claim(
                 claim2,
                 entry,
@@ -4886,7 +4902,9 @@ def test_b065_concurrent_double_restore_second_exhausts() -> None:
             assert record.get("reason") == "claim_recovery_exhausted" or "claim_recovery_exhausted" in str(
                 record.get("reason") or ""
             ), record
+            assert cleanup_calls == [(dispatch_id, False)], cleanup_calls
         finally:
+            D._release_terminal_canonical_occupancy_registration = original_cleanup
             os.environ.clear()
             os.environ.update(old_env)
 
@@ -5697,6 +5715,35 @@ def test_round5_fallback_whole_producer_set_and_no_fcntl_lockfile() -> None:
         D.goalflight_ledger.process_identity = original_identity
         D._queue_claim_identity_status = original_status
         D.fcntl = original_fcntl
+
+
+def test_zombie_process_group_member_does_not_keep_producer_set_live(monkeypatch) -> None:
+    entry = {
+        "queue_launch_token": "producer-token",
+        "queue_worker_pid": 99_999_991,
+        "queue_worker_identity": {"pid": 99_999_991},
+        "queue_worker_pgid": 42_424,
+        "queue_worker_group_leader_identity": {"pid": 42_424},
+        "queue_producer_group_contract": True,
+        "queue_producer_group_contract_enforced": True,
+    }
+    monkeypatch.setattr(
+        D, "_queue_claim_worker_status", lambda _entry: ("dead", "worker_dead"),
+    )
+    monkeypatch.setattr(
+        D, "_queue_claim_identity_status", lambda *_args: ("dead", "process_dead"),
+    )
+    monkeypatch.setattr(
+        D.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args=args[0], returncode=0, stdout="42424 1 42424 Z python3 zombie\n", stderr="",
+        ),
+    )
+
+    result = D.enumerate_token_producers(entry)
+
+    assert result.state is D.ProducerSetState.DEAD, result
 
 
 def test_round5_deadline_locks_zero_mutation_and_progress() -> None:

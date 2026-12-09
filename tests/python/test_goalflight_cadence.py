@@ -187,7 +187,7 @@ def test_unchartered_due_done_and_pulse_keep_lane_cadence(
 ) -> None:
     root, store = _project(tmp_path)
     _ready_tasks(store, "beta")
-    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda: [])
+    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda **_kwargs: [])
 
     assert cadence.main([
         "--project-root", str(root), "due", "--controller-label", "beta",
@@ -324,7 +324,7 @@ def test_pulse_is_five_lines_bounded_and_prints_idle_from_ledger_and_frontier(
     root, store = _project(tmp_path)
     _registry(store, ["alpha-main"])
     _ready_tasks(store, "alpha")
-    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda: [])
+    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda **_kwargs: [])
     monkeypatch.setattr(
         sessions, "probe_live_session", _lease_probe({"alpha-main": _live_lease("a1", NOW)})
     )
@@ -355,7 +355,7 @@ def test_pulse_idle_requires_ready_work_no_workers_and_no_recent_activity(
     _registry(store, ["alpha-main"])
     _ready_tasks(store, "alpha", 1)
     rows: list[dict[str, object]] = []
-    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda: list(rows))
+    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda **_kwargs: list(rows))
 
     idle = cadence.build_pulse_record(root, "alpha-main", now=NOW)
     assert "IDLE: 1 ready, 0 workers; dispatch or record why not" in str(idle["text"])
@@ -405,18 +405,18 @@ def test_pulse_omits_idle_when_activity_inputs_are_unavailable(
     _registry(store, ["alpha-main"])
     _ready_tasks(store, "alpha", 1)
 
-    def unreadable_records() -> list[dict[str, object]]:
+    def unreadable_records(**_kwargs) -> list[dict[str, object]]:
         raise OSError("ledger unavailable")
 
     monkeypatch.setattr(cadence.goalflight_ledger, "read_records", unreadable_records)
     record = cadence.build_pulse_record(root, "alpha-main", now=NOW)
     assert "IDLE:" not in str(record["text"])
 
-    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda: [])
+    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda **_kwargs: [])
     record = cadence.build_pulse_record(root, "alpha-main", now=NOW)
     assert "IDLE:" in str(record["text"])
 
-    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda: [{
+    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda **_kwargs: [{
         "dispatch_id": "unreadable-row",
         "state": "unreadable",
         "path": str(tmp_path / "ledger.json"),
@@ -425,7 +425,7 @@ def test_pulse_omits_idle_when_activity_inputs_are_unavailable(
     assert "IDLE:" not in str(record["text"])
     assert "CAPACITY:" not in str(record["text"])
 
-    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda: [])
+    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda **_kwargs: [])
     monkeypatch.setattr(
         task.TaskStore,
         "load_items",
@@ -499,7 +499,7 @@ def test_pulse_keeps_due_and_lane_when_frontier_misses_deadline(
 
     deadline = __import__("time").monotonic() + 0.15
 
-    def slow_records() -> list[dict[str, object]]:
+    def slow_records(**_kwargs) -> list[dict[str, object]]:
         import time
         time.sleep(0.5)
         return []
@@ -527,7 +527,7 @@ def test_pulse_keeps_cadence_fields_when_task_jsonl_is_malformed(
         "task-store-audit": {"project": (NOW - timedelta(days=15)).isoformat()},
     }}))
     store.tasks_path.write_text("{malformed jsonl\n", encoding="utf-8")
-    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda: [])
+    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda **_kwargs: [])
 
     record = cadence.build_pulse_record(root, "beta", now=NOW)
 
@@ -548,7 +548,7 @@ def test_pulse_probe_does_not_hold_task_store_writer_lock(
     entered = threading.Event()
     release = threading.Event()
 
-    def stalled_probe() -> list[dict[str, object]]:
+    def stalled_probe(**_kwargs) -> list[dict[str, object]]:
         entered.set()
         assert release.wait(timeout=2)
         return []
@@ -598,7 +598,7 @@ def test_pending_wakes_survive_pulse_byte_budget_with_long_charter_and_next(
             "task-store-audit": {"project": (NOW - timedelta(days=15)).isoformat()},
         }}),
     ))
-    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda: [])
+    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda **_kwargs: [])
 
     record = cadence.build_pulse_record(root, "beta", now=NOW)
     lines = str(record["text"]).splitlines()
@@ -676,7 +676,7 @@ def test_pulse_uses_longest_held_live_project_owner_without_main_lane(
     monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: pytest.fail("pulse ran subprocess"))
     monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: pytest.fail("pulse spawned subprocess"))
     monkeypatch.setattr(subprocess, "check_output", lambda *_args, **_kwargs: pytest.fail("pulse ran subprocess"))
-    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda: [])
+    monkeypatch.setattr(cadence.goalflight_ledger, "read_records", lambda **_kwargs: [])
 
     record = cadence.build_pulse_record(root, "newer", now=NOW)
 

@@ -31,7 +31,9 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -39,6 +41,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -1132,6 +1135,7 @@ def _darwin_process_bsd_info(pid: int) -> dict[str, int] | None:
             return None
         return {
             "pid": int(info.pbi_pid),
+            "uid": int(info.pbi_uid),
             "status": int(info.pbi_status),
             "ppid": int(info.pbi_ppid),
             "pgid": int(info.pbi_pgid),
@@ -1142,8 +1146,78 @@ def _darwin_process_bsd_info(pid: int) -> dict[str, int] | None:
         return None
 
 
-def darwin_process_snapshot() -> list[dict[str, int]] | None:
+def process_owner_uid(pid: int) -> int | None:
+    """Return a Darwin PID's effective owner UID when proc_pidinfo proves it."""
+    info = _darwin_process_bsd_info(pid)
+    return info.get("uid") if info is not None else None
+
+
+def _darwin_process_sysctl_info(pid: int) -> dict[str, int] | None:
+    """Read the cross-user process start time from ``kern.proc.pid``."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        sysctl = libc.sysctl
+        sysctl.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        sysctl.restype = ctypes.c_int
+        mib = (ctypes.c_int * 4)(1, 14, 1, pid)  # CTL_KERN, KERN_PROC, KERN_PROC_PID
+        size = ctypes.c_size_t()
+        if sysctl(mib, len(mib), None, ctypes.byref(size), None, 0) != 0:
+            return None
+        # kp_proc.p_starttime is the leading timeval in extern_proc. On LP64
+        # macOS (arm64 and x86_64) struct timeval is {long tv_sec; int tv_usec}:
+        # tv_sec is 8 bytes at offset 0 and tv_usec 4 bytes at offset 8,
+        # followed by 4 padding bytes, so read the fields at those widths.
+        timeval_bytes = ctypes.sizeof(ctypes.c_int64) + ctypes.sizeof(ctypes.c_int32)
+        if size.value < timeval_bytes:
+            return None
+        raw = ctypes.create_string_buffer(size.value)
+        if sysctl(mib, len(mib), raw, ctypes.byref(size), None, 0) != 0:
+            return None
+        # A process can exit between the two calls; a short or empty copy is
+        # not a start time.
+        if size.value < timeval_bytes:
+            return None
+        start_tvsec = ctypes.c_int64.from_buffer(raw, 0).value
+        start_tvusec = ctypes.c_int32.from_buffer(raw, ctypes.sizeof(ctypes.c_int64)).value
+        if start_tvsec <= 0 or not 0 <= start_tvusec < 1_000_000:
+            return None
+        return {
+            "pid": pid,
+            "start_tvsec": int(start_tvsec),
+            "start_tvusec": int(start_tvusec),
+        }
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def darwin_process_snapshot(
+    *, require_complete: bool = False,
+) -> list[dict[str, int]] | None:
     """Return Darwin process parent/status rows without invoking ``ps``."""
+    return _darwin_process_snapshot(
+        complete=require_complete,
+        include_identity=False,
+        uid_only=require_complete,
+    )
+
+
+def _darwin_process_snapshot(
+    *,
+    complete: bool,
+    include_identity: bool,
+    uid_only: bool,
+    deadline: float | None = None,
+) -> list[dict[str, int | str]] | None:
+    """Read one Darwin process census, optionally requiring every live row."""
     if sys.platform != "darwin":
         return None
     try:
@@ -1193,10 +1267,19 @@ def darwin_process_snapshot() -> list[dict[str, int]] | None:
         libproc.proc_pidinfo.restype = ctypes.c_int
         capacity = 4096
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
             pid_buffer = (ctypes.c_int * capacity)()
             byte_count = libproc.proc_listpids(
-                1, 0, pid_buffer, ctypes.sizeof(pid_buffer)
+                4 if uid_only else 1,
+                os.geteuid() if uid_only else 0,
+                pid_buffer,
+                ctypes.sizeof(pid_buffer),
             )
+            if complete and byte_count <= 0:
+                return None
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
             if byte_count < ctypes.sizeof(pid_buffer):
                 break
             capacity *= 2
@@ -1205,6 +1288,8 @@ def darwin_process_snapshot() -> list[dict[str, int]] | None:
         rows: list[dict[str, int]] = []
         listed_pids = 0
         for index in range(max(0, byte_count // ctypes.sizeof(ctypes.c_int))):
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
             pid = int(pid_buffer[index])
             if pid <= 0:
                 continue
@@ -1213,19 +1298,253 @@ def darwin_process_snapshot() -> list[dict[str, int]] | None:
             if libproc.proc_pidinfo(
                 pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)
             ) != ctypes.sizeof(info):
+                if complete:
+                    # Cleanup census evidence stays native; do not fall back
+                    # to one `ps` subprocess per unreadable process row.
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return None
+                    zombie_info = _darwin_process_bsd_info(pid)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return None
+                    if zombie_info is not None and zombie_info["status"] == 5:
+                        continue
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        continue
+                    except OSError:
+                        return None
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return None
+                    return None
                 continue
-            rows.append(
-                {
-                    "pid": int(info.pbi_pid),
-                    "ppid": int(info.pbi_ppid),
-                    "pgid": int(info.pbi_pgid),
-                    "status": int(info.pbi_status),
-                }
-            )
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            if int(info.pbi_pid) != pid:
+                if complete:
+                    return None
+                continue
+            row: dict[str, int | str] = {
+                "pid": int(info.pbi_pid),
+                "ppid": int(info.pbi_ppid),
+                "pgid": int(info.pbi_pgid),
+                "status": int(info.pbi_status),
+            }
+            if include_identity:
+                if not info.pbi_start_tvsec or info.pbi_start_tvusec >= 1_000_000:
+                    return None
+                row.update(
+                    {
+                        "uid": int(info.pbi_uid),
+                        "start_token": (
+                            f"darwin:{int(info.pbi_start_tvsec)}:"
+                            f"{int(info.pbi_start_tvusec)}"
+                        ),
+                    }
+                )
+            rows.append(row)
         # A non-empty process list with no readable rows means the process
         # table probe was denied or failed for every candidate. Do not turn
         # that absence of evidence into an empty, idle-looking snapshot.
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        if complete and (
+            not rows or os.getpid() not in {row["pid"] for row in rows}
+        ):
+            return None
         return rows if rows or not listed_pids else None
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def _darwin_process_cleanup_snapshot(
+    *, deadline: float | None = None,
+) -> list[dict[str, int | str]] | None:
+    """Return a complete identity-bearing Darwin census for terminal cleanup."""
+    return _darwin_process_snapshot(
+        complete=True, include_identity=True, uid_only=True, deadline=deadline
+    )
+
+
+def _parse_darwin_process_args_environment(
+    raw: bytes,
+) -> tuple[str, list[bytes], list[bytes]] | None:
+    """Parse KERN_PROCARGS2 through the environment-list terminator."""
+    if len(raw) < 5:
+        return None
+    argc = int.from_bytes(raw[:4], sys.byteorder, signed=True)
+    if not 0 < argc < 65536:
+        return None
+    cursor = 4
+    exec_end = raw.find(b"\0", cursor)
+    if exec_end < 0 or exec_end == cursor:
+        return None
+    executable = os.fsdecode(raw[4:exec_end])
+    cursor = exec_end + 1
+    while cursor < len(raw) and raw[cursor] == 0:
+        cursor += 1
+
+    argv: list[bytes] = []
+    for _ in range(argc):
+        end = raw.find(b"\0", cursor)
+        if end < 0:
+            return None
+        argv.append(raw[cursor:end])
+        cursor = end + 1
+
+    environment: list[bytes] = []
+    while True:
+        if cursor >= len(raw):
+            return None
+        end = raw.find(b"\0", cursor)
+        if end < 0:
+            return None
+        if end == cursor:
+            return executable, argv, environment
+        environment.append(raw[cursor:end])
+        cursor = end + 1
+
+
+def _darwin_process_args_environment(
+    pid: int,
+    *,
+    deadline: float | None = None,
+) -> tuple[str, list[bytes], list[bytes]] | None:
+    """Read KERN_PROCARGS2 once and preserve argv/environment boundaries."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        libc = ctypes.CDLL(None, use_errno=True)
+        sysctl = libc.sysctl
+        sysctl.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        sysctl.restype = ctypes.c_int
+        mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+        size = ctypes.c_size_t()
+        if sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+            return None
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        buffer = (ctypes.c_ubyte * size.value)()
+        actual = ctypes.c_size_t(size.value)
+        if sysctl(mib, 3, buffer, ctypes.byref(actual), None, 0) != 0:
+            return None
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        if actual.value != size.value or actual.value < 4:
+            return None
+        raw = bytes(buffer[: actual.value])
+        parsed = _parse_darwin_process_args_environment(raw)
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        return parsed
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def _process_environment(
+    pid: int,
+    *,
+    deadline: float | None = None,
+) -> list[str] | None:
+    """Read complete process environment entries; None means unknown."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/environ").read_bytes()
+        except OSError:
+            return None
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        if not raw:
+            return []
+        if not raw.endswith(b"\0"):
+            return None
+        entries = raw[:-1].split(b"\0")
+    elif sys.platform == "darwin":
+        parsed = _darwin_process_args_environment(pid, deadline=deadline)
+        if parsed is None:
+            return None
+        _executable, _argv, entries = parsed
+    else:
+        return None
+    if any(not entry or b"=" not in entry or entry.startswith(b"=") for entry in entries):
+        return None
+    return [os.fsdecode(entry) for entry in entries]
+
+
+def _process_cwd(
+    pid: int,
+    *,
+    deadline: float | None = None,
+) -> str | None:
+    """Read a process cwd through native OS process APIs, without a subprocess."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            return None
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        return cwd
+    if sys.platform != "darwin":
+        return None
+    try:
+        class VInfoStat(ctypes.Structure):
+            _fields_ = [
+                ("dev", ctypes.c_uint32), ("mode", ctypes.c_uint16),
+                ("nlink", ctypes.c_uint16), ("ino", ctypes.c_uint64),
+                ("uid", ctypes.c_uint32), ("gid", ctypes.c_uint32),
+                ("atime", ctypes.c_int64), ("atimensec", ctypes.c_int64),
+                ("mtime", ctypes.c_int64), ("mtimensec", ctypes.c_int64),
+                ("ctime", ctypes.c_int64), ("ctimensec", ctypes.c_int64),
+                ("birthtime", ctypes.c_int64), ("birthtimensec", ctypes.c_int64),
+                ("size", ctypes.c_int64), ("blocks", ctypes.c_int64),
+                ("blksize", ctypes.c_int32), ("flags", ctypes.c_uint32),
+                ("generation", ctypes.c_uint32), ("rdev", ctypes.c_uint32),
+                ("qspare1", ctypes.c_int64), ("qspare2", ctypes.c_int64),
+            ]
+
+        class VnodeInfo(ctypes.Structure):
+            _fields_ = [
+                ("stat", VInfoStat), ("vnode_type", ctypes.c_int),
+                ("padding", ctypes.c_int), ("fsid", ctypes.c_int32 * 2),
+            ]
+
+        class VnodeInfoPath(ctypes.Structure):
+            _fields_ = [("info", VnodeInfo), ("path", ctypes.c_char * 1024)]
+
+        class ProcVnodePathInfo(ctypes.Structure):
+            _fields_ = [("cwd", VnodeInfoPath), ("root", VnodeInfoPath)]
+
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        libproc.proc_pidinfo.argtypes = (
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int,
+        )
+        libproc.proc_pidinfo.restype = ctypes.c_int
+        info = ProcVnodePathInfo()
+        size = ctypes.sizeof(info)
+        if libproc.proc_pidinfo(pid, 9, 0, ctypes.byref(info), size) != size:
+            return None
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        raw_path = bytes(info.cwd.path).split(b"\0", 1)[0]
+        return os.fsdecode(raw_path) if raw_path else None
     except (AttributeError, OSError, TypeError, ValueError):
         return None
 
@@ -1355,11 +1674,15 @@ def process_start_identity(pid: int, *, include_ancestry: bool = False) -> dict 
 
     if sys.platform == "darwin":
         info = _darwin_process_bsd_info(pid)
+        if info is None:
+            info = _darwin_process_sysctl_info(pid)
         if info is None or not info["start_tvsec"]:
             return None
         token = f"darwin:{info['start_tvsec']}:{info['start_tvusec']}"
         snapshot = {"pid": pid, "start_token": token}
         if include_ancestry:
+            if "ppid" not in info:
+                return None
             try:
                 session_id = os.getsid(pid)
             except OSError:
@@ -1519,6 +1842,51 @@ def process_identity_matches(pid: int, start_token: str) -> bool | None:
     except Exception:
         return None
     return None
+
+
+@lru_cache(maxsize=1)
+def _current_boot_time() -> float | None:
+    """Return the current boot epoch when the operating system exposes it."""
+    if sys.platform.startswith("linux"):
+        try:
+            for line in Path("/proc/stat").read_text(encoding="ascii").splitlines():
+                if line.startswith("btime "):
+                    return float(line.split()[1])
+        except (OSError, UnicodeError, ValueError, IndexError):
+            return None
+        return None
+    if sys.platform != "darwin":
+        return None
+    try:
+        result = subprocess.run(
+            ["sysctl", "-n", "kern.boottime"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    match = re.search(r"\bsec\s*=\s*([0-9]+)\b", result.stdout)
+    return float(match.group(1)) if match else None
+
+
+def timestamp_predates_current_boot(timestamp: object) -> bool | None:
+    """Return whether an epoch timestamp safely predates this boot."""
+    if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+        return None
+    try:
+        value = float(timestamp)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    boot_time = _current_boot_time()
+    if boot_time is None:
+        return None
+    return value < boot_time - 60
 
 
 def _windows_identity_matches(expected_identity: dict | None, current_identity: dict | None) -> tuple[bool, str]:

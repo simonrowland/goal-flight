@@ -58,7 +58,14 @@ def _dispatch_status_payloads(
     payloads = []
     unreadable_paths: list[str] = []
     for path in paths:
-        payload = _read_json_mapping(path)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, TypeError):
+            payload = None
+        if not isinstance(payload, dict):
+            payload = None
         if payload is None or not payload.get("dispatch_id"):
             unreadable_paths.append(str(path))
             continue
@@ -178,6 +185,7 @@ def _dispatch_records(
             ledger_records = goalflight_ledger.read_records(
                 skip_terminal=True,
                 recent_window_days=goalflight_ledger.STATUS_RECENT_WINDOW_DAYS,
+                vanished="absent",
             )
         except (OSError, ValueError) as exc:
             ledger_records = []

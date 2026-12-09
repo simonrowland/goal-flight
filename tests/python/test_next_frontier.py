@@ -232,7 +232,7 @@ def test_parallel_nudge_posts_once_for_same_frontier() -> None:
         assert_true("parallel-ready text has no interrogative", "?" not in payload["text"])
 
 
-def test_parallel_nudge_coalesces_changed_frontier_to_single_current() -> None:
+def test_parallel_nudge_appends_changed_frontier_without_wedging() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         project = tmp / "project"
@@ -249,13 +249,28 @@ def test_parallel_nudge_coalesces_changed_frontier_to_single_current() -> None:
         proc = _run_task(project, env, "next")
         assert_true(f"next exits 0: {proc.stderr}", proc.returncode == 0)
         envelopes = M.read_envelopes(inbox)
-        assert_eq("changed frontier remains one current nudge", len(envelopes), 1)
-        assert_eq("current frontier ids replace stale ids", envelopes[0]["payload"]["frontier_ids"], ["t-001", "t-002", "t-003"])
-        assert_true("current nudge text updated", "3 parallel-ready (t-001, t-002, t-003)" in envelopes[0]["payload"]["text"])
-        assert_true("updated parallel-ready text has no interrogative", "?" not in envelopes[0]["payload"]["text"])
+        assert_eq("both assigned snapshots remain in the carrier", len(envelopes), 2)
+        assert_eq("carrier sequences stay contiguous", [env["seq"] for env in envelopes], [1, 2])
+        assert_eq("first frontier stays projected", envelopes[0]["payload"]["frontier_ids"], ["t-001", "t-002"])
+        assert_eq("latest frontier is appended", envelopes[1]["payload"]["frontier_ids"], ["t-001", "t-002", "t-003"])
+        assert_true("latest nudge text is current", "3 parallel-ready (t-001, t-002, t-003)" in envelopes[1]["payload"]["text"])
+        assert_true("updated parallel-ready text has no interrogative", "?" not in envelopes[1]["payload"]["text"])
+
+        _write_items(project, [
+            _item("t-001", "A"),
+            _item("t-002", "B"),
+            _item("t-003", "C"),
+            _item("t-004", "D"),
+        ])
+        proc = _run_task(project, env, "next")
+        assert_true(f"burst next exits 0: {proc.stderr}", proc.returncode == 0)
+        envelopes = M.read_envelopes(inbox)
+        assert_eq("burst keeps every snapshot", len(envelopes), 3)
+        assert_eq("burst sequences stay contiguous", [env["seq"] for env in envelopes], [1, 2, 3])
+        assert_eq("burst latest frontier is deliverable", envelopes[-1]["payload"]["frontier_ids"], ["t-001", "t-002", "t-003", "t-004"])
 
 
-def test_parallel_nudge_preserves_unrelated_inbox_envelopes_when_coalescing() -> None:
+def test_parallel_nudge_preserves_unrelated_inbox_envelopes_when_appending() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         project = tmp / "project"
@@ -283,9 +298,10 @@ def test_parallel_nudge_preserves_unrelated_inbox_envelopes_when_coalescing() ->
             if env.get("type") == "user_need" and (env.get("payload") or {}).get("nudge_kind") == T.NEXT_NUDGE_KIND
         ]
         unrelated = [env for env in envelopes if (env.get("payload") or {}).get("text") == "unrelated envelope"]
-        assert_eq("unrelated envelope survives coalesce", len(unrelated), 1)
-        assert_eq("changed frontier leaves one current nudge", len(nudges), 1)
-        assert_eq("current nudge has changed frontier ids", nudges[0]["payload"]["frontier_ids"], ["t-001", "t-002", "t-003"])
+        assert_eq("unrelated envelope survives append", len(unrelated), 1)
+        assert_eq("both frontier snapshots remain", len(nudges), 2)
+        assert_eq("first nudge retains its frontier", nudges[0]["payload"]["frontier_ids"], ["t-001", "t-002"])
+        assert_eq("latest nudge has changed frontier ids", nudges[1]["payload"]["frontier_ids"], ["t-001", "t-002", "t-003"])
 
 
 def test_parallel_nudge_is_project_scoped_for_same_default_ids() -> None:
@@ -388,8 +404,8 @@ def main() -> None:
     test_next_prints_continue_directive_for_top_task()
     test_next_continue_directive_uses_dash_without_prompt()
     test_parallel_nudge_posts_once_for_same_frontier()
-    test_parallel_nudge_coalesces_changed_frontier_to_single_current()
-    test_parallel_nudge_preserves_unrelated_inbox_envelopes_when_coalescing()
+    test_parallel_nudge_appends_changed_frontier_without_wedging()
+    test_parallel_nudge_preserves_unrelated_inbox_envelopes_when_appending()
     test_parallel_nudge_is_project_scoped_for_same_default_ids()
     test_parallel_nudge_silent_for_single_frontier()
     test_next_still_prints_when_mail_import_fails()

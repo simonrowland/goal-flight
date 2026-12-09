@@ -35,6 +35,7 @@ import goalflight_wake as wake  # noqa: E402
 
 
 def _isolate(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    monkeypatch.setenv("GOALFLIGHT_ALLOW_VOLATILE_PROJECT_ROOT", str(tmp_path))
     for key, value in {
         "GOALFLIGHT_TASK_STORE_DIR": tmp_path / "task-store",
         "GOALFLIGHT_TASK_STORE": tmp_path / "task-store",
@@ -928,8 +929,8 @@ def test_same_label_in_two_real_projects_stays_two_rows(
 
 
 def test_journal_display_name_strips_store_hash() -> None:
-    path = Path("/state/journals/battery-tool-v2-97744ef01d/state-journal.sqlite3")
-    assert controllers.journal_display_name(path) == "battery-tool-v2"
+    path = Path("/state/journals/sample-tool-v2-97744ef01d/state-journal.sqlite3")
+    assert controllers.journal_display_name(path) == "sample-tool-v2"
     generic = Path("/state/journals/project-0bbb2d1844/state-journal.sqlite3")
     assert controllers.journal_display_name(generic) == "project-0bbb2d1844"
     assert controllers.journal_display_name(None) is None

@@ -901,6 +901,24 @@ def test_redact_argv_masks_prompt_values_everywhere() -> None:
             )
 
 
+def test_launch_receipt_allows_async_worktree_path() -> None:
+    payload = {
+        "dispatch_id": "fleet-async-worktree",
+        "node_id": "localhost",
+        "remote_pid": 12345,
+        "remote_status_path": "/Users/dev/.goal-flight/dispatches/fleet-async-worktree/status.json",
+        "worktree_base_sha": BASE_SHA,
+        "worktree_path": None,
+    }
+    receipt = fleet_dispatch._parse_launch_receipt(
+        json.dumps(payload),
+        dispatch_id="fleet-async-worktree",
+        node_id="localhost",
+        base_sha=BASE_SHA,
+    )
+    assert_true("async worktree not known at spawn", receipt["worktree_path"] is None)
+
+
 def test_quarantine_blocks_dispatch() -> None:
     dispatch_id = "acp-quarantine-block"
     with tempfile.TemporaryDirectory() as td:
@@ -1639,6 +1657,7 @@ def main() -> None:
     test_lock_chain_rollback_before_remote_capacity()
     test_remote_failure_surfaces_ssh_details()
     test_redact_argv_masks_prompt_values_everywhere()
+    test_launch_receipt_allows_async_worktree_path()
     test_pending_row_written_before_remote_mutation()
     test_base_sha_absent_fails_pre_launch_and_rolls_back()
     test_dispatch_omitted_base_sha_teaches()

@@ -37,6 +37,7 @@ AGENT_RSS_MB = {
     "codex": 386,
     "codex-acp": 386,
     "moonshot": 386,
+    "muse": 386,
     "claude": 614,
     "claude-code-cli-acp": 614,
     "cursor": 1203,
@@ -80,6 +81,9 @@ DEFAULT_AGENT_CAPS = {
     "codex": 18,
     "codex-acp": 18,
     "moonshot": 6,
+    # Keep a new subscription lane conservative until its owner exposes a
+    # measured concurrency limit; adaptive pressure can lower this further.
+    "muse": 4,
     "grok": 30,
     "grok-acp": 30,
     "grok-code": 30,
@@ -160,10 +164,15 @@ def cap_pool(agent: str) -> str:
 #   "agent_caps":   {agent: int}  merged over DEFAULT_AGENT_CAPS               #
 #   "account_caps": {vendor: {account: int, "default": int}}                 #
 #                    per-account caps; the vendor default handles new accounts #
+#   "account_project_allowlist": {engine: {account: [absolute roots]}}       #
+#                    absent accounts are unrestricted; present accounts fail  #
+#                    closed unless the canonical project root is listed        #
 #   "model_weights": {vendor: {model: number}}                                #
 #                    optional slot weights; omitted models weigh 1.0             #
 #   "agent_rss_mb": {agent: int}  merged over AGENT_RSS_MB                      #
 #   "worker_rss_ceiling_mb": int  per-worker watcher RSS ceiling                #
+#   "scratch_soft_budget_gib": number  watcher soft scratch budget             #
+#   "scratch_hard_budget_gib": number  watcher hard scratch budget             #
 #   "refused_models": {model: replacement|null}  operator launch policy         #
 #   "agent_model_allow": {agent: [glob, ...]}  optional model allowlists        #
 #   "hard_cap":     int           raw ceiling for goalflight_capacity          #
@@ -183,12 +192,62 @@ def _local_conf_path() -> Path:
 
 
 LOCAL_OVERRIDES_LOAD_ERROR: str | None = None
+ACCOUNT_PROJECT_ALLOWLIST_LOAD_ERROR: str | None = None
+
+
+class AccountProjectAllowlistConfigError(ValueError):
+    """A present project allowlist cannot safely admit the requested account."""
+
+
+class AccountIdentityError(ValueError):
+    """An account cannot be resolved to its configured credential identity."""
+
+
+ACCOUNT_PROJECT_ENGINES = frozenset({"grok"})
+ACCOUNT_IDENTITY_ENGINES = frozenset({"codex", "grok", "cursor"})
+
+
+def _validate_project_allowlist_config(data: dict) -> str | None:
+    if "account_project_allowlist" not in data:
+        return None
+    configured = data["account_project_allowlist"]
+    if not isinstance(configured, dict):
+        return "account_project_allowlist must be an object"
+    for engine, accounts in configured.items():
+        if engine != "grok":
+            raise AccountProjectAllowlistConfigError(
+                "account_project_allowlist supports Grok accounts only; "
+                f"configured engine {engine!r} is invalid"
+            )
+        if not isinstance(accounts, dict):
+            return "account_project_allowlist['grok'] must be an object"
+        for account, roots in accounts.items():
+            if (
+                not isinstance(account, str)
+                or not account
+                or account != account.strip()
+                or account in {".", ".."}
+                or "\\" in account
+            ):
+                return "account_project_allowlist['grok'] contains an invalid account key"
+            if not isinstance(roots, list) or any(
+                not isinstance(root, str)
+                or not root.strip()
+                or not Path(root.strip()).expanduser().is_absolute()
+                for root in roots
+            ):
+                return (
+                    f"account_project_allowlist['grok'][{account!r}] must be a list "
+                    "of non-empty absolute paths"
+                )
+    return None
 
 
 def load_local_overrides(path: Path | None = None) -> dict:
     """Return machine-local capacity overrides, retaining model-policy errors."""
-    global LOCAL_OVERRIDES_LOAD_ERROR
+    global LOCAL_OVERRIDES_LOAD_ERROR, ACCOUNT_PROJECT_ALLOWLIST_LOAD_ERROR
     LOCAL_OVERRIDES_LOAD_ERROR = None
+    ACCOUNT_PROJECT_ALLOWLIST_LOAD_ERROR = None
     conf_path = path if path is not None else _local_conf_path()
     if conf_path == Path(os.devnull):
         return {}
@@ -210,11 +269,199 @@ def load_local_overrides(path: Path | None = None) -> dict:
     if not isinstance(data, dict):
         LOCAL_OVERRIDES_LOAD_ERROR = "capacity config error: local capacity config root must be an object"
         return {}
+    ACCOUNT_PROJECT_ALLOWLIST_LOAD_ERROR = _validate_project_allowlist_config(data)
     return data
 
 
 def local_overrides_load_error() -> str | None:
     return LOCAL_OVERRIDES_LOAD_ERROR
+
+
+def grok_project_restrictions_present() -> bool:
+    """Whether the loaded profile contains, or may contain, Grok restrictions."""
+    configured = LOCAL_OVERRIDES.get("account_project_allowlist")
+    return bool(
+        LOCAL_OVERRIDES_LOAD_ERROR
+        or ACCOUNT_PROJECT_ALLOWLIST_LOAD_ERROR
+        or isinstance(configured, dict) and configured.get("grok")
+    )
+
+
+def configured_account_names(engine: str) -> tuple[str, ...]:
+    """Return configured credential directory names for one account engine."""
+    root = Path.home() / ".goal-flight" / "accounts"
+    try:
+        children = sorted(
+            (child for child in root.iterdir() if child.is_dir()),
+            key=lambda path: path.name,
+        )
+    except OSError:
+        return ()
+    return tuple(child.name for child in children if (child / engine).exists())
+
+
+def account_identity(
+    engine: str,
+    *,
+    account: object | None = None,
+    environment: dict[str, str] | None = None,
+) -> tuple[int, int] | None:
+    """Return (device, inode) for the credential directory used by an account.
+
+    Grok identities are the resolved ``.grok`` directories, so path aliases,
+    symlinks, case changes, and Unicode normalization variants share policy.
+    """
+    if engine != "grok":
+        return None
+    env = environment or {}
+    raw = str(account or "").strip()
+    if environment is not None:
+        home = str(env.get("HOME") or Path.home())
+        grok_home = str(env.get("GROK_HOME") or "").strip()
+        if grok_home:
+            raw_path = grok_home
+        else:
+            raw_path = str(Path(home) / ".grok")
+    elif raw in {"", "default", "host"}:
+        raw_path = str(Path.home() / ".grok")
+    else:
+        raw_path = str(Path.home() / ".goal-flight" / "accounts" / raw / "grok" / ".grok")
+    if raw_path == "~":
+        raw_path = str(Path(env.get("HOME") or Path.home()))
+    elif raw_path.startswith("~/"):
+        raw_path = str(Path(env.get("HOME") or Path.home()) / raw_path[2:])
+    try:
+        resolved = os.path.realpath(os.path.expanduser(raw_path))
+        info = os.stat(resolved)
+    except (OSError, ValueError):
+        return None
+    if not os.path.isdir(resolved):
+        return None
+    return (int(info.st_dev), int(info.st_ino))
+
+
+def canonical_account_identity(
+    engine: str,
+    account: object,
+    *,
+    require_configured: bool = False,
+) -> str:
+    """Resolve one account spelling to its configured filesystem identity.
+
+    Capacity callers may ask about a not-yet-created account and retain the
+    configured default cap. Launch callers validate the account's home before
+    credential use. Both reject any spelling that could resolve through the
+    filesystem to a configured credential directory.
+    """
+    name = str(account or "")
+    if name in {"", "default", "host"}:
+        return name or "default"
+    if engine == "grok":
+        identity = account_identity(engine, account=name)
+        if identity is not None:
+            for configured_name in configured_account_names(engine):
+                if account_identity(engine, account=configured_name) == identity:
+                    return configured_name
+            if require_configured:
+                raise AccountIdentityError(
+                    f"account {name!r} is not a configured Grok credential identity"
+                )
+        elif require_configured:
+            raise AccountIdentityError(
+                f"account {name!r} has no resolvable Grok credential directory"
+            )
+        if "/" in name or "\\" in name:
+            raise AccountIdentityError(
+                f"account {name!r} does not resolve to a configured Grok credential identity"
+            )
+        return name
+    if engine not in ACCOUNT_IDENTITY_ENGINES:
+        return name
+
+    configured = configured_account_names(engine)
+    if name in configured:
+        return name
+    if any(name.casefold() == candidate.casefold() for candidate in configured):
+        raise AccountIdentityError(
+            f"account name {name!r} must exactly match the configured "
+            f"{engine} account name (case-sensitive)"
+        )
+    if (
+        name != name.strip()
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+    ):
+        raise AccountIdentityError(
+            f"account name {name!r} must be a plain configured {engine} account name"
+        )
+    if require_configured:
+        raise AccountIdentityError(
+            f"account name {name!r} is not a configured {engine} account"
+        )
+    return name
+
+
+def account_project_allowlist(
+    engine: str,
+    account: str | None = None,
+    *,
+    environment: dict[str, str] | None = None,
+) -> tuple[str, ...] | None:
+    """Return roots attached to the account's Grok credential identity."""
+    if LOCAL_OVERRIDES_LOAD_ERROR:
+        raise AccountProjectAllowlistConfigError(LOCAL_OVERRIDES_LOAD_ERROR)
+    if ACCOUNT_PROJECT_ALLOWLIST_LOAD_ERROR:
+        raise AccountProjectAllowlistConfigError(ACCOUNT_PROJECT_ALLOWLIST_LOAD_ERROR)
+    if "account_project_allowlist" not in LOCAL_OVERRIDES:
+        return None
+    configured = LOCAL_OVERRIDES["account_project_allowlist"]
+    if not isinstance(configured, dict):
+        raise AccountProjectAllowlistConfigError("account_project_allowlist must be an object")
+    schema_error = _validate_project_allowlist_config(LOCAL_OVERRIDES)
+    if schema_error:
+        raise AccountProjectAllowlistConfigError(schema_error)
+    engine_key = str(engine or "")
+    if engine_key != "grok":
+        if engine_key in configured:
+            raise AccountProjectAllowlistConfigError(
+                "account_project_allowlist supports Grok accounts only"
+            )
+        return None
+    accounts = configured.get("grok")
+    if not accounts:
+        return None
+    identity = account_identity(
+        "grok", account=account, environment=environment if environment is not None else None
+    )
+    if identity is None:
+        raise AccountProjectAllowlistConfigError(
+            f"cannot resolve Grok credential identity for account {account!r}"
+        )
+    known = identity == account_identity("grok", account="default") or any(
+        identity == account_identity("grok", account=name)
+        for name in configured_account_names("grok")
+    )
+    if not known:
+        raise AccountProjectAllowlistConfigError(
+            f"unrecognised Grok credential directory for account {account!r}"
+        )
+    matching: list[list[str]] = []
+    for configured_account, roots in accounts.items():
+        configured_identity = account_identity("grok", account=configured_account)
+        if configured_identity is None:
+            raise AccountProjectAllowlistConfigError(
+                f"account_project_allowlist['grok'][{configured_account!r}] "
+                "does not name a resolvable Grok credential directory"
+            )
+        if configured_identity == identity:
+            matching.append([os.path.realpath(os.path.expanduser(root.strip())) for root in roots])
+    if not matching:
+        return None
+    allowed = set(matching[0])
+    for roots in matching[1:]:
+        allowed.intersection_update(roots)
+    return tuple(sorted(allowed))
 
 
 def _merge_int_map(target: dict, override: object) -> None:
@@ -326,8 +573,9 @@ def _merge_account_caps(target: dict[str, dict[str, int]], override: object) -> 
                     parsed = int(value)
                 except (TypeError, ValueError):
                     continue
-                if parsed > 0 and str(account).strip():
-                    bucket[str(account).strip()] = parsed
+                account_key = str(account).strip()
+                if account_key and (parsed > 0 or (parsed == 0 and account_key != "default")):
+                    bucket[account_key] = parsed
             continue
         # Also accept {"vendor:account": 30}; this keeps hand-written local
         # profiles easy to migrate without making it the documented shape.
@@ -336,11 +584,11 @@ def _merge_account_caps(target: dict[str, dict[str, int]], override: object) -> 
         except (TypeError, ValueError):
             continue
         text = str(vendor).strip()
-        if parsed <= 0 or ":" not in text:
+        if parsed < 0 or ":" not in text:
             continue
         vendor_name, account = text.split(":", 1)
         vendor_key = _canonical_pool(vendor_name)
-        if vendor_key and account.strip():
+        if vendor_key and account.strip() and (parsed > 0 or account.strip() != "default"):
             target.setdefault(vendor_key, {})[account.strip()] = parsed
 
 
@@ -382,11 +630,30 @@ _merge_model_weights(
 )
 
 
-def account_cap(vendor: str, account: str | None = None, *, default: int | None = None) -> int:
+def account_cap(
+    vendor: str,
+    account: str | None = None,
+    *,
+    default: int | None = None,
+    configured_caps: dict[str, dict[str, int]] | None = None,
+) -> int:
     """Return the cap for one vendor/account, with a vendor fallback."""
     vendor_key = _canonical_pool(vendor)
-    configured = ACCOUNT_CAPS.get(vendor_key, {})
-    account_key = str(account or "default").strip() or "default"
+    configured = (configured_caps if configured_caps is not None else ACCOUNT_CAPS).get(
+        vendor_key, {}
+    )
+    if vendor_key == "grok" and account not in {None, "", "default", "host"}:
+        identity = account_identity("grok", account=account)
+        if identity is not None:
+            matches = [
+                int(value)
+                for name, value in configured.items()
+                if name != "default"
+                and account_identity("grok", account=name) == identity
+            ]
+            if matches:
+                return min(matches)
+    account_key = canonical_account_identity(vendor_key, account or "default")
     value = configured.get(account_key, configured.get("default"))
     if value is not None:
         return int(value)
@@ -514,6 +781,7 @@ def seed_capacity_conf(path: Path | None = None, *, force: bool = False) -> dict
         "operating_total": cap,
         "agent_caps": dict(COMMITTED_AGENT_CAPS),
         "account_caps": {},
+        "account_project_allowlist": {},
         "model_weights": {},
         "refused_models": {},
         "agent_model_allow": {},

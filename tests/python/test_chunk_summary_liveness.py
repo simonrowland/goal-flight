@@ -18,6 +18,27 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import goalflight_chunk_summary as summary  # noqa: E402
 import goalflight_status as status  # noqa: E402
 
+
+def test_ledger_scan_skips_record_deleted_after_listing(tmp_path: Path) -> None:
+    runs = tmp_path / "runs.d"
+    runs.mkdir()
+    vanished = runs / "vanished.json"
+    survivor = runs / "survivor.json"
+    _write_json(vanished, {"dispatch_id": "vanished", "state": "running"})
+    _write_json(survivor, {"dispatch_id": "survivor", "state": "running"})
+    original = Path.read_text
+
+    def delete_during_read(path: Path, *args, **kwargs):
+        if path == vanished:
+            path.unlink()
+            raise FileNotFoundError(path)
+        return original(path, *args, **kwargs)
+
+    with patch.object(Path, "read_text", delete_during_read):
+        records = summary.ledger_records(tmp_path)
+
+    assert [row["dispatch_id"] for row in records] == ["survivor"]
+
 T = TypeVar("T")
 
 

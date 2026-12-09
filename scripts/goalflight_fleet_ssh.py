@@ -34,6 +34,12 @@ TRUSTED_INTERPRETER_DIRS = frozenset(
         "/opt/homebrew/bin",
     }
 )
+LOCAL_GOALFLIGHT_VERSION = (
+    (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
+)
+VERSION_PREFLIGHT_TIMEOUT_S = 8.0
+VERSION_PREFLIGHT_ERROR = "node code too old or wire-incompatible:"
+VERSION_PREFLIGHT_TIMEOUT_MARKER = "node unreachable: VERSION preflight timed out"
 
 
 def _quote_remote_argv_part(part: str) -> str:
@@ -76,11 +82,43 @@ def node_ssh_lock(node_id: str, *, fleet_dir: Path | None = None):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def wrap_remote_argv(remote_argv: list[str]) -> list[str]:
-    """Run remote argv under zsh with fleet worker PATH (expands $HOME on the node)."""
+def wrap_remote_argv(
+    remote_argv: list[str],
+    *,
+    repo_root: str | None = None,
+    expected_version: str | None = None,
+) -> list[str]:
+    """Run remote argv under zsh, optionally checking the node checkout version first."""
     validate_remote_argv(remote_argv)
     inner = " ".join(_quote_remote_argv_part(part) for part in remote_argv)
-    script = f"{REMOTE_HOME_BOOTSTRAP}; PATH={REMOTE_PATH_PREFIX}:$PATH; exec {inner}"
+    version_guard = ""
+    if repo_root is not None or expected_version is not None:
+        if not repo_root or not expected_version:
+            raise SshAllowlistError("version preflight requires repo_root and expected_version")
+        repo_root = _require_repo_root(repo_root)
+        version_file = _quote_remote_argv_part(f"{repo_root}/VERSION")
+        expected = shlex.quote(expected_version)
+        update_command = f"git -C {_quote_remote_argv_part(repo_root)} pull --ff-only"
+        controller_hint = shlex.quote(f"controller VERSION={expected_version}")
+        update_hint = shlex.quote(f"Run: {update_command}")
+        timeout_text = shlex.quote(
+            f"{VERSION_PREFLIGHT_TIMEOUT_MARKER} after {VERSION_PREFLIGHT_TIMEOUT_S:g}s"
+        )
+        version_guard = (
+            f"version_file={version_file}; "
+            "if [ ! -s \"$version_file\" ]; then node_version=missing; "
+            f"elif ! IFS= read -r -t {VERSION_PREFLIGHT_TIMEOUT_S:g} node_version < \"$version_file\" "
+            "&& [ -z \"$node_version\" ]; then "
+            f"printf '%s\\n' {timeout_text} >&2; exit 124; fi; "
+            f"if [ \"$node_version\" != {expected} ]; then "
+            "printf '%s\\n' 'node code too old or wire-incompatible:' "
+            '\"node VERSION=$node_version\" '
+            f"{controller_hint} {update_hint} >&2; exit 69; fi; "
+        )
+    script = (
+        f"{REMOTE_HOME_BOOTSTRAP}; PATH={REMOTE_PATH_PREFIX}:$PATH; "
+        f"{version_guard}exec {inner}"
+    )
     return ["/bin/zsh", "-c", script]
 
 ALLOWED_COMMAND_CLASSES = frozenset(
@@ -675,26 +713,38 @@ def build_ssh_command(
     command_class: str | None = None,
     unsafe_remote: bool = False,
     timeout_s: float | None = None,
+    repo_root: str | None = None,
 ) -> list[str]:
     if command_class is not None:
         assert_allowed(command_class, unsafe_remote=unsafe_remote)
     validate_remote_argv(remote_argv)
+    is_echo_probe = remote_argv == ["echo", "goal-flight-probe-ok"]
+    if not is_echo_probe and not repo_root:
+        raise SshAllowlistError("repo_root is required for the fleet version preflight")
+    connect_timeout_s = (
+        VERSION_PREFLIGHT_TIMEOUT_S
+        if timeout_s is None
+        else min(timeout_s, VERSION_PREFLIGHT_TIMEOUT_S)
+    )
     target = host.alias
     if host.user:
         target = f"{host.user}@{host.hostname}"
     else:
         target = host.hostname
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"]
+    if connect_timeout_s is not None:
+        if not math.isfinite(connect_timeout_s) or connect_timeout_s <= 0:
+            raise SshAllowlistError("SSH timeout_s must be finite and positive")
+        timeout_seconds = max(1, math.ceil(connect_timeout_s))
+        cmd.extend(["-o", f"ConnectTimeout={timeout_seconds}"])
     if timeout_s is not None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise SshAllowlistError("SSH timeout_s must be finite and positive")
-        timeout_seconds = max(1, math.ceil(timeout_s))
+        alive_interval = max(1, math.ceil(timeout_s))
         cmd.extend(
             [
                 "-o",
-                f"ConnectTimeout={timeout_seconds}",
-                "-o",
-                f"ServerAliveInterval={timeout_seconds}",
+                f"ServerAliveInterval={alive_interval}",
                 "-o",
                 "ServerAliveCountMax=1",
             ]
@@ -705,7 +755,14 @@ def build_ssh_command(
         cmd.extend(["-i", str(Path(host.identity_file).expanduser())])
     cmd.append(target)
     cmd.append("--")
-    cmd.extend(wrap_remote_argv(remote_argv))
+    remote_command = wrap_remote_argv(
+        remote_argv,
+        repo_root=repo_root,
+        expected_version=LOCAL_GOALFLIGHT_VERSION if repo_root else None,
+    )
+    # OpenSSH joins command arguments for the remote shell; keep the shell
+    # wrapper's argv boundaries intact across that parse.
+    cmd.append(shlex.join(remote_command))
     return cmd
 
 
@@ -788,13 +845,16 @@ def run_ssh(
             "exit_code": 124,
             "timed_out": True,
         }
+    preflight_timed_out = (
+        code == 124 and VERSION_PREFLIGHT_TIMEOUT_MARKER in stderr
+    )
     return {
         "ok": code == 0,
         "argv": argv,
         "stdout": stdout,
         "stderr": stderr,
         "exit_code": code,
-        "timed_out": False,
+        "timed_out": preflight_timed_out,
     }
 
 
@@ -856,6 +916,7 @@ def cmd_validate(args) -> int:
         remote,
         command_class=args.command_class,
         unsafe_remote=args.unsafe_remote,
+        repo_root=args.repo_root,
     )
     print(json.dumps({"remote": remote, "ssh": ssh_cmd}, indent=2))
     return 0

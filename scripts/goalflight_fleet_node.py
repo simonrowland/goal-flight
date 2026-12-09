@@ -42,6 +42,7 @@ def run_node_probes(
             remote,
             command_class=command_class,
             timeout_s=timeout_s,
+            repo_root=repo_root,
         )
         result = fleet_ssh.run_ssh(
             ssh_argv,

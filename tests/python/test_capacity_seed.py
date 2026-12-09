@@ -65,6 +65,7 @@ def test_seed_plants_committed_baseline_not_this_machines_tuning(
 
     profile = json.loads(target.read_text())
     assert profile["agent_caps"] == overridden_limits.COMMITTED_AGENT_CAPS
+    assert profile["account_project_allowlist"] == {}
     assert profile["hard_cap"] == profile["operating_total"]
     assert "reserve" in profile["_comment"] and "per agent" in profile["_comment"]
 

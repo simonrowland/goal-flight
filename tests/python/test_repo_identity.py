@@ -26,10 +26,10 @@ import goalflight_task as task  # noqa: E402
 @pytest.mark.parametrize(
     "url,expected",
     [
-        ("https://github.com/timdrpp/battery-tool-v2.git", "github.com/timdrpp/battery-tool-v2"),
-        ("git@github.com:timdrpp/battery-tool-v2.git", "github.com/timdrpp/battery-tool-v2"),
-        ("ssh://git@github.com/timdrpp/battery-tool-v2", "github.com/timdrpp/battery-tool-v2"),
-        ("https://user@github.com/TimDRPP/Battery-Tool-V2/", "github.com/timdrpp/battery-tool-v2"),
+        ("https://github.com/sample-org/sample-tool-v2.git", "github.com/sample-org/sample-tool-v2"),
+        ("git@github.com:sample-org/sample-tool-v2.git", "github.com/sample-org/sample-tool-v2"),
+        ("ssh://git@github.com/sample-org/sample-tool-v2", "github.com/sample-org/sample-tool-v2"),
+        ("https://user@github.com/Sample-Org/Sample-Tool-V2/", "github.com/sample-org/sample-tool-v2"),
         ("", None),
         (None, None),
         ("not-a-url", None),
@@ -90,6 +90,177 @@ def test_registry_caches_identity_so_consumers_never_shell_git(
     )
     assert entry["repo_identity"] == task.git_repo_identity(checkout)
     assert isinstance(entry["repo_identity"], str)
+
+
+def test_registry_refuses_to_index_a_worktree_when_git_identity_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin = tmp_path / "origin-unreadable.git"
+    _git(tmp_path, "init", "--bare", "--initial-branch=main", str(origin))
+    main = tmp_path / "main-unreadable"
+    _git(tmp_path, "clone", str(origin), str(main))
+    (main / "seed.txt").write_text("seed\n", encoding="utf-8")
+    _git(main, "add", "seed.txt")
+    _git(main, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-m", "seed")
+    seat = tmp_path / "seats" / "unreadable"
+    seat.parent.mkdir()
+    _git(main, "worktree", "add", "--detach", str(seat))
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GOALFLIGHT_TASK_STORE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(task, "volatile_project_root_match", lambda _root: None)
+
+    def unavailable(_start: Path) -> tuple[Path, str]:
+        raise subprocess.CalledProcessError(
+            128, ["git", "rev-parse"], stderr="fatal: not a git repository"
+        )
+
+    monkeypatch.setattr(task, "_git_rev_parse_roots", unavailable)
+    result = task.upsert_project_registry(seat)
+
+    assert result["ok"] is False
+    assert task.read_project_registry() == []
+
+
+def test_temporary_checkout_is_not_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout = tmp_path / "tmp-checkout"
+    checkout.mkdir()
+    _git(tmp_path, "init", "--initial-branch=main", str(checkout))
+    state = tmp_path / "state"
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(state))
+    monkeypatch.setenv("GOALFLIGHT_TASK_STORE_DIR", str(state))
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+
+    result = task.upsert_project_registry(checkout)
+
+    assert result["ok"] is True
+    assert result["skipped"] == "volatile_project_root"
+    assert task.read_project_registry() == []
+
+
+def test_registry_report_lists_vanished_rows_and_stored_journal_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = tmp_path / "state"
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(state))
+    monkeypatch.setenv("GOALFLIGHT_TASK_STORE_DIR", str(state))
+    monkeypatch.setenv("GOALFLIGHT_JOURNAL_DIR", str(state))
+    monkeypatch.setenv("GOALFLIGHT_WAKE_LEDGER_DIR", str(state / "wake-ledger"))
+    monkeypatch.setenv("GOALFLIGHT_MESSAGES_DIR", str(state / "messages"))
+    vanished_parent = tmp_path / "checkouts"
+    vanished_parent.mkdir()
+    (vanished_parent / "still-here").mkdir()
+    ambiguous_parent = tmp_path / "possibly-unmounted"
+    ambiguous_parent.mkdir()
+    unreachable = tmp_path / "missing-parent" / "checkout"
+    unreadable = tmp_path / "unreadable-checkout"
+    unreadable.mkdir()
+    journal_store_dir = state / "task-stores" / "gone-with-journal-key"
+    missing_journal_store_dir = state / "task-stores" / "gone-without-journal-key"
+    roots = {
+        "has_journal": vanished_parent / "gone-with-journal",
+        "no_journal": vanished_parent / "gone-without-journal",
+        "ambiguous": ambiguous_parent / "checkout",
+        "unreachable": unreachable,
+        "unreadable": unreadable,
+    }
+    _write_registry(
+        tmp_path,
+        monkeypatch,
+        [
+            {
+                "project_root": str(roots["has_journal"]),
+                "store_dir": str(journal_store_dir),
+            },
+            {
+                "project_root": str(roots["no_journal"]),
+                "store_dir": str(missing_journal_store_dir),
+            },
+            {
+                "project_root": str(roots["ambiguous"]),
+                "store_dir": str(state / "task-stores" / "ambiguous"),
+            },
+            {
+                "project_root": str(roots["unreachable"]),
+                "store_dir": str(state / "task-stores" / "unreachable"),
+            },
+            {
+                "project_root": str(roots["unreadable"]),
+                "store_dir": str(state / "task-stores" / "unreadable"),
+            },
+        ],
+    )
+    index_path = task.project_registry_index_path()
+    before = index_path.read_text(encoding="utf-8")
+    journal_path = state / "journals" / journal_store_dir.name / "state-journal.sqlite3"
+    journal_path.parent.mkdir(parents=True)
+    journal_path.write_bytes(b"durable journal marker")
+    before_tree = {path.relative_to(state) for path in state.rglob("*")}
+    real_lstat = os.lstat
+
+    def deny_unreadable_root(path, *args, **kwargs):
+        if os.fspath(path) == str(unreadable):
+            raise PermissionError(errno.EACCES, "permission denied", str(unreadable))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", deny_unreadable_root)
+    assert task.main(["registry-report"]) == 0
+    monkeypatch.setattr(os, "lstat", real_lstat)
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+
+    rows = {row["project_root"]: row for row in report["projects"]}
+    assert report["project_count"] == 5
+    assert report["vanished_count"] == 2
+    assert rows[str(roots["has_journal"])]["classification"] == "prunable"
+    assert rows[str(roots["has_journal"])]["journal_status"] == "present"
+    assert rows[str(roots["has_journal"])]["has_durable_journal"] is True
+    assert rows[str(roots["no_journal"])]["classification"] == "prunable"
+    assert rows[str(roots["no_journal"])]["journal_status"] == "missing"
+    assert rows[str(roots["no_journal"])]["has_durable_journal"] is False
+    assert rows[str(roots["ambiguous"])]["classification"] == "ambiguous"
+    assert rows[str(roots["ambiguous"])]["vanished"] is False
+    assert rows[str(roots["unreachable"])]["classification"] == "unreachable"
+    assert rows[str(roots["unreachable"])]["root_presence"] == "absent"
+    assert rows[str(roots["unreadable"])]["classification"] == "unreachable"
+    assert rows[str(roots["unreadable"])]["root_presence"] == "unknown"
+    assert index_path.read_text(encoding="utf-8") == before
+    assert {path.relative_to(state) for path in state.rglob("*")} == before_tree
+    assert not any(path.name.endswith(".lock") for path in state.rglob("*"))
+    assert not (state / "wake-ledger").exists()
+    assert not (state / "messages").exists()
+    assert captured.err == ""
+
+
+def test_registry_report_fails_loudly_for_malformed_and_unreadable_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = tmp_path / "state"
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(state))
+    monkeypatch.setenv("GOALFLIGHT_TASK_STORE_DIR", str(state))
+    index_path = task.project_registry_index_path()
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    index_path.write_text("{malformed", encoding="utf-8")
+
+    assert task.main(["registry-report"]) == 1
+    malformed = capsys.readouterr()
+    assert malformed.out == ""
+    assert "project registry unreadable" in malformed.err
+
+    index_path.write_text("{}", encoding="utf-8")
+    real_read_text = Path.read_text
+
+    def deny_index_read(path, *args, **kwargs):
+        if path == index_path:
+            raise PermissionError(errno.EACCES, "permission denied", str(index_path))
+        return real_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", deny_index_read)
+    assert task.main(["registry-report"]) == 1
+    unreadable = capsys.readouterr()
+    assert unreadable.out == ""
+    assert "project registry unreadable" in unreadable.err
 
 
 def _write_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, projects: list[dict]) -> Path:

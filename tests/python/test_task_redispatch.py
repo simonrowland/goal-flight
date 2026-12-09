@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import threading
 from pathlib import Path
@@ -315,7 +316,8 @@ def test_never_launched_attempt_does_not_block_parent_wip_pin(authority, tmp_pat
 
     class Reader:
         def read_all(self, *_args):
-            return [{"lifecycle_state": D.goalflight_journal.ATTEMPT_TERMINAL, "launch_epoch": 0,
+            return [{"dispatch_id": "never-launched-retry",
+                     "lifecycle_state": D.goalflight_journal.ATTEMPT_TERMINAL, "launch_epoch": 0,
                      "worker_instance_json": None,
                      "terminal_outcome_json": None}]
 
@@ -353,7 +355,7 @@ def test_ownerless_drain_retry_record_redispatch_requires_no_worker_evidence(
           "epoch": "status-00000000000000000000000000000004",
           "liveness_state": "worker_dead",
           "project_root": "/tmp/example-project",
-          "reason": "partial_task_supersession",
+              "reason": "partial_task_supersession",
           "reconciliation": {
             "checked_output": true,
             "checked_task_ids": ["b-0001"],
@@ -365,9 +367,9 @@ def test_ownerless_drain_retry_record_redispatch_requires_no_worker_evidence(
           },
           "schema": "goalflight.status.v1",
           "shape": "bash",
-          "state": "worker_dead",
+              "state": "worker_dead",
           "terminal_marker": null,
-          "terminal_state": "worker_dead",
+              "terminal_state": "worker_dead",
           "task_ids": ["b-0001"],
           "updated_at": 1767225600,
           "worker_alive": false,
@@ -395,6 +397,7 @@ def test_ownerless_drain_retry_record_redispatch_requires_no_worker_evidence(
     class Reader:
         def read_all(self, *_args):
             return [{
+                "dispatch_id": record["dispatch_id"],
                 "lifecycle_state": D.goalflight_journal.ATTEMPT_TERMINAL,
                 "launch_epoch": 0,
                 "worker_instance_json": None,
@@ -429,7 +432,8 @@ def test_never_launched_proof_rejects_nonzero_worker_output(authority, tmp_path,
 
     class Reader:
         def read_all(self, *_args):
-            return [{"lifecycle_state": D.goalflight_journal.ATTEMPT_TERMINAL, "launch_epoch": 0,
+            return [{"dispatch_id": "never-output",
+                     "lifecycle_state": D.goalflight_journal.ATTEMPT_TERMINAL, "launch_epoch": 0,
                      "worker_instance_json": None,
                      "terminal_outcome_json": None}]
 
@@ -455,10 +459,12 @@ def test_never_launched_proof_fails_closed_on_malformed_paths(
     authority, monkeypatch, field, value
 ):
     root, _store, _records, _make_args = authority
+    dispatch_id = "malformed-never-launched"
 
     class Reader:
         def read_all(self, *_args):
             return [{
+                "dispatch_id": dispatch_id,
                 "lifecycle_state": D.goalflight_journal.ATTEMPT_TERMINAL,
                 "launch_epoch": 0,
                 "worker_instance_json": None,
@@ -466,7 +472,7 @@ def test_never_launched_proof_fails_closed_on_malformed_paths(
             }]
 
     monkeypatch.setattr(D.goalflight_journal.Journal, "open_reader", lambda _root: Reader())
-    record = {"dispatch_id": "malformed-never-launched", "project_root": str(root)}
+    record = {"dispatch_id": dispatch_id, "project_root": str(root)}
     record[field] = value
     assert D._record_proves_never_launched(record, []) is False
 
@@ -561,10 +567,12 @@ def test_top_level_reconciliation_values_must_match_their_shapes(
     authority, tmp_path, monkeypatch, reconciliation, source
 ):
     root, _store, _records, _make_args = authority
+    dispatch_id = "malformed-reconciliation"
 
     class Reader:
         def read_all(self, *_args):
             return [{
+                "dispatch_id": dispatch_id,
                 "lifecycle_state": D.goalflight_journal.ATTEMPT_TERMINAL,
                 "launch_epoch": 0,
                 "worker_instance_json": None,
@@ -572,7 +580,7 @@ def test_top_level_reconciliation_values_must_match_their_shapes(
             }]
 
     monkeypatch.setattr(D.goalflight_journal.Journal, "open_reader", lambda _root: Reader())
-    record = {"dispatch_id": "malformed-reconciliation", "project_root": str(root)}
+    record = {"dispatch_id": dispatch_id, "project_root": str(root)}
     if source == "ledger":
         record["reconciliation"] = reconciliation
     else:
@@ -703,6 +711,8 @@ def test_production_record_requires_zero_journal_launch_epoch(
     class Reader:
         def read_all(self, *_args):
             attempt = {
+                "attempt_id": record["attempt_id"],
+                "dispatch_id": "example-dispatch-2",
                 "lifecycle_state": D.goalflight_journal.ATTEMPT_TERMINAL,
                 "worker_instance_json": None,
                 "terminal_outcome_json": json.dumps({"terminal_state": "worker_dead"}),
@@ -739,6 +749,184 @@ def test_never_launched_proof_uses_real_journal_rows(authority, started, expecte
     assert D._record_proves_never_launched(
         {"dispatch_id": dispatch_id, "project_root": str(root)}, []
     ) is expected
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ({}, True),
+        ({"worker_pid": 4242}, False),
+        ({"worker_identity": {"pid": 4242, "start_token": "worker"}}, False),
+        ({"preworker_discard_identity": 42}, False),
+    ],
+)
+def test_preworker_discard_token_is_inert_but_worker_evidence_is_not(
+    authority, monkeypatch, extra, expected
+):
+    root, _store, _records, _make_args = authority
+    dispatch_id = "preworker-discard-proof"
+
+    class Reader:
+        def read_all(self, *_args):
+            return [{
+                "dispatch_id": dispatch_id,
+                "lifecycle_state": D.goalflight_journal.ATTEMPT_TERMINAL,
+                "launch_epoch": 0,
+                "worker_instance_json": None,
+                "terminal_outcome_json": None,
+            }]
+
+    monkeypatch.setattr(D.goalflight_journal.Journal, "open_reader", lambda _root: Reader())
+    record = {
+        "dispatch_id": dispatch_id,
+        "project_root": str(root),
+        "state": "failed_worktree",
+        "terminal_state": "failed",
+        "launch_epoch": 0,
+        "prelaunch_failure": True,
+        "worker_still_alive": False,
+        "worker_pid": None,
+        "worker_identity": None,
+        "preworker_discard_identity": "discard-attempt",
+        **extra,
+    }
+    assert D._record_proves_never_launched(record, []) is expected
+
+
+@pytest.mark.parametrize(
+    ("sidecar_change", "expected"),
+    [
+        ({"project_root": None}, True),
+        ({"project_root": None, "worker_pid": 4242}, False),
+        ({"project_root": "different"}, False),
+    ],
+)
+def test_real_pm2_sidecar_without_project_root_is_bound_by_ledger(
+    authority, tmp_path, monkeypatch, sidecar_change, expected
+):
+    root, _store, _records, _make_args = authority
+    dispatch_id = "pm2-failed-worktree-sidecar"
+    fixture_dir = ROOT / "tests" / "fixtures" / "never_launched"
+    record = json.loads(
+        (fixture_dir / "example_failed_worktree_ledger.json").read_text(encoding="utf-8")
+    )
+    status_record = json.loads(
+        (fixture_dir / "example_failed_worktree_status.json").read_text(encoding="utf-8")
+    )
+    status_dir = tmp_path / "dispatch"
+    status_dir.mkdir()
+    status_path = status_dir / f"{dispatch_id}.status.json"
+    monkeypatch.setenv("GOALFLIGHT_DISPATCH_DIR", str(status_dir))
+    record.update(
+        dispatch_id=dispatch_id,
+        logical_session_id=dispatch_id,
+        project_root=str(root),
+        status_path=str(status_path),
+        stdout_path=str(tmp_path / "worker.out"),
+        stderr_path=str(tmp_path / "worker.err"),
+    )
+    status_record.update(
+        dispatch_id=dispatch_id,
+        project_root=None,
+        status_path=str(status_path),
+        tail_path=str(tmp_path / "worker.tail"),
+    )
+    if sidecar_change.get("project_root") == "different":
+        other_root = tmp_path / "different-root"
+        other_root.mkdir()
+        status_record["project_root"] = str(other_root)
+    if "worker_pid" in sidecar_change:
+        status_record["worker_pid"] = sidecar_change["worker_pid"]
+    status_path.write_text(json.dumps(status_record), encoding="utf-8")
+
+    class Reader:
+        def read_all(self, *_args):
+            return [{
+                "attempt_id": record["attempt_id"],
+                "dispatch_id": dispatch_id,
+                "lifecycle_state": D.goalflight_journal.ATTEMPT_TERMINAL,
+                "launch_epoch": 0,
+                "worker_instance_json": None,
+                "terminal_outcome_json": json.dumps({"terminal_state": "error"}),
+            }]
+
+    monkeypatch.setattr(D.goalflight_journal.Journal, "open_reader", lambda _root: Reader())
+    assert D._record_proves_never_launched(record, []) is expected
+
+
+@pytest.mark.parametrize("source", ["ledger", "sidecar"])
+def test_unknown_spawn_state_is_not_never_launched(
+    authority, tmp_path, monkeypatch, source
+):
+    root, _store, _records, _make_args = authority
+    dispatch_id = f"unknown-spawn-{source}"
+
+    class Reader:
+        def read_all(self, *_args):
+            return [{
+                "dispatch_id": dispatch_id,
+                "lifecycle_state": D.goalflight_journal.ATTEMPT_TERMINAL,
+                "launch_epoch": 0,
+                "worker_instance_json": None,
+                "terminal_outcome_json": None,
+            }]
+
+    monkeypatch.setattr(D.goalflight_journal.Journal, "open_reader", lambda _root: Reader())
+    record = {
+        "dispatch_id": dispatch_id,
+        "project_root": str(root),
+        "state": "failed",
+    }
+    if source == "ledger":
+        record["spawn_state"] = "unknown"
+    else:
+        status_path = tmp_path / f"{record['dispatch_id']}.status.json"
+        status_path.write_text(json.dumps({
+            "dispatch_id": record["dispatch_id"],
+            "project_root": str(root),
+            "state": "failed",
+            "spawn_state": "unknown",
+        }), encoding="utf-8")
+        record["status_path"] = str(status_path)
+    assert not D._record_proves_never_launched(record, [])
+
+
+def test_running_journal_attempt_with_worker_instance_is_not_never_launched(authority):
+    root, _store, _records, _make_args = authority
+    dispatch_id = "running-worker-instance"
+    journal = D.goalflight_journal.Journal.create(root)
+    prepared = journal.prepare_attempt(dispatch_id)
+    assert prepared.committed and prepared.value is not None
+    starting = journal.start_attempt(
+        prepared.value.attempt_id, prepared.value.launch_token
+    )
+    assert starting.committed
+    running = journal.mark_attempt_running(
+        prepared.value.attempt_id,
+        prepared.value.launch_token,
+        launch_epoch=1,
+        worker_instance={"pid": os.getpid()},
+    )
+    assert running.committed
+    assert not D._record_proves_never_launched({
+        "dispatch_id": dispatch_id,
+        "project_root": str(root),
+        "state": "failed",
+    }, [])
+
+
+def test_unavailable_journal_is_not_never_launched(authority, monkeypatch):
+    root, _store, _records, _make_args = authority
+
+    def unavailable(_root):
+        raise OSError("journal unavailable")
+
+    monkeypatch.setattr(D.goalflight_journal.Journal, "open_reader", unavailable)
+    assert not D._record_proves_never_launched({
+        "dispatch_id": "unavailable-never-launched-journal",
+        "project_root": str(root),
+        "state": "failed",
+    }, [])
 
 
 def test_force_advanced_pin_and_supersession_share_ledger_lock(authority, monkeypatch):

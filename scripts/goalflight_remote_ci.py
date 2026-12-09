@@ -19,17 +19,19 @@ import datetime as _datetime
 import errno
 import fcntl
 import gzip
+import getpass
 import hashlib
 import io
 import ipaddress
 import json
 import logging
 import math
+import marshal
 import os
 import posixpath
 from pathlib import Path, PurePosixPath
 import re
-import resource
+import shutil
 import socket
 import signal
 import stat
@@ -39,8 +41,9 @@ import tempfile
 import threading
 import time
 import uuid
+import zlib
 from dataclasses import dataclass, field, replace
-from typing import Any, BinaryIO, Callable, Mapping, Sequence
+from typing import Any, BinaryIO, Callable, Mapping, MutableMapping, Sequence
 
 import goalflight_compat
 import goalflight_dispatch_paths
@@ -51,6 +54,30 @@ CONFIG_SCHEMA = "goalflight.remote-ci.config.v2"
 # Owner saturation rule (2026-10-19): refuse at 2x physical cores and 95% busy.
 SATURATION_LOAD_FACTOR = 2
 SATURATION_BUSY_FRACTION = 0.95
+
+
+def _is_unknown_cpu_probe_error(error: BaseException) -> bool:
+    return "unknown node CPU utilization" in str(error)
+
+
+def _health_is_cordoned(value: Any) -> bool:
+    return isinstance(value, Mapping) and (
+        value.get("cordoned") is True or value.get("status") == "cordoned"
+    )
+
+
+def _health_peer_address(value: Any) -> str | None:
+    if not isinstance(value, Mapping):
+        return None
+    peer_address = value.get("peer_address")
+    if not isinstance(peer_address, str):
+        return None
+    try:
+        return ipaddress.ip_address(peer_address).compressed
+    except ValueError:
+        return None
+
+
 PROFILE_ENV_UNAVAILABLE_REASON = "profile-env-unavailable-locally"
 REQUEST_SCHEMA = "goalflight.remote-ci.request.v1"
 RECEIPT_SCHEMA = "goalflight.remote-ci.receipt.v1"
@@ -60,27 +87,57 @@ NODE_HELPER_INSTALL_REQUIRED = 73
 REMOTE_UNAVAILABLE_EXIT = 69
 DEFAULT_RESULT_TAIL_KIB = 16
 MAX_RESULT_TAIL_KIB = 64
+MAX_RESULT_ARTIFACT_BYTES = 128 * 1024 * 1024
+MAX_RESULT_ARTIFACT_RUNS_PER_COMMAND = 5
+RESULT_ARTIFACT_LIMIT_ENV = "GOALFLIGHT_REMOTE_CI_MAX_RESULT_ARTIFACT_BYTES"
 SSH_CONTROL_PATH_LIMIT = 104
+SSH_MUX_CONTROL_COMMAND_TIMEOUT_SECONDS = 2.0
+# Keep a timed-out master bypassed for the configured ControlPersist=5m lifetime.
+SSH_MUX_COOLDOWN_SECONDS = 5 * 60.0
+# A master declares its peer dead after about 10 seconds without a response.
+SSH_MUX_SERVER_ALIVE_INTERVAL_SECONDS = 5
+SSH_MUX_SERVER_ALIVE_COUNT_MAX = 2
 REMOTE_STATUS_TIMEOUT_SECONDS = 30.0
 # Direct SSH measurement was unavailable from this worker seat. Incident traces
 # show 7–9s enqueue transport failures with no allowance, so reserve 12s for SSH
 # setup and request transfer above the node-side seat wait.
 REMOTE_TRANSPORT_ALLOWANCE_SECONDS = 12.0
-REMOTE_HEALTH_PROBE_TIMEOUT_SECONDS = 12.0
+# Health needs enough transport budget for a reachable Studio under heavy load,
+# while still bounding how long an unresponsive route can block placement.
+REMOTE_HEALTH_PROBE_TIMEOUT_SECONDS = 30.0
 REMOTE_SETUP_TIMEOUT_SECONDS = 300.0
 REMOTE_FINALIZATION_TIMEOUT_SECONDS = 300.0
+REMOTE_RUN_VISIBILITY_INTERVAL_SECONDS = 60.0
 SUBMITTED_TICKET_TTL_SECONDS = 24 * 60 * 60
+RESIDENT_COLLECTION_RETRY_MAX_ATTEMPTS = 5
+RESIDENT_COLLECTION_RETRY_WINDOW_SECONDS = 10 * 60.0
+RESIDENT_COLLECTION_RETRY_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 8.0)
 SNAPSHOT_SETUP_TIMEOUT_SECONDS = 120.0
-DAEMON_REATTACH_WINDOW_SECONDS = 120.0
 DAEMON_DRAIN_TIMEOUT_SECONDS = 1800.0
+DRAIN_CLIENT_WAIT_TIMEOUT_SECONDS = 3 * 60 * 60
+DRAIN_SUBMIT_POLL_SECONDS = 7.0
+DRAIN_CHECK_INTERVAL_SECONDS = 30.0
+DRAIN_SUCCESSOR_STABILITY_SECONDS = 3.0
+DRAIN_SUCCESSOR_VERIFICATION_BUDGET_SECONDS = 30.0
+DRAIN_KICKSTART_TIMEOUT_SECONDS = 30.0
+DRAIN_LOCK_POLL_SECONDS = 0.05
+DRAIN_CLEANUP_LOCK_TIMEOUT_SECONDS = 1.0
 BUNDLE_BASIS_TIMEOUT_SECONDS = 30.0
-# The configured goal-flight repo currently produces a 9.6 MB full bundle.
-# Five minutes gives first-contact bundling ample room while matching the
-# existing bundle-transfer ceiling; this work is independent of admission.
 BUNDLE_PREPARATION_TIMEOUT_SECONDS = 300.0
-BUNDLE_TRANSFER_TIMEOUT_SECONDS = 300.0
+# Leave margin beyond the maximum client drain wait before treating a bundle
+# without its request record as abandoned.
+ORPHAN_REQUEST_BUNDLE_GRACE_SECONDS = (
+    DRAIN_CLIENT_WAIT_TIMEOUT_SECONDS + BUNDLE_PREPARATION_TIMEOUT_SECONDS
+)
+TERMINAL_REQUEST_BUNDLE_GRACE_SECONDS = 60 * 60
+# At 0.5 MiB/s, a 311 MB bundle needs about 594 seconds; the 300 second floor
+# yields about 894 seconds (15 minutes). Cap the budget at 30 minutes.
+BUNDLE_TRANSFER_FLOOR_SECONDS = 300.0
+BUNDLE_MINIMUM_THROUGHPUT_BYTES_PER_SECOND = 512 * 1024
+BUNDLE_TRANSFER_TIMEOUT_SECONDS = 30 * 60.0
 REMOTE_STREAM_JOIN_TIMEOUT_SECONDS = 5.0
 REMOTE_PROCESS_REAP_TIMEOUT_SECONDS = 5.0
+REMOTE_HEARTBEAT_STALE_SECONDS = 5.0
 MAX_SUBMIT_BUNDLE_BYTES = 512 * 1024 * 1024
 _LOG = logging.getLogger(__name__)
 REMOTE_ENV_ALLOWLIST = frozenset({
@@ -89,29 +146,100 @@ REMOTE_ENV_ALLOWLIST = frozenset({
 })
 RECEIPT_METADATA_FIELDS = frozenset({"dispatch_id", "controller_label"})
 
-def _remote_phase_budgets(config):
+
+def _bundle_transfer_timeout_seconds(bundle_bytes: int) -> float:
+    return min(
+        BUNDLE_TRANSFER_TIMEOUT_SECONDS,
+        BUNDLE_TRANSFER_FLOOR_SECONDS
+        + bundle_bytes / BUNDLE_MINIMUM_THROUGHPUT_BYTES_PER_SECOND,
+    )
+
+
+def _bundle_transfer_metrics(
+    bytes_sent: int, elapsed_seconds: float, completed: bool, *,
+    bundle_bytes: int | None = None,
+) -> dict[str, int | float | bool]:
+    elapsed = max(0.0, float(elapsed_seconds))
+    sent = max(0, int(bytes_sent))
+    return {
+        # Keep the original receipt field and its declared bundle-size meaning.
+        "bytes": max(0, int(bundle_bytes if bundle_bytes is not None else sent)),
+        "bytes_sent": sent,
+        "elapsed_seconds": elapsed,
+        "megabytes_per_second": (
+            sent / 1_000_000 / elapsed if elapsed > 0 else 0.0
+        ),
+        "completed": bool(completed),
+    }
+
+
+def _remote_phase_budgets(config, command_id=None):
+    override = config.runner.command_overrides.get(command_id or "")
     return {
         "setup": REMOTE_SETUP_TIMEOUT_SECONDS,
-        "execution": config.runner.timeout_seconds,
+        "execution": (
+            override.wall_timeout_seconds
+            if override is not None and override.wall_timeout_seconds is not None
+            else config.runner.timeout_seconds
+        ),
         "finalization": REMOTE_FINALIZATION_TIMEOUT_SECONDS,
     }
 
 
-def _remote_result_budget_seconds(config, *, executions: int = 1):
-    phase_budgets = _remote_phase_budgets(config)
-    single_request_budget = (
+def _remote_result_budget_base_seconds(config, command_id=None):
+    phase_budgets = _remote_phase_budgets(config, command_id)
+    return (
         SNAPSHOT_SETUP_TIMEOUT_SECONDS + BUNDLE_BASIS_TIMEOUT_SECONDS
         + BUNDLE_PREPARATION_TIMEOUT_SECONDS + BUNDLE_TRANSFER_TIMEOUT_SECONDS
         + sum(phase_budgets.values())
-        # Command requests keep the local spool cap and start a fresh Studio
-        # admission window once their snapshot is ready.
+        # Requests may wait up to their configured command timeout for a Studio
+        # before the command execution timeout starts.
+        + config.runner.timeout_seconds
         + 2 * config.admission.max_wait_seconds
         + max(30.0, 2.0 * config.poll_seconds + 10.0)
     )
+
+
+def _command_queue_wait_seconds(config, command_id=None):
+    override = config.runner.command_overrides.get(command_id or "")
+    per_command_wait = (
+        override.wall_timeout_seconds
+        if override is not None and override.wall_timeout_seconds is not None
+        else config.runner.timeout_seconds
+    )
+    if override is None or not (override.whole_suite and override.exclusive_per_box):
+        return per_command_wait
+    return max(per_command_wait, _remote_result_budget_base_seconds(config, command_id))
+
+
+def _remote_result_budget_seconds(config, *, executions: int = 1, command_id=None):
+    single_request_budget = _remote_result_budget_base_seconds(config, command_id)
+    override = config.runner.command_overrides.get(command_id or "")
+    if override is not None and override.whole_suite and override.exclusive_per_box:
+        single_request_budget += max(
+            0.0,
+            _command_queue_wait_seconds(config, command_id)
+            - config.admission.max_wait_seconds,
+        )
     return single_request_budget * executions
+
+
+def _result_artifact_limit_bytes(runner_env: Mapping[str, str]) -> int:
+    raw = runner_env.get(RESULT_ARTIFACT_LIMIT_ENV)
+    if raw is None:
+        return MAX_RESULT_ARTIFACT_BYTES
+    if not re.fullmatch(r"[1-9][0-9]*", raw):
+        raise ConfigError(f"runner.env.{RESULT_ARTIFACT_LIMIT_ENV} must be a positive integer")
+    return int(raw)
+
+
+def _remote_heartbeat_stale_seconds(config):
+    return max(REMOTE_HEARTBEAT_STALE_SECONDS, 3.0 * config.poll_seconds)
 
 _REMOTE_NODE_LAUNCHER = r'''import base64,hashlib,json,os,stat,sys,tempfile
 stream_submit=sys.argv[1:]==["--stream-submit"]
+stream_env_check=sys.argv[1:]==["--stream-env-check"]
+stream_bundle=stream_submit or stream_env_check
 stream_install=len(sys.argv)>2 and sys.argv[2]=="--install-helper-from-stdin"
 def read_exact(stream,size):
     chunks=[]
@@ -124,21 +252,22 @@ def read_exact(stream,size):
         remaining-=len(chunk)
     return b"".join(chunks)
 source_arg=None
-if stream_submit:
+if stream_bundle:
     stream=sys.stdin.buffer
-    magic=b"GFRCI-SUBMIT-STREAM/1\n"
+    magic=(b"GFRCI-SUBMIT-STREAM/1\n" if stream_submit
+           else b"GFRCI-ENV-CHECK-STREAM/1\n")
     if read_exact(stream,len(magic))!=magic:
-        raise ValueError("invalid remote CI submit stream header")
+        raise ValueError("invalid remote CI bundle stream header")
     header_size=int.from_bytes(read_exact(stream,8),"big")
     if header_size<1 or header_size>16*1024*1024:
-        raise ValueError("remote CI submit header size is invalid")
+        raise ValueError("remote CI bundle header size is invalid")
     request_bytes=read_exact(stream,header_size)
     request=json.loads(request_bytes)
     expected_size=request.get("helper_size_bytes")
     source_size=int.from_bytes(read_exact(stream,8),"big")
     if (isinstance(expected_size,bool) or not isinstance(expected_size,int)
             or expected_size<1 or source_size!=expected_size):
-        raise ValueError("remote CI submit helper frame size mismatch")
+        raise ValueError("remote CI bundle helper frame size mismatch")
     source_arg=read_exact(stream,source_size)
     request64=base64.b64encode(request_bytes).decode("ascii")
 else:
@@ -156,13 +285,15 @@ if stream_install:
         raise ValueError("remote CI helper stream has trailing bytes")
 if source_arg is not None and hashlib.sha256(source_arg).hexdigest()!=expected:
     raise ValueError("remote CI helper upload hash mismatch")
-if stream_submit:
+if stream_bundle:
     bundle_size=request.get("candidate_bundle_size")
-    if (request.get("operation")!="submit" or request.get("candidate_bundle_stream") is not True
+    expected_operation="submit" if stream_submit else "env-check"
+    if (request.get("operation")!=expected_operation
+            or request.get("candidate_bundle_stream") is not True
             or isinstance(bundle_size,bool) or not isinstance(bundle_size,int) or bundle_size<1):
-        raise ValueError("invalid remote CI streamed submit request")
+        raise ValueError("invalid remote CI streamed bundle request")
     if bundle_size>512*1024*1024:
-        raise ValueError("remote CI submit bundle exceeds the 512 MiB limit")
+        raise ValueError("remote CI bundle exceeds the 512 MiB limit")
 root=__import__("pathlib").Path(request["managed_root"]).expanduser()
 directory=root/"helpers"/"remote-ci"
 helper=directory/("goalflight_remote_ci_node-"+expected+".py")
@@ -220,7 +351,9 @@ if program is None or digest(program)!=expected:
     program=installed_bytes()
     if program is None or digest(program)!=expected:
         raise RuntimeError("remote CI helper install could not be verified")
-sys.argv=[str(helper),request64]+(["--stream-submit"] if stream_submit else [])
+sys.argv=[str(helper),request64]+(
+    ["--stream-submit"] if stream_submit else
+    ["--stream-env-check"] if stream_env_check else [])
 exec(compile(program,str(helper),"exec"),{"__name__":"__main__","__file__":str(helper)})
 '''
 
@@ -250,6 +383,13 @@ _JSON_LINE_RE = re.compile(r"^\s*(\{.*\})\s*$")
 class RemoteCIError(RuntimeError):
     """A configuration, admission, transport, or receipt contract failure."""
 
+    def __init__(
+        self, message: str, *, bundle_transfer=None, input_bytes_sent: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.bundle_transfer = bundle_transfer
+        self.input_bytes_sent = input_bytes_sent
+
 
 class RemoteCIBundleTooLargeError(RemoteCIError):
     """A candidate bundle exceeded the streamed submit size limit."""
@@ -259,8 +399,60 @@ class RemoteTransportTimeoutError(RemoteCIError):
     """A remote operation did not return before its transport deadline."""
 
 
+def _gc_box_report(nodes: Mapping[str, Any], *, apply: bool) -> list[dict[str, Any]]:
+    report = []
+    for name, node in nodes.items():
+        try:
+            rows = node.call("gc", apply=apply)
+            item = {"box": name, "rows": rows}
+            if isinstance(rows, list) and any(
+                    isinstance(row, Mapping) and row.get("gc_class")
+                    for row in rows):
+                totals = {}
+                for row in rows:
+                    if (not isinstance(row, Mapping)
+                            or row.get("class") not in {"ELIGIBLE", "SCRATCH"}):
+                        continue
+                    gc_class = row.get("gc_class")
+                    if not isinstance(gc_class, str):
+                        continue
+                    try:
+                        amount = max(0, int(row.get("bytes", 0)))
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    totals[gc_class] = totals.get(gc_class, 0) + amount
+                key = "freed_bytes_by_class" if apply else "would_free_bytes_by_class"
+                item[key] = dict(sorted(totals.items()))
+            report.append(item)
+        except (RemoteCIError, OSError, subprocess.SubprocessError) as exc:
+            report.append({"box": name, "error": str(exc)})
+    return report
+
+
 class RemoteTransportError(RemoteCIError):
     """The remote transport refused a command before returning a result."""
+
+
+_TRANSIENT_HEALTH_PROBE_SIGNATURES = (
+    "connection reset by peer",
+    "read from remote host",
+    "connection closed by remote host",
+    "closed by remote host",
+    "connection timed out",
+    "port 22 timed out",
+    "operation timed out",
+    "connection refused",
+    "session open refused by peer",
+    "broken pipe",
+    "pinned route is unreachable",
+)
+
+
+def _is_transient_health_probe_error(error: BaseException) -> bool:
+    message = str(error).lower()
+    return isinstance(error, RemoteTransportError) and any(
+        signature in message for signature in _TRANSIENT_HEALTH_PROBE_SIGNATURES
+    )
 
 
 class RemoteSubmitRejectedError(RemoteCIError):
@@ -275,6 +467,10 @@ class NoHealthyBox(RemoteCIError):
     """No configured Studio is eligible for remote placement."""
 
 
+class NoCapacityAvailable(NoHealthyBox):
+    """Reached Studios are temporarily unavailable for placement."""
+
+
 class HealthProbeUnknown(RemoteCIError):
     """Placement could not be measured because one or more health probes failed."""
 
@@ -285,6 +481,10 @@ class ConfigError(RemoteCIError):
 
 class ReceiptError(RemoteCIError):
     """A remote result does not contain a trustworthy receipt."""
+
+
+class ResultArtifactUnavailableError(RemoteCIError):
+    """A result artifact could not be fetched because transport or availability failed."""
 
 
 class AdmissionError(RemoteCIError):
@@ -495,6 +695,8 @@ class BoxConfig:
     # Every run/export path is minted below this node-local canonical root.
     managed_run_directory: Path = Path("~/.goal-flight/remote-ci-managed")
     required_paths: tuple[str, ...] = ()
+    seat_sibling_links: dict[str, str] = field(default_factory=dict)
+    min_free_gib: float | None = None
 
 
 @dataclass(frozen=True)
@@ -528,6 +730,10 @@ class RunnerConfig:
 class CommandOverride:
     env_set: dict[str, str]
     env_unset: tuple[str, ...]
+    whole_suite: bool = False
+    pytest_args: tuple[str, ...] = ()
+    wall_timeout_seconds: float | None = None
+    exclusive_per_box: bool = False
 
 
 @dataclass(frozen=True)
@@ -565,8 +771,9 @@ class DaemonConfig:
     # Stable repository id. Slots and result lines are per repo; omitted means
     # "default" so an existing config keeps its current directory.
     repo: str = "default"
-    fallback: str = "local"
+    fallback: str = "queue"
     repo_url: str | None = None
+    git_push_transport: bool = False
     environment: dict[str, Any] = field(default_factory=lambda: {
         "requirements_file": "requirements-test.txt",
     })
@@ -577,6 +784,7 @@ class DaemonConfig:
     profile_enabled: bool = False
     local_env: dict[str, str | None] = field(default_factory=dict)
     config_identity: ConfigIdentity | None = None
+    deny_boxes: frozenset[str] = field(default_factory=frozenset)
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any], *, path: Path) -> "DaemonConfig":
@@ -633,6 +841,11 @@ class DaemonConfig:
         for raw_name, raw_box in raw_boxes.items():
             name = _safe_id(raw_name, "box name")
             box = _mapping(raw_box, f"boxes.{name}")
+            if "seat_sibling_link" in box:
+                raise ConfigError(
+                    f"boxes.{name}.seat_sibling_link is unknown; "
+                    "use seat_sibling_links"
+                )
             removed = {"token_key", "load_command"} & set(box)
             if removed:
                 raise ConfigError(
@@ -652,6 +865,22 @@ class DaemonConfig:
             if "{script}" not in remote_exec:
                 raise ConfigError("remote_exec must include a separate {script} argument")
             box_env = _string_map(box.get("env", {}), f"boxes.{name}.env")
+            raw_sibling_links = _mapping(
+                box.get("seat_sibling_links", {}),
+                f"boxes.{name}.seat_sibling_links",
+            )
+            seat_sibling_links: dict[str, str] = {}
+            for link_name, raw_target in raw_sibling_links.items():
+                if (not isinstance(link_name, str) or not link_name
+                        or link_name in {".", "..", "retained"}
+                        or "/" in link_name or "\\" in link_name):
+                    raise ConfigError(
+                        f"boxes.{name}.seat_sibling_links names must be one safe path component"
+                    )
+                target = _string(
+                    raw_target, f"boxes.{name}.seat_sibling_links.{link_name}",
+                )
+                seat_sibling_links[link_name] = target
             required_paths = _strings(
                 box.get("required_paths", []), f"boxes.{name}.required_paths",
             )
@@ -674,6 +903,16 @@ class DaemonConfig:
                 raise ConfigError(
                     f"boxes.{name}.max_concurrent_seats cannot exceed token_pool_size"
                 )
+            for link_name, target in tuple(seat_sibling_links.items()):
+                expanded = _expand_profile_value(
+                    target, box_env,
+                    f"boxes.{name}.seat_sibling_links.{link_name}",
+                )
+                if not Path(expanded).is_absolute():
+                    raise ConfigError(
+                        f"boxes.{name}.seat_sibling_links.{link_name} must resolve to an absolute path"
+                    )
+                seat_sibling_links[link_name] = expanded
             boxes[name] = BoxConfig(
                 name=name,
                 host=host,
@@ -692,7 +931,19 @@ class DaemonConfig:
                     Path("~/.goal-flight/remote-ci-managed")
                 ),
                 required_paths=required_paths,
+                seat_sibling_links=seat_sibling_links,
+                min_free_gib=(
+                    _positive_number(box["min_free_gib"], f"boxes.{name}.min_free_gib")
+                    if box.get("min_free_gib") is not None else None
+                ),
             )
+
+        deny_boxes = frozenset(
+            _safe_id(name, f"deny_boxes[{index}]")
+            for index, name in enumerate(
+                _strings(raw.get("deny_boxes", []), "deny_boxes")
+            )
+        )
 
         raw_admission = required("admission")
         if isinstance(raw_admission, str):
@@ -738,23 +989,54 @@ class DaemonConfig:
                 raise ConfigError(str(exc)) from exc
             label = f"runner.command_overrides.{command_id}"
             override = _mapping(raw_override, label)
-            unknown = override.keys() - {"env_set", "env_unset"}
+            unknown = override.keys() - {
+                "env_set", "env_unset", "whole_suite", "pytest_args",
+                "wall_timeout_seconds", "exclusive_per_box",
+            }
             if unknown:
                 raise ConfigError(f"{label} has unknown keys: {', '.join(sorted(unknown))}")
             env_set = _string_map(override.get("env_set", {}), f"{label}.env_set")
             invalid_env_names = sorted(name for name in env_set if not _ENV_RE.fullmatch(name))
             env_unset = _strings(override.get("env_unset", []), f"{label}.env_unset")
+            if (RESULT_ARTIFACT_LIMIT_ENV in env_set
+                    or RESULT_ARTIFACT_LIMIT_ENV in env_unset):
+                raise ConfigError(
+                    f"{label} cannot override {RESULT_ARTIFACT_LIMIT_ENV}; "
+                    "set it in runner.env"
+                )
             invalid_env_names.extend(name for name in env_unset if not _ENV_RE.fullmatch(name))
             if invalid_env_names:
                 raise ConfigError(f"{label} environment names must be valid variable names")
             if len(set(env_unset)) != len(env_unset):
                 raise ConfigError(f"{label}.env_unset must not contain duplicates")
-            command_overrides[command_id] = CommandOverride(env_set, env_unset)
+            whole_suite = override.get("whole_suite", False)
+            exclusive_per_box = override.get("exclusive_per_box", False)
+            if not isinstance(whole_suite, bool):
+                raise ConfigError(f"{label}.whole_suite must be a boolean")
+            if not isinstance(exclusive_per_box, bool):
+                raise ConfigError(f"{label}.exclusive_per_box must be a boolean")
+            pytest_args = _strings(override.get("pytest_args", []), f"{label}.pytest_args")
+            wall_timeout_seconds = (
+                _positive_number(
+                    override["wall_timeout_seconds"],
+                    f"{label}.wall_timeout_seconds",
+                ) if "wall_timeout_seconds" in override else None
+            )
+            if whole_suite and wall_timeout_seconds is None:
+                raise ConfigError(
+                    f"{label}.wall_timeout_seconds is required for whole_suite commands"
+                )
+            command_overrides[command_id] = CommandOverride(
+                env_set, env_unset, whole_suite, pytest_args,
+                wall_timeout_seconds, exclusive_per_box,
+            )
 
+        runner_env = _string_map(runner.get("env", {}), "runner.env")
+        _result_artifact_limit_bytes(runner_env)
         runner_config = RunnerConfig(
             command=_command(runner.get("command"), "runner.command"),
             test_command=_command(runner.get("test_command"), "runner.test_command"),
-            env=_string_map(runner.get("env", {}), "runner.env"),
+            env=runner_env,
             timeout_seconds=_positive_number(
                 runner.get("timeout_seconds", 7200), "runner.timeout_seconds"
             ),
@@ -800,18 +1082,13 @@ class DaemonConfig:
                 raise ConfigError("repo must be at most 64 characters")
         else:
             repo = "default"
-        fallback = _string(raw.get("fallback", "local"), "fallback")
+        fallback = _string(raw.get("fallback", "queue"), "fallback")
         if fallback not in {"local", "queue", "fail"}:
             raise ConfigError("fallback must be local, queue, or fail")
         local_env = _local_env_map(raw.get("local_env", {}))
-        if fallback == "local":
-            box_env_keys = {key for box in boxes.values() for key in box.env}
-            missing_local_env = sorted(box_env_keys.difference(local_env))
-            if missing_local_env:
-                raise ConfigError(
-                    f"{PROFILE_ENV_UNAVAILABLE_REASON}: local_env is missing box environment "
-                    f"keys: {', '.join(missing_local_env)}"
-                )
+        git_push_transport = raw.get("git_push_transport", False)
+        if not isinstance(git_push_transport, bool):
+            raise ConfigError("git_push_transport must be a boolean")
         if "environment" in raw and "test_requirements" in raw:
             raise ConfigError("use environment or legacy test_requirements, not both")
         raw_environment = raw.get("environment")
@@ -836,6 +1113,30 @@ class DaemonConfig:
                 if any(item.startswith("-") for item in requirements):
                     raise ConfigError("environment.requirements entries must be package requirements")
                 environment = {"requirements": list(requirements)}
+            elif ("project_file" in recipe
+                  and set(recipe) <= {
+                      "project_file", "extras", "base_site_packages", "interpreter",
+                  }):
+                project_file = _string(recipe["project_file"], "environment.project_file")
+                extras = _strings(recipe.get("extras", []), "environment.extras")
+                if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", item)
+                       for item in extras):
+                    raise ConfigError("environment.extras must contain valid package extras")
+                environment = {"project_file": project_file, "extras": list(extras)}
+                if "interpreter" in recipe:
+                    environment["interpreter"] = _string(
+                        recipe["interpreter"], "environment.interpreter",
+                    )
+                if "base_site_packages" in recipe:
+                    if "interpreter" not in recipe:
+                        raise ConfigError(
+                            "environment.interpreter is required when "
+                            "environment.base_site_packages is set; add the absolute "
+                            "per-box path to the base environment's Python interpreter"
+                        )
+                    environment["base_site_packages"] = _string(
+                        recipe["base_site_packages"], "environment.base_site_packages",
+                    )
             elif set(recipe) == {"interpreter", "version_probe"}:
                 environment = {
                     "interpreter": _string(
@@ -848,22 +1149,38 @@ class DaemonConfig:
             else:
                 raise ConfigError(
                     "environment must declare one requirements_file, requirements list, "
-                    "or interpreter with version_probe"
+                    "project_file with optional extras, base_site_packages, and interpreter, or "
+                    "interpreter with version_probe"
                 )
         if "requirements_file" in environment:
             requirements_file = environment["requirements_file"]
             if (Path(requirements_file).is_absolute()
                     or ".." in Path(requirements_file).parts):
                 raise ConfigError("environment.requirements_file must be repository-relative")
+        if "project_file" in environment:
+            project_file = Path(environment["project_file"])
+            if project_file.is_absolute() or ".." in project_file.parts:
+                raise ConfigError("environment.project_file must be repository-relative")
         for box in boxes.values():
             if box.max_concurrent_seats == 0:
                 continue
+            if "base_site_packages" in environment:
+                base_site_packages = _expand_profile_value(
+                    environment["base_site_packages"], box.env,
+                    "environment.base_site_packages",
+                )
+                if not Path(base_site_packages).is_absolute():
+                    raise ConfigError(
+                        "environment.base_site_packages must resolve to an absolute path"
+                    )
             if "interpreter" in environment:
                 interpreter = _expand_profile_value(
                     environment["interpreter"], box.env, "environment.interpreter",
                 )
                 if not Path(interpreter).is_absolute():
-                    raise ConfigError("environment.interpreter must resolve to an absolute path")
+                    raise ConfigError(
+                        "environment.interpreter must resolve to an absolute path"
+                    )
             for value in environment.get("version_probe", []):
                 _expand_profile_value(value, box.env, "environment.version_probe")
 
@@ -947,6 +1264,15 @@ class DaemonConfig:
             raise ConfigError(
                 "checkout_basename 'retained' conflicts with preserved legacy seat data"
             )
+        for box in boxes.values():
+            if box.seat_sibling_links and not checkout_basename:
+                raise ConfigError(
+                    f"boxes.{box.name}.seat_sibling_links requires checkout_basename"
+                )
+            if checkout_basename in box.seat_sibling_links:
+                raise ConfigError(
+                    f"boxes.{box.name}.seat_sibling_links cannot use checkout_basename"
+                )
         never_route = _strings(raw.get("never_route", []), "never_route")
         profile_root = path.parent.parent if path.parent.name == ".goal-flight" else path.parent
         _validate_never_route_entries(never_route, profile_root)
@@ -1019,6 +1345,7 @@ class DaemonConfig:
             repo=repo,
             fallback=fallback,
             repo_url=repo_url,
+            git_push_transport=git_push_transport,
             environment=environment,
             checkout_basename=checkout_basename,
             receipt_probes=receipt_probes,
@@ -1026,6 +1353,7 @@ class DaemonConfig:
             never_route=never_route,
             profile_enabled=profile_enabled,
             local_env=local_env,
+            deny_boxes=deny_boxes,
         )
 
 
@@ -1082,14 +1410,31 @@ def admission_poll_interval(queue_wait_seconds: float, poll_seconds: float) -> f
 
 
 def _ssh_control_path(box_name: str, remote_exec: Sequence[str],
-                      control_dir: Path, pinned_host: str | None = None) -> Path | None:
+                      control_dir: Path, pinned_host: str | None = None, *,
+                      transport_box: BoxConfig | None = None) -> Path | None:
+    transport_digest = None
+    if transport_box is not None:
+        transport = {
+            "host": transport_box.host,
+            "remote_exec": transport_box.remote_exec,
+            "env": transport_box.env,
+            "expected_hostname": transport_box.expected_hostname,
+        }
+        transport_digest = hashlib.sha256(json.dumps(
+            transport, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        ).encode("ascii")).hexdigest()
     identity = json.dumps(
-        (box_name, tuple(remote_exec), pinned_host),
+        (box_name, tuple(remote_exec), pinned_host, transport_digest),
         separators=(",", ":"), ensure_ascii=True
     ).encode("ascii")
     name = hashlib.sha256(identity).hexdigest()[:16]
     path = control_dir / name
     return path if len(os.fsencode(path)) < SSH_CONTROL_PATH_LIMIT else None
+
+
+def _ssh_option(name: str, value: str) -> str:
+    """Build an ssh -o value without treating its percent signs as tokens."""
+    return f"-o{name}={value.replace('%', '%%')}"
 
 
 def _ssh_control_directory_problem(info: Any, expected_uid: int) -> str | None:
@@ -1111,14 +1456,18 @@ class RemoteNode:
     def __init__(self, box: BoxConfig, admission: AdmissionConfig, executor: Any,
                  *, poll_seconds: float, result_tail_bytes: int,
                  control_dir: Path, helper_source: bytes,
-                 pinned_host: str | None = None) -> None:
+                 pinned_host: str | None = None,
+                 config_path: Path | None = None) -> None:
         self.box, self.admission, self.executor = box, admission, executor
         self.poll_seconds = poll_seconds
         self.result_tail_bytes = result_tail_bytes
         self.control_dir = control_dir
         self.helper_source = helper_source
         self.pinned_host = pinned_host
+        self.config_path = config_path
         self.pinned_host_key_alias: str | None = None
+        self._mux_cooldown_until: dict[str, float] = {}
+        self._mux_state_lock = threading.Lock()
 
     def _ssh_effective_config(
         self, *, pinned_host: str | None = None,
@@ -1139,7 +1488,7 @@ class RemoteNode:
             options_after_host.extend(expand_command((token,), values))
         probe = [
             command[0],
-            *((f"-oHostName={pinned_host}",) if pinned_host is not None else ()),
+            *((_ssh_option("HostName", pinned_host),) if pinned_host is not None else ()),
             *options_before_host,
             "-G", self.box.host,
             *options_after_host,
@@ -1231,15 +1580,21 @@ class RemoteNode:
 
     def _command_template(
         self, *, disable_multiplexing: bool = False,
+        require_pinned_host: bool = False,
     ) -> tuple[str, ...]:
         command = self.box.remote_exec
-        if Path(command[0]).name != "ssh":
+        is_ssh = Path(command[0]).name == "ssh"
+        if require_pinned_host and is_ssh and not disable_multiplexing:
+            raise RemoteCIError("bulk SSH transport must disable multiplexing")
+        if require_pinned_host and is_ssh and self.pinned_host is None:
+            raise RemoteCIError("bulk SSH transport requires a measured host pin")
+        if not is_ssh:
             return command
         if self.pinned_host:
             if not self.pinned_host_key_alias:
                 raise RemoteCIError("pinned SSH transport has no host-key identity")
             pin = (
-                f"-oHostName={self.pinned_host}",
+                _ssh_option("HostName", self.pinned_host),
                 f"-oHostKeyAlias={self.pinned_host_key_alias}",
             )
         else:
@@ -1256,6 +1611,7 @@ class RemoteNode:
             return no_multiplexing
         control_path = _ssh_control_path(
             self.box.name, command, self.control_dir, self.pinned_host,
+            transport_box=self.box,
         )
         if control_path is None:
             _LOG.warning(
@@ -1263,6 +1619,13 @@ class RemoteNode:
                 SSH_CONTROL_PATH_LIMIT - 1,
             )
             return no_multiplexing
+        control_path_option = _ssh_option("ControlPath", str(control_path))
+        with self._mux_state_lock:
+            cooldown_until = self._mux_cooldown_until.get(control_path_option)
+            if cooldown_until is not None:
+                if time.monotonic() < cooldown_until:
+                    return no_multiplexing
+                del self._mux_cooldown_until[control_path_option]
         try:
             try:
                 self.control_dir.mkdir(mode=0o700)
@@ -1287,40 +1650,115 @@ class RemoteNode:
         options = (
             "-oControlMaster=auto",
             "-oControlPersist=5m",
-            f"-oControlPath={control_path}",
+            control_path_option,
+            # Five-second keepalives with two missed replies expire a dead peer
+            # in about 10 seconds instead of leaving the master idle indefinitely.
+            f"-oServerAliveInterval={SSH_MUX_SERVER_ALIVE_INTERVAL_SECONDS}",
+            f"-oServerAliveCountMax={SSH_MUX_SERVER_ALIVE_COUNT_MAX}",
         )
         return (command[0], *pin, *options, *command[1:])
 
     @staticmethod
-    def _mux_transport_failed(template: Sequence[str], result: CommandResult) -> bool:
-        if ("-oControlMaster=auto" not in template
-                or (result.returncode != 255 and not result.timed_out)):
+    def _has_node_response_frame(stdout: str) -> bool:
+        if not stdout.strip():
+            return False
+        try:
+            response = json.loads(stdout)
+        except (ValueError, TypeError):
+            return False
+        return (
+            isinstance(response, dict)
+            and "protocol_version" in response
+            and "result" in response
+        )
+
+    def _mux_refusal_payload_did_not_run(self, result: CommandResult) -> bool:
+        if result.timed_out:
             return False
         message = result.stderr.casefold()
+        if "session open refused by peer" not in message:
+            return False
+        if self._has_node_response_frame(result.stdout):
+            return False
+        if (
+            "traceback (most recent call last):" in message
+            or "node rejected request:" in message
+        ):
+            return False
+        # The shell emits this after treating the configured interpreter path
+        # as $0; a started Python process cannot emit this line-number form.
+        shell_error = re.search(
+            rf"(?m)^{re.escape(self.box.python_interpreter)}: line [0-9]+: "
+            r"Command:: command not found\r?$",
+            result.stderr,
+        )
+        return result.returncode == 255 or shell_error is not None
+
+    def _mux_transport_failed(
+        self, template: Sequence[str], result: CommandResult,
+    ) -> bool:
+        if "-oControlMaster=auto" not in template:
+            return False
+        if result.timed_out:
+            return True
+        message = result.stderr.casefold()
+        if "session open refused by peer" in message:
+            return self._mux_refusal_payload_did_not_run(result)
+        if result.returncode != 255:
+            return False
         return any(signature in message for signature in (
             "mm_send_fd",
             "sendmsg(2): message too long",
             "mux_client_request_session",
             "send fds failed",
-            "session open refused by peer",
             "control socket connect(",
         ))
 
-    @classmethod
+    def _ssh_mux_control_argv(
+        self, template: Sequence[str], operation: str,
+    ) -> list[str]:
+        """Build an SSH control command with the session's exact socket/options."""
+        values = {"box": self.box.name, "host": self._host_template_value()}
+        command = self.box.remote_exec
+        host_index = command.index("{host}")
+        mux_index = template.index("-oControlMaster=auto")
+        pin = template[1:mux_index]
+        control_options = [
+            value for value in template[mux_index:]
+            if value.startswith((
+                "-oControlMaster=", "-oControlPersist=", "-oControlPath=",
+                "-oServerAliveInterval=", "-oServerAliveCountMax=",
+            ))
+        ]
+        user_options = list(command[1:host_index])
+        for value in command[host_index + 1:]:
+            if "{script}" in value:
+                break
+            user_options.append(value)
+        return [
+            template[0], *pin, *control_options,
+            *expand_command(user_options, values), "-O", operation, values["host"],
+        ]
+
     def _mux_retry_allowed(
-        cls, template: Sequence[str], result: CommandResult, *, idempotent: bool,
+        self, template: Sequence[str], result: CommandResult, *, idempotent: bool,
     ) -> bool:
-        if not cls._mux_transport_failed(template, result):
+        if not self._mux_transport_failed(template, result):
             return False
+        if result.timed_out:
+            # A timeout may mean a non-idempotent operation reached the node.
+            return idempotent
         if idempotent:
             return True
-        if result.returncode != 255 or result.timed_out:
+        if result.returncode != 255:
             return False
         message = result.stderr.casefold()
         return any(signature in message for signature in (
             "mm_send_fd",
             "send fds failed",
             "message too long",
+            "mux_client_request_session: write packet",
+            "session request failed: session open refused by peer",
         ))
 
     @staticmethod
@@ -1336,15 +1774,134 @@ class RemoteNode:
 
     def _run_transport_command(
         self, script: str, *, timeout: float, deadline: float | None = None,
-        input_data: bytes | None = None, idempotent: bool,
+        input_data: bytes | None = None, input_stream: BinaryIO | None = None,
+        idempotent: bool,
+        disable_multiplexing: bool = False,
+        require_pinned_host: bool = False,
     ) -> CommandResult:
         values = {"box": self.box.name, "host": self._host_template_value()}
         env = {**os.environ, **self.box.env}
-        template = self._command_template()
+        template = self._command_template(
+            disable_multiplexing=disable_multiplexing,
+            require_pinned_host=require_pinned_host,
+        )
         argv = expand_command(template, values, script=[script])
-        executor_kwargs = {} if input_data is None else {"input_data": input_data}
-        result = self.executor(argv, env, timeout, **executor_kwargs)
+        if input_data is not None and input_stream is not None:
+            raise ValueError("input_data and input_stream are mutually exclusive")
+        executor_kwargs = {}
+        if input_data is not None:
+            executor_kwargs["input_data"] = input_data
+        if input_stream is not None:
+            executor_kwargs["input_stream"] = input_stream
+        try:
+            input_stream_position = input_stream.tell() if input_stream else None
+        except (OSError, ValueError):
+            input_stream_position = None
+        if deadline is None:
+            deadline = time.monotonic() + timeout
+
+        control_path_option = next((
+            value for value in template
+            if value.startswith("-oControlPath=")
+        ), None)
+        control_path = (
+            Path(control_path_option.partition("=")[2].replace("%%", "%"))
+            if control_path_option is not None else None
+        )
+        checked_existing_master = False
+        try:
+            master_socket_exists = (
+                "-oControlMaster=auto" in template
+                and control_path is not None
+                and stat.S_ISSOCK(control_path.lstat().st_mode)
+            )
+        except OSError:
+            master_socket_exists = False
+        if master_socket_exists:
+            # Probe the control socket itself, not command duration: this detects
+            # a stuck master without cutting short a healthy but slow remote RPC.
+            check_timeout = self._mux_retry_timeout(
+                min(SSH_MUX_CONTROL_COMMAND_TIMEOUT_SECONDS, timeout), deadline,
+            )
+            if check_timeout is None:
+                return CommandResult(
+                    124, "", "transport deadline expired before SSH master check", True,
+                )
+            try:
+                check_result = self.executor(
+                    self._ssh_mux_control_argv(template, "check"),
+                    env, check_timeout,
+                )
+            except (OSError, RemoteCIError, subprocess.SubprocessError) as exc:
+                check_result = CommandResult(255, "", str(exc))
+            if check_result.timed_out or check_result.returncode != 0:
+                if control_path_option is not None:
+                    with self._mux_state_lock:
+                        self._mux_cooldown_until[control_path_option] = (
+                            time.monotonic() + SSH_MUX_COOLDOWN_SECONDS
+                        )
+                _LOG.warning(
+                    "SSH mux master check failed for %s; stopping it and using a fresh connection",
+                    self.box.name,
+                )
+                stop_timeout = self._mux_retry_timeout(
+                    min(SSH_MUX_CONTROL_COMMAND_TIMEOUT_SECONDS, timeout), deadline,
+                )
+                if stop_timeout is not None:
+                    try:
+                        # OpenSSH mux.c's stop handler unlinks ControlPath, so
+                        # auto can create a fresh master there after cooldown.
+                        self.executor(
+                            # OpenSSH ssh(1): "Request the master to stop accepting further multiplexing requests."
+                            self._ssh_mux_control_argv(template, "stop"),
+                            env, stop_timeout,
+                        )
+                    except (OSError, RemoteCIError, subprocess.SubprocessError) as exc:
+                        _LOG.debug(
+                            "SSH mux master stop failed for %s: %s", self.box.name, exc,
+                        )
+                retry_timeout = self._mux_retry_timeout(timeout, deadline)
+                if retry_timeout is None:
+                    return check_result
+                fallback_argv = expand_command(
+                    self._command_template(disable_multiplexing=True), values,
+                    script=[script],
+                )
+                return self.executor(
+                    fallback_argv, env, retry_timeout, **executor_kwargs,
+                )
+            checked_existing_master = True
+
+        attempt_timeout = (
+            self._mux_retry_timeout(timeout, deadline)
+            if checked_existing_master else timeout
+        )
+        if attempt_timeout is None:
+            return CommandResult(124, "", "transport deadline expired before SSH command", True)
+        result = self.executor(argv, env, attempt_timeout, **executor_kwargs)
+        if (
+            result.timed_out
+            and checked_existing_master
+            and "-oControlMaster=auto" in template
+        ):
+            if control_path_option is not None:
+                cooldown_until = time.monotonic() + SSH_MUX_COOLDOWN_SECONDS
+                with self._mux_state_lock:
+                    self._mux_cooldown_until[control_path_option] = cooldown_until
+                _LOG.warning(
+                    "SSH mux timed out for %s; bypassing this control path for 5 minutes",
+                    self.box.name,
+                )
         if not self._mux_retry_allowed(template, result, idempotent=idempotent):
+            if (
+                not idempotent
+                and "-oControlMaster=auto" in template
+                and self._mux_refusal_payload_did_not_run(result)
+            ):
+                raise RemoteTransportError(
+                    "SSH transport failed: Session open refused by peer "
+                    "before the node command ran"
+                )
             return result
         retry_timeout = self._mux_retry_timeout(timeout, deadline)
         if retry_timeout is None:
@@ -1357,6 +1914,13 @@ class RemoteNode:
             self._command_template(disable_multiplexing=True), values,
             script=[script],
         )
+        if input_stream is not None:
+            if input_stream_position is None:
+                return result
+            try:
+                input_stream.seek(input_stream_position)
+            except (OSError, ValueError):
+                return result
         return self.executor(
             fallback_argv, env, retry_timeout, **executor_kwargs,
         )
@@ -1364,7 +1928,8 @@ class RemoteNode:
     def _invoke(
         self, payload: Mapping[str, Any], source: bytes | None = None, *,
         timeout: float = 30, deadline: float | None = None,
-        idempotent: bool,
+        idempotent: bool, disable_multiplexing: bool = False,
+        require_pinned_host: bool = False,
     ) -> CommandResult:
         encoded = base64.b64encode(
             json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
@@ -1377,28 +1942,33 @@ class RemoteNode:
             script += " --install-helper-from-stdin"
         return self._run_transport_command(
             script, timeout=timeout, deadline=deadline, input_data=source,
-            idempotent=idempotent,
+            idempotent=idempotent, disable_multiplexing=disable_multiplexing,
+            require_pinned_host=require_pinned_host,
         )
 
-    def _invoke_streamed_submit(
-        self, payload: Mapping[str, Any], bundle_path: Path, *, timeout: float,
-        deadline: float | None = None,
-    ) -> CommandResult:
+    def _invoke_streamed_bundle(
+        self, payload: Mapping[str, Any], bundle_path: Path, *, operation: str,
+        timeout: float,
+    ) -> tuple[CommandResult, int]:
         header = json.dumps(
             payload, separators=(",", ":"), sort_keys=True,
         ).encode()
         source = self.helper_source
+        magic = f"GFRCI-{operation.upper()}-STREAM/1\n".encode()
         prefix = (
-            b"GFRCI-SUBMIT-STREAM/1\n"
+            magic
             + len(header).to_bytes(8, "big") + header
             + len(source).to_bytes(8, "big") + source
         )
         script = (
             shlex.quote(self.box.python_interpreter) + " -c "
-            + shlex.quote(_REMOTE_NODE_LAUNCHER) + " --stream-submit"
+            + shlex.quote(_REMOTE_NODE_LAUNCHER) + f" --stream-{operation}"
         )
         argv = expand_command(
-            self._command_template(), {"box": self.box.name, "host": self.box.host},
+            self._command_template(
+                disable_multiplexing=True, require_pinned_host=True,
+            ),
+            {"box": self.box.name, "host": self._host_template_value()},
             script=[script],
         )
         env = {**os.environ, **self.box.env}
@@ -1408,36 +1978,35 @@ class RemoteNode:
                     argv, env, timeout,
                     input_stream=_SubmitBodyStream(prefix, bundle),
                 )
-            template = self._command_template()
-            if not self._mux_retry_allowed(template, result, idempotent=False):
-                return result
-            retry_timeout = self._mux_retry_timeout(timeout, deadline)
-            if retry_timeout is None:
-                return result
-            _LOG.warning(
-                "SSH mux transport failed for %s; retrying without multiplexing",
-                self.box.name,
-            )
-            fallback_argv = expand_command(
-                self._command_template(disable_multiplexing=True),
-                {"box": self.box.name, "host": self._host_template_value()},
-                script=[script],
-            )
-            with bundle_path.open("rb") as bundle:
-                return self.executor(
-                    fallback_argv, env, retry_timeout,
-                    input_stream=_SubmitBodyStream(prefix, bundle),
-                )
+            return result, len(prefix)
         except OSError as exc:
             raise RemoteCIError(f"could not stream candidate bundle: {exc}") from exc
 
+    def _invoke_streamed_submit(
+        self, payload: Mapping[str, Any], bundle_path: Path, *, timeout: float,
+    ) -> tuple[CommandResult, int]:
+        return self._invoke_streamed_bundle(
+            payload, bundle_path, operation="submit", timeout=timeout,
+        )
+
+    def _invoke_streamed_env_check(
+        self, payload: Mapping[str, Any], bundle_path: Path, *, timeout: float,
+    ) -> tuple[CommandResult, int]:
+        return self._invoke_streamed_bundle(
+            payload, bundle_path, operation="env-check", timeout=timeout,
+        )
+
     def call(self, operation: str, *, _transport_timeout: float | None = None,
-             **values: Any) -> Any:
+             _disable_multiplexing: bool = False, **values: Any) -> Any:
         bundle_path = None
-        if operation == "submit":
+        bundle_size = None
+        bundle_transfer_budget = None
+        if operation in {"submit", "env-check"}:
             raw_bundle_path = values.pop("candidate_bundle_path", None)
             if raw_bundle_path is None:
-                raise RemoteCIError("submit requires a local candidate_bundle_path")
+                raise RemoteCIError(
+                    f"{operation} requires a local candidate_bundle_path"
+                )
             try:
                 bundle_path = Path(raw_bundle_path)
                 bundle_info = bundle_path.stat()
@@ -1451,8 +2020,10 @@ class RemoteNode:
                 )
             if bundle_info.st_size < 1:
                 raise RemoteCIError("candidate bundle is empty")
+            bundle_size = bundle_info.st_size
+            bundle_transfer_budget = _bundle_transfer_timeout_seconds(bundle_size)
             values["candidate_bundle_stream"] = True
-            values["candidate_bundle_size"] = bundle_info.st_size
+            values["candidate_bundle_size"] = bundle_size
             digest = hashlib.sha256()
             try:
                 with bundle_path.open("rb") as bundle:
@@ -1462,10 +2033,26 @@ class RemoteNode:
                 raise RemoteCIError(f"cannot hash candidate bundle: {exc}") from exc
             values["candidate_bundle_sha256"] = digest.hexdigest()
         if _transport_timeout is None:
-            _transport_timeout = (
-                BUNDLE_TRANSFER_TIMEOUT_SECONDS + REMOTE_TRANSPORT_ALLOWANCE_SECONDS
-                if operation == "submit" else 30
-            )
+            if operation == "env-check":
+                setup_timeout = values.get("timeout", 30)
+                if (isinstance(setup_timeout, bool)
+                        or not isinstance(setup_timeout, (int, float))
+                        or not math.isfinite(setup_timeout) or setup_timeout <= 0):
+                    raise RemoteCIError("env-check timeout must be positive and finite")
+                _transport_timeout = (
+                    bundle_transfer_budget + setup_timeout
+                    + REMOTE_TRANSPORT_ALLOWANCE_SECONDS
+                )
+            elif operation == "submit":
+                _transport_timeout = (
+                    bundle_transfer_budget + REMOTE_TRANSPORT_ALLOWANCE_SECONDS
+                )
+            elif operation == "gc":
+                # Allow the node's 120s repo pass and 45s run-body pass to finish.
+                _transport_timeout = 180
+            else:
+                _transport_timeout = 30
+        transport_timeout = _transport_timeout
         transport_deadline = time.monotonic() + max(0.0, _transport_timeout)
 
         def remaining_timeout() -> float:
@@ -1477,7 +2064,16 @@ class RemoteNode:
             return remaining
 
         source = self.helper_source
-        idempotent = operation in {"health", "list", "status", "watch", "fetch"}
+        idempotent = operation in {
+            "health", "list", "status", "watch", "fetch", "cordon-status",
+            "cordon", "uncordon",
+        }
+        disable_multiplexing = _disable_multiplexing or operation in {
+            "fetch", "submit", "env-check",
+        }
+        require_pinned_host = operation in {"fetch", "submit", "env-check"}
+        bundle_transfer_started = time.monotonic() if bundle_path is not None else None
+        bundle_stream_prefix_size = 0
         payload = {
             "operation": operation, "box": self.box.name,
             "managed_root": str(self.box.managed_run_directory),
@@ -1495,15 +2091,33 @@ class RemoteNode:
         payload["protocol_version"] = NODE_PROTOCOL_VERSION
         payload["helper_sha256"] = hashlib.sha256(source).hexdigest()
         payload["helper_size_bytes"] = len(source)
-        if operation == "submit":
-            result = self._invoke_streamed_submit(
+        if operation in {"submit", "env-check"}:
+            invoke_stream = (
+                self._invoke_streamed_submit if operation == "submit"
+                else self._invoke_streamed_env_check
+            )
+            result, bundle_stream_prefix_size = invoke_stream(
                 payload, bundle_path, timeout=remaining_timeout(),
-                deadline=transport_deadline,
             )
         else:
             result = self._invoke(
                 payload, timeout=remaining_timeout(), deadline=transport_deadline,
                 idempotent=idempotent,
+                disable_multiplexing=disable_multiplexing,
+                require_pinned_host=require_pinned_host,
+            )
+        bundle_transfer = None
+        bundle_transfer_elapsed = None
+        if bundle_path is not None:
+            bundle_transfer_elapsed = time.monotonic() - bundle_transfer_started
+            bytes_sent = max(
+                0, result.input_bytes_sent - bundle_stream_prefix_size,
+            )
+            bundle_transfer = _bundle_transfer_metrics(
+                bytes_sent, bundle_transfer_elapsed,
+                not result.timed_out and result.returncode == 0
+                and bytes_sent == bundle_size,
+                bundle_bytes=bundle_size,
             )
         parsed: Any = None
         if not result.timed_out and result.stdout.strip():
@@ -1514,10 +2128,17 @@ class RemoteNode:
         if (result.returncode == NODE_HELPER_INSTALL_REQUIRED
                 and isinstance(parsed, dict)
                 and parsed.get("bootstrap") == "install-required"):
-            result = self._invoke(
-                payload, source, timeout=remaining_timeout(),
-                deadline=transport_deadline, idempotent=idempotent,
-            )
+            if operation == "env-check":
+                result, bundle_stream_prefix_size = self._invoke_streamed_env_check(
+                    payload, bundle_path, timeout=remaining_timeout(),
+                )
+            else:
+                result = self._invoke(
+                    payload, source, timeout=remaining_timeout(),
+                    deadline=transport_deadline, idempotent=idempotent,
+                    disable_multiplexing=disable_multiplexing,
+                    require_pinned_host=require_pinned_host,
+                )
             parsed = None
             if not result.timed_out and result.stdout.strip():
                 try:
@@ -1541,6 +2162,9 @@ class RemoteNode:
                 )
             value = parsed.get("result")
             if isinstance(value, (dict, list)):
+                if operation == "submit" and isinstance(value, dict):
+                    value = dict(value)
+                    value["_bundle_transfer_metrics"] = bundle_transfer
                 return value
             raise RemoteCIError("remote CI protocol v5 response has no object or list result")
         if isinstance(parsed, (dict, list)):
@@ -1549,46 +2173,342 @@ class RemoteNode:
                 "received an unversioned legacy response; refusing legacy full-body behavior"
             )
         if result.timed_out:
+            if operation == "submit":
+                raise RemoteTransportTimeoutError(
+                    "bundle transfer deadline exceeded "
+                    f"(bundle={bundle_size} bytes, elapsed={bundle_transfer_elapsed:.3f}s, "
+                    f"budget={bundle_transfer_budget:g}s; "
+                    f"transport timeout={transport_timeout:g}s): {result.stderr.strip()}"
+                )
             raise RemoteTransportTimeoutError(
                 f"node {operation} failed: {result.stderr.strip()}"
             )
         if result.returncode != 0:
+            stderr = result.stderr.strip()
+            if "shared box policy differs" in stderr:
+                stderr += (
+                    f"; config={self.config_path or '<unknown>'}, box={self.box.name}; "
+                    "token_pool_size and p_cores must match the box's shared policy; "
+                    "max_concurrent_seats is the per-project limit"
+                )
             if operation == "submit" and result.returncode == 2:
                 raise RemoteSubmitRejectedError(
-                    f"node submit was rejected: {result.stderr.strip()}"
+                    f"node submit was rejected: {stderr}"
                 )
             if result.returncode == 255:
                 raise RemoteTransportError(
-                    f"node {operation} failed: {result.stderr.strip()}"
+                    f"node {operation} failed: {stderr}"
                 )
-            raise RemoteCIError(f"node {operation} failed: {result.stderr.strip()}")
+            raise RemoteCIError(f"node {operation} failed: {stderr}")
         raise RemoteCIError(f"node {operation} returned invalid JSON")
 
     def transfer_bundle(self, bundle_path: Path, run_dir: str) -> str:
         """Stream a local git bundle through the configured SSH transport."""
         remote_path = str(Path(run_dir) / "source.bundle")
         script = "cat > " + shlex.quote(remote_path)
+        transfer_started = time.monotonic()
+        bundle_size = 0
+        bytes_sent = 0
         try:
-            bundle = bundle_path.read_bytes()
-            deadline = time.monotonic() + BUNDLE_TRANSFER_TIMEOUT_SECONDS
-            result = self._run_transport_command(
-                script, timeout=BUNDLE_TRANSFER_TIMEOUT_SECONDS,
-                deadline=deadline, input_data=bundle, idempotent=False,
-            )
+            bundle_size = bundle_path.stat().st_size
+            timeout = _bundle_transfer_timeout_seconds(bundle_size)
+            deadline = time.monotonic() + timeout
+            with bundle_path.open("rb") as bundle:
+                result = self._run_transport_command(
+                    script, timeout=timeout, deadline=deadline,
+                    input_stream=bundle, idempotent=False,
+                    disable_multiplexing=True,
+                    require_pinned_host=True,
+                )
         except (OSError, TypeError, RemoteCIError) as exc:
-            raise RemoteCIError(f"could not ship source bundle: {exc}") from exc
-        if result.returncode != 0 or result.timed_out:
-            raise RemoteCIError(f"could not ship source bundle: {result.stderr.strip()}")
+            bytes_sent = getattr(exc, "input_bytes_sent", bytes_sent)
+            transfer = getattr(exc, "bundle_transfer", None)
+            if not isinstance(transfer, dict):
+                transfer = _bundle_transfer_metrics(
+                    bytes_sent, time.monotonic() - transfer_started, False,
+                    bundle_bytes=bundle_size,
+                )
+            if str(exc).startswith("could not ship source bundle:"):
+                message = str(exc)
+            else:
+                message = f"could not ship source bundle: {exc}"
+            raise RemoteCIError(message, bundle_transfer=transfer) from exc
+        bytes_sent = result.input_bytes_sent
+        completed = (
+            not result.timed_out and result.returncode == 0
+            and bytes_sent == bundle_size
+        )
+        transfer = _bundle_transfer_metrics(
+            bytes_sent, time.monotonic() - transfer_started, completed,
+            bundle_bytes=bundle_size,
+        )
+        if not completed:
+            if result.timed_out:
+                error = (
+                    f"could not ship source bundle: bundle transfer deadline exceeded "
+                    f"after {timeout:g}s ({bundle_size} bytes): {result.stderr.strip()}"
+                )
+            elif result.returncode != 0:
+                error = f"could not ship source bundle: {result.stderr.strip()}"
+            else:
+                error = (
+                    "could not ship source bundle: transport closed after "
+                    f"{bytes_sent} of {bundle_size} bytes"
+                )
+            raise RemoteCIError(error, bundle_transfer=transfer)
         return remote_path
 
+    def _git_ssh_command(self) -> str:
+        if Path(self.box.remote_exec[0]).name != "ssh":
+            raise RemoteCIError("Git source transport requires the configured SSH route")
+        template = self._command_template(
+            disable_multiplexing=True, require_pinned_host=True,
+        )
+        values = {"box": self.box.name, "host": self._host_template_value()}
+        argv: list[str] = []
+        has_host = has_script = False
+        for token in template:
+            if token == "{host}":
+                has_host = True
+                continue
+            if token == "{script}":
+                has_script = True
+                continue
+            if "{host}" in token or "{script}" in token:
+                raise RemoteCIError(
+                    "Git source transport requires separate SSH host and script arguments"
+                )
+            argv.extend(expand_command((token,), values))
+        if not has_host or not has_script:
+            raise RemoteCIError("Git source transport requires the configured SSH route")
+        return shlex.join(argv)
+
+    def push_job_commits(
+        self, root: Path, repo: str, commits: Sequence[tuple[str, str]],
+    ) -> None:
+        if not commits:
+            raise RemoteCIError("empty Git source push")
+        ssh_command = self._git_ssh_command()
+        remote_path = self.box.managed_run_directory / "repos" / _safe_id(repo, "repo") / "mirror.git"
+        remote = f"{self.box.host}:{remote_path}"
+        git_args = ["-c", "pack.threads=1", "push", "--no-verify", remote]
+        git_args.extend(f"{sha}:{ref}" for sha, ref in commits)
+        env = _snapshot_git_environment()
+        env["GIT_SSH_COMMAND"] = ssh_command
+        try:
+            result = _run_git_process(
+                root, git_args, env=env, timeout=300,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RemoteCIError(f"Git source push failed: {exc}") from exc
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "git push refused").strip()
+            raise RemoteCIError(f"Git source push failed: {detail}")
 
 def list_remote_leases(config: DaemonConfig, *, executor: Any = None) -> list[dict[str, Any]]:
     runner = RemoteRunner(config, executor=executor)
-    # Listing discovers persisted routes; lease-specific follow-up uses each
-    # record's destination_address through _node_for_lease.
+    # Persist the box name so later lease operations use its configured route.
     return [dict(record, box=name)
             for name, node in runner.nodes.items()
             for record in node.call("list")]
+
+
+def _remote_lease_census(
+    config: DaemonConfig,
+) -> tuple[list[dict[str, Any]], list[tuple[str, str, bool]]]:
+    runner = RemoteRunner(config)
+    leases: list[dict[str, Any]] = []
+    failed: list[tuple[str, str, bool]] = []
+    for name, node in runner.nodes.items():
+        health_check = True
+        try:
+            # Pin list to health's measured peer address. HostKeyAlias then binds
+            # retries, including non-multiplexed SSH, to that same machine.
+            health = node.call("health")
+            if not isinstance(health, Mapping):
+                raise RemoteCIError("malformed health response")
+            measured = health.get("load")
+            hostname = measured.get("hostname") if isinstance(measured, Mapping) else None
+            if not isinstance(hostname, str) or not hostname.strip():
+                raise RemoteCIError("health response omitted measured hostname")
+            expected = node.box.expected_hostname
+            if runner._normalize_hostname(hostname) != runner._normalize_hostname(expected):
+                raise RemoteCIError(
+                    f"hostname mismatch (expected={expected}, measured={hostname})"
+                )
+            peer_address = _health_peer_address(health)
+            if peer_address is None:
+                reason = health.get("reason")
+                if health.get("status") == "unknown":
+                    detail = reason if isinstance(reason, str) and reason else "reason unavailable"
+                    raise RemoteCIError(f"health unknown ({detail})")
+                raise RemoteCIError("health response omitted a valid measured peer address")
+            pinned_node = node.with_pinned_host(peer_address)
+            health_check = False
+            for record in pinned_node.call(
+                    "list", repo=config.repo, active_only=True):
+                lease = dict(record, box=name)
+                state = lease.get("state")
+                heartbeat_at = lease.get("heartbeat_at")
+                heartbeat_stale = (
+                    isinstance(state, str)
+                    and state in {"admitted", "running"}
+                    and (
+                        isinstance(heartbeat_at, bool)
+                        or not isinstance(heartbeat_at, (int, float))
+                        or time.time() - heartbeat_at
+                        > _remote_heartbeat_stale_seconds(config)
+                    )
+                )
+                finalization_bound = (
+                    lease.get("release_reason") == "finalization-bound-exceeded"
+                    or lease.get("finalization_bound_exceeded") is True
+                )
+                if state == "draining" or heartbeat_stale or finalization_bound:
+                    run_dir = lease.get("run_directory")
+                    lease_token = lease.get("lease_token")
+                    if isinstance(run_dir, str) and isinstance(lease_token, str):
+                        try:
+                            status = pinned_node.call(
+                                "status", run_dir=run_dir, lease_token=lease_token,
+                            )
+                        except Exception:
+                            status = None
+                        if isinstance(status, Mapping):
+                            if isinstance(status.get("state"), str):
+                                lease["state"] = status["state"]
+                            lease["holder_alive"] = status.get("holder_alive")
+                            lease["result"] = status.get("result")
+                leases.append(lease)
+        except Exception as exc:
+            message = str(exc)
+            folded_message = message.casefold()
+            sandbox_denied = isinstance(exc, PermissionError) or any(
+                marker in folded_message
+                for marker in (
+                    "operation not permitted", "sandbox denies", "denied by sandbox",
+                    "sandbox blocked",
+                )
+            )
+            if health_check and sandbox_denied:
+                failed.append((
+                    name,
+                    "cannot probe from this environment (sandbox): "
+                    f"{message}; queued SUBMITTED requests still wait (never-refuse)",
+                    False,
+                ))
+                continue
+            unreachable = health_check and isinstance(
+                exc, (RemoteTransportTimeoutError, RemoteTransportError),
+            )
+            failed.append((name, f"lease census failed ({message})", unreachable))
+    return leases, failed
+
+
+def _local_box_work(config: DaemonConfig, box: str) -> tuple[bool, str | None]:
+    """Check durable local request records before treating an unreachable box as idle."""
+    try:
+        paths = sorted(
+            path for path in config.queue_dir.iterdir()
+            if path.is_file() and path.name.endswith(".json")
+            and not path.name.endswith(".local.json") and not path.name.startswith(".")
+        )
+        for path in paths:
+            try:
+                request = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                return True, f"local request records unreadable ({path.name}: {exc})"
+            if not isinstance(request, Mapping):
+                return True, f"local request record malformed ({path.name})"
+            abandonment = _request_abandonment(config, path, request)
+            if abandonment is not None:
+                risk = abandonment.get("operator_risk_acceptance")
+                accepted_boxes = (
+                    {item for item in risk["boxes"] if isinstance(item, str)}
+                    if isinstance(risk, Mapping)
+                    and isinstance(risk.get("who"), str)
+                    and isinstance(risk.get("boxes"), list)
+                    else set()
+                )
+                unconfirmed_boxes = _request_unconfirmed_abandoned_boxes(
+                    request, abandonment,
+                )
+                if (_request_has_unconfirmed_resident_ticket(request)
+                        and not _request_unconfirmed_resident_boxes(request)):
+                    return True, f"abandoned resident request {path.stem} has no box identity"
+                if (box in unconfirmed_boxes
+                        and box not in accepted_boxes):
+                    return True, f"abandoned request {path.stem} names box {box}"
+                continue
+            if request.get("box") == box:
+                return True, f"local request record names box {box} ({path.name})"
+            resident = request.get("_resident")
+            arms = resident.get("arms") if isinstance(resident, Mapping) else None
+            if isinstance(arms, Mapping) and any(
+                isinstance(arm, Mapping) and arm.get("box") == box
+                for arm in arms.values()
+            ):
+                return True, f"local resident ticket names box {box} ({path.name})"
+    except OSError as exc:
+        return True, f"local request records unreadable ({exc})"
+    try:
+        if not config.result_dir.exists():
+            return False, None
+        result_paths = sorted(
+            path for path in config.result_dir.iterdir()
+            if path.is_file() and path.suffix == ".json"
+        )
+        for path in result_paths:
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                return True, f"local lease records unreadable ({path.name}: {exc})"
+            if not isinstance(record, Mapping):
+                return True, f"local lease record malformed ({path.name})"
+            status = record.get("status")
+            if status != "SUBMITTED":
+                if not isinstance(status, str) or status not in _FINAL_REQUEST_RESULT_STATUSES:
+                    return True, f"local lease record status unknown ({path.name})"
+                continue
+
+            request_path = config.queue_dir / f"{path.stem}.json"
+            if request_path.is_file():
+                try:
+                    request = json.loads(request_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, json.JSONDecodeError):
+                    return True, f"local request records unreadable ({request_path.name})"
+                if isinstance(request, Mapping):
+                    if not _request_result_matches(config, request_path, request, record):
+                        continue
+                    abandonment = _request_abandonment(config, request_path, request)
+                    risk = abandonment.get("operator_risk_acceptance") if abandonment else None
+                    if isinstance(risk, Mapping) and isinstance(risk.get("who"), str):
+                        continue
+
+            def named_boxes(value: Any) -> set[str]:
+                if isinstance(value, Mapping):
+                    names = {
+                        name for name in (value.get("box"),)
+                        if isinstance(name, str) and name
+                    }
+                    for child in value.values():
+                        names.update(named_boxes(child))
+                    return names
+                if isinstance(value, list):
+                    names: set[str] = set()
+                    for child in value:
+                        names.update(named_boxes(child))
+                    return names
+                return set()
+
+            boxes = named_boxes(record)
+            if box in boxes:
+                return True, f"local lease record names box {box} ({path.name})"
+            if not boxes:
+                return True, f"in-progress local lease record has unknown box ({path.name})"
+    except OSError as exc:
+        return True, f"local lease records unreadable ({exc})"
+    return False, None
 
 
 def validate_selection(selection: Sequence[str], rules: SelectionRules) -> None:
@@ -1671,6 +2591,74 @@ def _command_test_file_args(
     return tuple(dict.fromkeys(files))
 
 
+def _pytest_argument_index(command: Sequence[str]) -> int | None:
+    if not command:
+        return None
+    if posixpath.basename(command[0]) in {"pytest", "py.test"}:
+        return 1
+    if (_is_python_interpreter(command[0]) and len(command) >= 3
+            and tuple(command[1:3]) == ("-m", "pytest")):
+        return 3
+    return None
+
+
+def _command_with_override(
+    command: Sequence[str], override: CommandOverride | None, *,
+    cwd_relative: str, profile_enabled: bool, pytest_workers_cap: int | None,
+) -> tuple[str, ...]:
+    if override is None or not (override.whole_suite or override.pytest_args):
+        return tuple(command)
+    start = _pytest_argument_index(command)
+    if start is None:
+        if override.whole_suite:
+            raise RemoteCIError(
+                "whole-suite commands must use a direct pytest invocation "
+                "(pytest ... or python -m pytest ...); shell wrappers such as sh -c are unsupported"
+            )
+        raise RemoteCIError("pytest command configuration requires a pytest command")
+    additions = list(override.pytest_args)
+    if override.whole_suite:
+        additions.append(posixpath.relpath("tests", cwd_relative or "."))
+    configured = (*command[:start], *additions, *command[start:])
+    if profile_enabled and pytest_workers_cap is not None:
+        configured = _cap_profile_pytest_workers(
+            configured, pytest_workers_cap,
+            label="configured command", config=False,
+        )
+    return tuple(configured)
+
+
+def _command_pytest_selection(
+    command: Sequence[str], rules: SelectionRules, *, repo_root: str,
+    cwd_relative: str,
+) -> tuple[str, ...] | None:
+    start = _pytest_argument_index(command)
+    if start is None:
+        return None
+    values = command[start:]
+    normalized: list[str] = []
+    waiting_for_value = False
+    for value in values:
+        if waiting_for_value:
+            normalized.append(value)
+            waiting_for_value = False
+            continue
+        if value in rules.value_options:
+            normalized.append(value)
+            waiting_for_value = True
+            continue
+        if value.startswith("-"):
+            normalized.append(value)
+            continue
+        path = value.split("::", 1)[0].replace("\\", "/")
+        if posixpath.isabs(path):
+            path = posixpath.relpath(path, repo_root)
+        else:
+            path = posixpath.normpath(posixpath.join(cwd_relative, path))
+        normalized.append(path)
+    return tuple(normalized)
+
+
 def _is_python_interpreter(value: str) -> bool:
     return re.fullmatch(r"python(?:3(?:\.\d+)?)?", posixpath.basename(value)) is not None
 
@@ -1682,6 +2670,13 @@ def _profile_root(config: DaemonConfig) -> Path:
 _PROFILE_VALUELESS_FLAGS = frozenset({
     "-q", "-v", "-x", "-rs", "-rfE", "--continue-on-collection-errors",
 })
+_PROFILE_COMMAND_GRAMMAR = (
+    "Use `python`, `python3`, or `python3.N` followed by `-m pytest`, then any of "
+    "`-q`, `-v`, `-x`, `-rs`, `-rfE`, `--continue-on-collection-errors`, "
+    "`-p no:cacheprovider`, or `-n <non-negative integer>` before one or more "
+    "explicit repository-relative test files (`-n` at most once). No node IDs "
+    "(`::...`), directories, globs, or unlisted options are accepted."
+)
 _PROFILE_GLOB_CHARS = frozenset("*?[]")
 
 
@@ -1724,17 +2719,33 @@ def _profile_parse_arguments(
             continue
         if not files and value == "-p":
             if index + 1 >= len(arguments) or arguments[index + 1] != "no:cacheprovider":
-                _profile_grammar_error(label, "has an unsupported -p option", config=config)
+                rejected_token = arguments[index + 1] if index + 1 < len(arguments) else "<missing>"
+                _profile_grammar_error(
+                    label,
+                    f"has an unsupported -p option; rejected token {rejected_token!r}",
+                    config=config,
+                )
             index += 2
             continue
         if not files and value == "-n":
             if worker_option_seen:
-                _profile_grammar_error(label, "may specify -n only once", config=config)
+                _profile_grammar_error(
+                    label, "may specify -n only once; rejected token '-n'", config=config,
+                )
             if (index + 1 >= len(arguments)
                     or re.fullmatch(r"[+-]?\d+", arguments[index + 1]) is None):
-                _profile_grammar_error(label, "requires -n followed by an integer", config=config)
+                rejected_token = arguments[index + 1] if index + 1 < len(arguments) else "<missing>"
+                _profile_grammar_error(
+                    label,
+                    f"requires -n followed by an integer; rejected token {rejected_token!r}",
+                    config=config,
+                )
             if int(arguments[index + 1]) < 0:
-                _profile_grammar_error(label, "requires -n to be non-negative", config=config)
+                _profile_grammar_error(
+                    label,
+                    f"requires -n to be non-negative; rejected token {arguments[index + 1]!r}",
+                    config=config,
+                )
             worker_option_seen = True
             index += 2
             continue
@@ -1751,7 +2762,10 @@ def _profile_parse_arguments(
         files.append(value)
         index += 1
     if require_files and not files:
-        _profile_grammar_error(label, "must name an explicit test file", config=config)
+        _profile_grammar_error(
+            label, "must name an explicit test file; rejected token '<missing>'",
+            config=config,
+        )
     return tuple(dict.fromkeys(files))
 
 
@@ -1770,19 +2784,32 @@ def _cap_profile_worker_arguments(
         value = normalized[index]
         if value == "-n":
             if found:
-                _profile_grammar_error(label, "may specify -n only once", config=config)
+                _profile_grammar_error(
+                    label, "may specify -n only once; rejected token '-n'", config=config,
+                )
             if index + 1 >= len(normalized):
-                _profile_grammar_error(label, "requires -n followed by an integer", config=config)
+                _profile_grammar_error(
+                    label, "requires -n followed by an integer; rejected token '<missing>'",
+                    config=config,
+                )
             requested = normalized[index + 1]
             if requested == "auto":
                 normalized[index + 1] = str(cap)
             elif re.fullmatch(r"[+-]?\d+", requested):
                 workers = int(requested)
                 if workers < 0:
-                    _profile_grammar_error(label, "requires -n to be non-negative", config=config)
+                    _profile_grammar_error(
+                        label,
+                        f"requires -n to be non-negative; rejected token {requested!r}",
+                        config=config,
+                    )
                 normalized[index + 1] = "0" if workers == 0 else str(min(workers, cap))
             else:
-                _profile_grammar_error(label, "requires -n followed by an integer or auto", config=config)
+                _profile_grammar_error(
+                    label,
+                    f"requires -n followed by an integer or auto; rejected token {requested!r}",
+                    config=config,
+                )
             found = True
             index += 2
         elif value == "-p":
@@ -1824,19 +2851,34 @@ def _profile_command_files(
     command: Sequence[str], *, label: str, generated_node_id: str | None = None,
 ) -> tuple[str, ...]:
     if not _profile_python_prefix(command):
+        if not command or not _is_python_interpreter(command[0]):
+            rejected_token = command[0] if command else "<missing>"
+        elif len(command) < 2 or command[1] != "-m":
+            rejected_token = command[1] if len(command) > 1 else "<missing>"
+        else:
+            rejected_token = command[2] if len(command) > 2 else "<missing>"
         _profile_grammar_error(
-            label, "must be a Python interpreter followed by -m pytest", config=False,
+            label,
+            "must be a Python interpreter followed by -m pytest; "
+            f"rejected token {rejected_token!r}",
+            config=False,
         )
     arguments = list(command[3:])
     if generated_node_id is not None:
         if not arguments or arguments[-1] != generated_node_id:
+            rejected_token = arguments[-1] if arguments else "<missing>"
             _profile_grammar_error(
-                label, "does not end with its generated node selector", config=False,
+                label,
+                "does not end with its generated node selector; "
+                f"rejected token {rejected_token!r}",
+                config=False,
             )
         file_path, separator, test_selector = generated_node_id.partition("::")
         if not separator or not test_selector:
             _profile_grammar_error(
-                label, "has an invalid generated node selector", config=False,
+                label,
+                f"has an invalid generated node selector; rejected token {generated_node_id!r}",
+                config=False,
             )
         _profile_file_token(file_path, label=label, config=False)
         arguments[-1] = file_path
@@ -1982,6 +3024,8 @@ def validate_request(payload: Mapping[str, Any], config: DaemonConfig) -> dict[s
         and all(name in request for name in ("head_sha", "snapshot_sha", "dirty"))
     )
     request_id = _safe_id(request.get("request_id"), "request_id")
+    if request.get("attempt_id") is not None:
+        request["attempt_id"] = _safe_id(request.get("attempt_id"), "attempt_id")
     if "project_id" not in request:
         raise ProjectIsolationError(
             "request must identify its project", fallback_reason="missing-project-id",
@@ -2007,9 +3051,7 @@ def validate_request(payload: Mapping[str, Any], config: DaemonConfig) -> dict[s
             if not isinstance(value, str) or not _SHA_RE.fullmatch(value):
                 raise RemoteCIError(f"{field} must be a hexadecimal commit SHA")
     if request.get("base_sha") is not None:
-        value = request.get("base_sha")
-        if not isinstance(value, str) or not _SHA_RE.fullmatch(value):
-            raise RemoteCIError("base_sha must be a hexadecimal commit SHA")
+        value = _validated_base_sha(request.get("base_sha"))
         if command is not None and kind != "gate":
             raise RemoteCIError("base_sha command requests must use kind gate")
         request["base_sha"] = value.lower()
@@ -2066,15 +3108,47 @@ def validate_request(payload: Mapping[str, Any], config: DaemonConfig) -> dict[s
                 or any(not isinstance(item, str) or not item for item in command)):
             raise RemoteCIError("command must be a non-empty argv list")
         request["command_id"] = _safe_id(request.get("command_id"), "command_id")
-        if config.profile_enabled:
+        command_override = config.runner.command_overrides.get(request["command_id"])
+        whole_suite = bool(command_override and command_override.whole_suite)
+        test_file_args: tuple[str, ...] = ()
+        validation_command = command
+        if whole_suite:
+            pytest_start = _pytest_argument_index(command)
+            if pytest_start is None:
+                raise RemoteCIError(
+                    f"whole-suite command {request['command_id']!r} must use a direct "
+                    "pytest invocation (pytest ... or python -m pytest ...); "
+                    "shell wrappers such as sh -c are unsupported"
+                )
+            if command[pytest_start:]:
+                raise RemoteCIError(
+                    "whole-suite commands must leave pytest arguments and test paths "
+                    "to runner.command_overrides"
+                )
+            if config.never_route:
+                raise ProfileIneligible(
+                    "whole-suite commands cannot run while never_route is configured",
+                    fallback_reason="never-route",
+                )
+        else:
+            validation_command = _command_with_override(
+                command, command_override, cwd_relative=cwd_relative,
+                profile_enabled=config.profile_enabled,
+                pytest_workers_cap=config.runner.pytest_workers_cap,
+            )
+        if not whole_suite and config.profile_enabled:
             if config.runner.pytest_workers_cap is not None:
                 command = list(_cap_profile_pytest_workers(
                     command, config.runner.pytest_workers_cap,
                     label="profiled command", config=False,
                 ))
                 request["command"] = command
+                validation_command = _cap_profile_pytest_workers(
+                    validation_command, config.runner.pytest_workers_cap,
+                    label="profiled command", config=False,
+                )
             selected = _profile_command_files(
-                command, label="profiled command",
+                validation_command, label="profiled command",
             )
             test_file_args = tuple(
                 _profile_file_identity(
@@ -2083,28 +3157,48 @@ def validate_request(payload: Mapping[str, Any], config: DaemonConfig) -> dict[s
                 )
                 for path in selected
             )
-        else:
+        elif not whole_suite:
+            pytest_selection = _command_pytest_selection(
+                validation_command, config.selection, repo_root=request["repo_root"],
+                cwd_relative=cwd_relative,
+            )
+            if pytest_selection is not None:
+                validate_selection(pytest_selection, config.selection)
+                if (len(selection_test_files(pytest_selection, config.selection))
+                        > config.selection.max_targeted_files):
+                    raise RemoteCIError(
+                        f"selection has more than {config.selection.max_targeted_files} test files"
+                    )
             test_file_args = _command_test_file_args(
-                command, config.selection, repo_root=request["repo_root"],
+                validation_command, config.selection, repo_root=request["repo_root"],
                 cwd_relative=cwd_relative,
             )
             if config.never_route and not test_file_args:
                 raise RemoteCIError(
                     "custom command must select test paths when never_route is configured"
                 )
+        if len(test_file_args) > config.selection.max_targeted_files:
+            raise RemoteCIError(
+                f"selection has more than {config.selection.max_targeted_files} test files"
+            )
         test_files = request.get("test_files", [])
         selection = request.get("selection", [])
         if test_files != [] or selection != []:
             raise RemoteCIError("command requests cannot include test selection fields")
         if request.get("base_sha") is not None:
             request["test_files"] = list(test_file_args)
+            request["derived_test_files"] = list(test_file_args)
             request["selection"] = []
+        else:
+            request.pop("derived_test_files", None)
         if request.get("base_sha") is not None:
             request["tip_sha"] = request["base_sha"]
         else:
             request.pop("tip_sha", None)
-        request.pop("candidate_sha", None)
-        if not has_command_tree_identity:
+        if has_command_tree_identity:
+            request["candidate_sha"] = request["snapshot_sha"]
+        else:
+            request.pop("candidate_sha", None)
             request.pop("head_sha", None)
             request.pop("snapshot_sha", None)
             request.pop("dirty", None)
@@ -2167,9 +3261,38 @@ def validate_request(payload: Mapping[str, Any], config: DaemonConfig) -> dict[s
                     f"test file {path!r} matches never_route entry {entry!r}",
                     fallback_reason="never-route",
                 )
+    box_set_value = request.get("box_set")
+    box_set: tuple[str, ...] | None = None
+    if box_set_value is not None:
+        if (not isinstance(box_set_value, list)
+                or any(not isinstance(name, str) for name in box_set_value)):
+            raise RemoteCIError("box_set must be a list of box names")
+        box_set = tuple(dict.fromkeys(
+            _safe_id(name, f"box_set[{index}]")
+            for index, name in enumerate(box_set_value)
+        ))
+        request["box_set"] = list(box_set)
+        eligible_boxes = {
+            name for name in box_set
+            if (name in config.boxes
+                and name not in config.deny_boxes
+                and config.boxes[name].max_concurrent_seats > 0)
+        }
+        if not eligible_boxes:
+            raise RemoteCIError(
+                "requested box set has no eligible boxes in the daemon pool "
+                "after deny_boxes and seat limits"
+            )
     requested_box = request.get("box")
-    if requested_box is not None and requested_box not in config.boxes:
-        raise RemoteCIError(f"unknown box: {requested_box!r}")
+    if requested_box is not None:
+        if not isinstance(requested_box, str) or requested_box not in config.boxes:
+            raise RemoteCIError(f"unknown box: {requested_box!r}")
+        if requested_box in config.deny_boxes:
+            raise RemoteCIError(f"box {requested_box!r} is denied by project config")
+        if box_set is not None and requested_box not in box_set:
+            raise RemoteCIError(f"box {requested_box!r} is outside the request box_set")
+        if config.boxes[requested_box].max_concurrent_seats <= 0:
+            raise RemoteCIError(f"box {requested_box!r} has no seats configured")
     purpose = _string(request.get("purpose", "remote CI"), "purpose")
     if request.get("route_reason") is not None:
         request["route_reason"] = _safe_id(request.get("route_reason"), "route_reason")
@@ -2194,6 +3317,12 @@ def validate_request(payload: Mapping[str, Any], config: DaemonConfig) -> dict[s
         request["selection"] = []
     request["purpose"] = purpose
     return request
+
+
+def _validated_base_sha(value: Any) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", value):
+        raise RemoteCIError("base_sha must be a full 40- or 64-character hexadecimal commit SHA")
+    return value.lower()
 
 
 def expand_command(template: Sequence[str], values: Mapping[str, str], **lists: Sequence[str]) -> list[str]:
@@ -2245,6 +3374,50 @@ def _resident_template_argv(
     return expanded
 
 
+def _expanded_environment_recipe(config: DaemonConfig, box: BoxConfig) -> dict[str, Any]:
+    environment = dict(config.environment)
+    if "interpreter" in environment:
+        environment["interpreter"] = _expand_profile_value(
+            environment["interpreter"], box.env, "environment.interpreter",
+        )
+        if "project_file" not in environment:
+            environment["version_probe"] = [
+                _expand_profile_value(value, box.env, "environment.version_probe")
+                for value in environment["version_probe"]
+            ]
+    if "base_site_packages" in environment:
+        environment["base_site_packages"] = _expand_profile_value(
+            environment["base_site_packages"], box.env,
+            "environment.base_site_packages",
+        )
+    return environment
+
+
+def _expanded_base_overlays(config: DaemonConfig, box: BoxConfig) -> list[dict[str, Any]]:
+    return [
+        {
+            **overlay,
+            "source": _expand_profile_value(
+                overlay["source"], box.env,
+                f"base_overlays[{index}].source",
+            ),
+        }
+        for index, overlay in enumerate(config.base_overlays)
+    ]
+
+
+def _expanded_seat_sibling_links(
+    config: DaemonConfig, box: BoxConfig,
+) -> dict[str, str]:
+    return {
+        name: _expand_profile_value(
+            source, box.env,
+            f"boxes.{box.name}.seat_sibling_links.{name}",
+        )
+        for name, source in box.seat_sibling_links.items()
+    }
+
+
 def _build_command_environment(
     caller_env: Mapping[str, str], runner_env: Mapping[str, str],
     box_env: Mapping[str, str], *, profile_enabled: bool,
@@ -2262,6 +3435,7 @@ class CommandResult:
     stderr: str = ""
     timed_out: bool = False
     unknown: bool = False
+    input_bytes_sent: int = 0
 
 
 def _signal_process_group(
@@ -2394,6 +3568,8 @@ def _run_command_stream(
 
     output = {"stdout": [], "stderr": []}
     writer_errors: list[BaseException] = []
+    input_bytes_sent = [0]
+    stop_readers = threading.Event()
 
     def pump_input() -> None:
         try:
@@ -2406,6 +3582,7 @@ def _run_command_stream(
                     written = process.stdin.write(view)
                     if not written:
                         raise BrokenPipeError("remote submit stream was not consumed")
+                    input_bytes_sent[0] += written
                     view = view[written:]
         except (BrokenPipeError, OSError, ValueError) as exc:
             writer_errors.append(exc)
@@ -2417,12 +3594,20 @@ def _run_command_stream(
 
     def drain(stream, chunks) -> None:
         try:
+            descriptor = stream.fileno()
+            os.set_blocking(descriptor, False)
             while True:
-                chunk = stream.read(64 * 1024)
+                if stop_readers.is_set():
+                    return
+                try:
+                    chunk = os.read(descriptor, 64 * 1024)
+                except BlockingIOError:
+                    stop_readers.wait(0.01)
+                    continue
                 if not chunk:
                     return
                 chunks.append(chunk)
-        except OSError:
+        except (OSError, ValueError):
             return
 
     writer = threading.Thread(target=pump_input, name="remote-ci-stream-writer", daemon=True)
@@ -2440,6 +3625,12 @@ def _run_command_stream(
     for reader in readers:
         reader.start()
 
+    def close_process_pipes() -> None:
+        for stream in (process.stdin, process.stdout, process.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
+        stop_readers.set()
+
     timed_out = False
     unknown = False
     try:
@@ -2447,26 +3638,17 @@ def _run_command_stream(
     except subprocess.TimeoutExpired:
         timed_out = True
         if not _signal_process_group(
-                process, process_group, leader_identity, signal.SIGTERM):
+                process, process_group, leader_identity, signal.SIGKILL):
             unknown = True
         else:
+            close_process_pipes()
             try:
-                process.wait(timeout=2)
+                process.wait(timeout=REMOTE_PROCESS_REAP_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
-                if _signal_process_group(
-                        process, process_group, leader_identity, signal.SIGKILL):
-                    try:
-                        process.wait(timeout=REMOTE_PROCESS_REAP_TIMEOUT_SECONDS)
-                    except subprocess.TimeoutExpired:
-                        unknown = True
-                else:
-                    unknown = True
+                unknown = True
 
     if unknown:
-        try:
-            process.stdin.close()
-        except OSError:
-            pass
+        close_process_pipes()
 
         def reap_stream() -> None:
             try:
@@ -2478,8 +3660,9 @@ def _run_command_stream(
                         process.wait(timeout=REMOTE_PROCESS_REAP_TIMEOUT_SECONDS)
                     except subprocess.TimeoutExpired:
                         pass
+            join_deadline = time.monotonic() + REMOTE_STREAM_JOIN_TIMEOUT_SECONDS
             for thread in (writer, *readers):
-                thread.join(REMOTE_STREAM_JOIN_TIMEOUT_SECONDS)
+                thread.join(max(0.0, join_deadline - time.monotonic()))
 
         threading.Thread(
             target=reap_stream, name="remote-ci-stream-reaper", daemon=True,
@@ -2488,8 +3671,11 @@ def _run_command_stream(
         stderr = b"".join(output["stderr"])
         return CommandResult(
             124, decode(stdout), decode(stderr) + "\nprocess group identity became unknown",
-            True, True,
+            True, True, input_bytes_sent[0],
         )
+
+    if timed_out:
+        close_process_pipes()
 
     stream_deadline = time.monotonic() + REMOTE_STREAM_JOIN_TIMEOUT_SECONDS
     for thread in (writer, *readers):
@@ -2498,18 +3684,33 @@ def _run_command_stream(
     stdout = b"".join(output["stdout"])
     stderr = b"".join(output["stderr"])
     if writer_errors and process.returncode == 0:
-        raise RemoteCIError(f"could not stream submit request: {writer_errors[0]}")
+        remote_stderr = decode(stderr).strip()
+        message = f"could not stream submit request: {writer_errors[0]}"
+        if remote_stderr:
+            message += f"; remote stderr: {remote_stderr}"
+        raise RemoteCIError(
+            message,
+            input_bytes_sent=input_bytes_sent[0],
+        )
     if streams_open:
+        close_process_pipes()
+        stream_deadline = time.monotonic() + REMOTE_STREAM_JOIN_TIMEOUT_SECONDS
+        for thread in (writer, *readers):
+            thread.join(max(0.0, stream_deadline - time.monotonic()))
         return CommandResult(
             124, decode(stdout),
             decode(stderr) + "\ntransport streams did not close after subprocess exit",
-            True, True,
+            True, True, input_bytes_sent[0],
         )
     if timed_out:
         return CommandResult(
-            124, decode(stdout), decode(stderr) + f"\ncommand timed out after {timeout}s", True,
+            124, decode(stdout), decode(stderr) + f"\ncommand timed out after {timeout}s",
+            True, input_bytes_sent=input_bytes_sent[0],
         )
-    return CommandResult(process.returncode, decode(stdout), decode(stderr), False)
+    return CommandResult(
+        process.returncode, decode(stdout), decode(stderr), False,
+        input_bytes_sent=input_bytes_sent[0],
+    )
 
 
 def _start_process_reaper(
@@ -2690,6 +3891,7 @@ def parse_receipt(value: Mapping[str, Any] | str | os.PathLike[str]) -> RemoteRe
                 "process_cpu_seconds", "wall_seconds",
                 "load_average_start", "load_average_end", "route", "route_reason",
                 "fallback_reason", "requirements_sha256", "venv_path",
+                "pinned_packages",
                 "profile", "project_id", "policy_outcome",
                 "head_sha", "snapshot_sha", "dirty",
                 "dispatch_id", "controller_label", "command_sha",
@@ -2788,6 +3990,7 @@ class ArmSpec:
     caller_identity: Mapping[str, Any] | None = None
     generated_node_id: str | None = None
     spool_path: Path | None = None
+    box_set: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -2804,6 +4007,7 @@ class ArmOutcome:
     bundle_bytes: int | None = None
     setup_failure_type: str | None = None
     remote_ticket_accepted: bool | None = None
+    bundle_transfer: dict[str, int | float | bool] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         value: dict[str, Any] = {
@@ -2821,6 +4025,8 @@ class ArmOutcome:
             value["lease"] = self.lease
         if self.bundle_bytes is not None:
             value["bundle_bytes"] = self.bundle_bytes
+        if self.bundle_transfer is not None:
+            value["bundle_transfer"] = self.bundle_transfer
         if self.error:
             value["error"] = self.error
         if self.setup_failure_type:
@@ -2830,6 +4036,78 @@ class ArmOutcome:
         if self.status == "setup-failed" and not self.error:
             value["error"] = "remote setup failed"
         return value
+
+
+def _known_exit_red_outcome(
+    spec: ArmSpec, record: Mapping[str, Any], completed: Mapping[str, Any],
+    identity: RemoteRunIdentity | None, error: str,
+) -> ArmOutcome | None:
+    returncode = completed.get("returncode")
+    if (completed.get("exit_known") is not True
+            or isinstance(returncode, bool)
+            or not isinstance(returncode, int)):
+        return None
+    return ArmOutcome(
+        spec.arm, "red", returncode, None, identity,
+        error=error, lease=dict(record),
+        remote_ticket_accepted=True,
+    )
+
+
+def _known_exit_invalid_receipt_outcome(
+    spec: ArmSpec, record: Mapping[str, Any], completed: Mapping[str, Any],
+    identity: RemoteRunIdentity | None, error: str,
+) -> ArmOutcome | None:
+    return _known_exit_red_outcome(
+        spec, record, completed, identity, f"receipt invalid: {error}",
+    )
+
+
+def _known_exit_collection_outcome(
+    spec: ArmSpec, record: Mapping[str, Any], completed: Mapping[str, Any],
+    identity: RemoteRunIdentity | None, error: str,
+) -> ArmOutcome | None:
+    receipt_prefix = "receipt-invalid-pending: "
+    if error.startswith(receipt_prefix):
+        return _known_exit_invalid_receipt_outcome(
+            spec, record, completed, identity, error[len(receipt_prefix):],
+        )
+    pending_prefix = "known-exit-pending: "
+    if error.startswith(pending_prefix):
+        error = f"result collection failed: {error[len(pending_prefix):]}"
+    return _known_exit_red_outcome(spec, record, completed, identity, error)
+
+
+def _memory_limit_arm_outcome(
+    spec: ArmSpec, record: Mapping[str, Any], identity: RemoteRunIdentity | None,
+    memory_result: Mapping[str, Any],
+) -> ArmOutcome:
+    lease = dict(record)
+    lease["result"] = dict(memory_result)
+    return ArmOutcome(
+        spec.arm, "red", 137, None, identity,
+        error=str(memory_result.get("error") or memory_result.get("status")),
+        lease=lease, remote_ticket_accepted=True,
+    )
+
+
+def _outcome_has_memory_limit(outcome: ArmOutcome) -> bool:
+    return _find_memory_limit_result(outcome.lease) is not None
+
+
+def _memory_limit_pair_result(request_id: str, **arms: ArmOutcome) -> dict[str, Any]:
+    return {
+        "schema": RESULT_SCHEMA, "request_id": request_id, "status": "RED",
+        **{name: outcome.to_dict() for name, outcome in arms.items()},
+    }
+
+
+def _candidate_bundle_extra_refs(spec: ArmSpec) -> tuple[str, ...]:
+    """Return the paired candidate ref only for commit-pinned pair snapshots."""
+    if (spec.arm != "base"
+            or spec.snapshot_ref != f"refs/goalflight/remote-ci/{spec.request_id}/base"):
+        return ()
+    return (f"refs/goalflight/remote-ci/{spec.request_id}/candidate",)
 
 
 def _setup_failure_detail(outcome: ArmOutcome) -> str | None:
@@ -2853,6 +4131,11 @@ class RemoteRunner:
         )
         self.sleeper = sleeper
         self._inflight: set[tuple[str, str]] = set()
+        self._pending_enqueues: set[tuple[str, str]] = set()
+        self._request_bundle_cache: dict[
+            tuple[str, str, str | None], Path
+        ] = {}
+        self._request_bundle_cache_lock = threading.Lock()
         self._placement_lock = threading.Lock()
         self._placement_cursor = 0
         try:
@@ -2868,6 +4151,7 @@ class RemoteRunner:
                 result_tail_bytes=config.result_tail_kib * 1024,
                 control_dir=Path("/tmp") / f"gf-ssh-{os.geteuid()}",
                 helper_source=helper_source,
+                config_path=config.path,
             )
             for name, box in config.boxes.items()
         }
@@ -2880,27 +4164,389 @@ class RemoteRunner:
                 "owner_start_token": str(start_token or ""),
                 "owner_host": socket.gethostname()}
 
+    def _request_bundle_can_serve(
+        self, spec: ArmSpec, bundle_path: Path, snapshot_sha: str, basis: str | None,
+        extra_refs: Sequence[str], *, deadline: float | None,
+    ) -> bool | None:
+        """Return thin/full status for a valid cached bundle, or None if unusable."""
+        if spec.snapshot_root is None or not spec.snapshot_ref or not bundle_path.is_file():
+            return None
+        required_refs: dict[str, str] = {}
+        for reference in (spec.snapshot_ref, *extra_refs):
+            try:
+                resolved = _git_output(
+                    spec.snapshot_root,
+                    ["rev-parse", "--verify", f"{reference}^{{commit}}"],
+                    deadline=deadline,
+                ).lower()
+            except (OSError, RemoteCIError):
+                return None
+            if reference == spec.snapshot_ref and resolved != snapshot_sha:
+                return None
+            required_refs[reference] = resolved
+
+        try:
+            listed = _run_git_process(
+                spec.snapshot_root,
+                ["bundle", "list-heads", str(bundle_path)],
+                env=_snapshot_git_environment(), text=False,
+                timeout=_snapshot_timeout(
+                    deadline, BUNDLE_PREPARATION_TIMEOUT_SECONDS,
+                ),
+            )
+            if listed.returncode != 0:
+                return None
+            advertised: dict[str, str] = {}
+            for line in listed.stdout.splitlines():
+                object_id, separator, reference = line.partition(b" ")
+                if separator:
+                    advertised[os.fsdecode(reference)] = object_id.decode("ascii").lower()
+            if snapshot_sha not in advertised.values() or any(
+                    advertised.get(reference) != object_id
+                    for reference, object_id in required_refs.items()
+                    if reference != spec.snapshot_ref):
+                return None
+
+            verified = _run_git_process(
+                spec.snapshot_root,
+                ["bundle", "verify", str(bundle_path)],
+                env=_snapshot_git_environment(), text=False,
+                timeout=_snapshot_timeout(
+                    deadline, BUNDLE_PREPARATION_TIMEOUT_SECONDS,
+                ),
+            )
+            if verified.returncode != 0:
+                return None
+            prerequisites: set[str] = set()
+            with bundle_path.open("rb") as stream:
+                signature = stream.readline().rstrip(b"\n")
+                if signature not in {b"# v2 git bundle", b"# v3 git bundle"}:
+                    return None
+                for line in stream:
+                    if line in {b"\n", b"\r\n"}:
+                        break
+                    if line.startswith(b"-"):
+                        object_id = line[1:].split(None, 1)[0].decode("ascii").lower()
+                        if not _SHA_RE.fullmatch(object_id):
+                            return None
+                        prerequisites.add(object_id)
+                    elif not line.strip():
+                        break
+            if not prerequisites:
+                return False
+            if not basis:
+                return None
+            for prerequisite in prerequisites:
+                if prerequisite == basis:
+                    continue
+                ancestry = subprocess.run(
+                    ["git", "-C", str(spec.snapshot_root), "merge-base",
+                     "--is-ancestor", prerequisite, basis],
+                    capture_output=True, env=_snapshot_git_environment(),
+                    timeout=_snapshot_timeout(
+                        deadline, BUNDLE_PREPARATION_TIMEOUT_SECONDS,
+                    ),
+                )
+                if ancestry.returncode != 0:
+                    return None
+            return True
+        except (OSError, UnicodeDecodeError, subprocess.SubprocessError, RemoteCIError):
+            return None
+
+    def _prepare_git_source(
+        self, spec: ArmSpec, node: RemoteNode, key: Mapping[str, str],
+        lease: Mapping[str, Any],
+    ) -> str | None:
+        root = spec.snapshot_root
+        if root is None or not spec.snapshot_ref or spec.dirty:
+            return None
+        if self.config.base_overlays or node.box.seat_sibling_links:
+            return None
+        sha = spec.sha
+        lease_id = lease.get("lease_id")
+        if not isinstance(lease_id, str) or not re.fullmatch(r"[0-9a-f]{32}", lease_id):
+            return None
+        ref = f"refs/goalflight/jobs/{lease_id}"
+        commits = [(sha, ref)]
+        candidate_sha = spec.candidate_sha.lower()
+        candidate_overlay = (
+            spec.arm == "base" and spec.overlay and candidate_sha != sha.lower()
+        )
+        if candidate_overlay:
+            commits.append((
+                candidate_sha,
+                f"refs/goalflight/remote-ci/leases/{lease_id}/candidate",
+            ))
+        try:
+            expected_tree = _git_output(root, ["rev-parse", "--verify", f"{sha}^{{tree}}"])
+            if Path(node.box.remote_exec[0]).name == "ssh":
+                node = self._fresh_pinned_node(node, lease)
+            reserved = node.call(
+                "prepare-source", **key, repo=self.config.repo,
+                request_id=spec.request_id, arm=spec.arm, sha=sha,
+                candidate_sha=candidate_sha, candidate_overlay=candidate_overlay,
+                job_ref=ref, reserve=True,
+                _transport_timeout=90,
+            )
+            if not isinstance(reserved, Mapping) or reserved.get("status") != "reserved":
+                raise RemoteCIError("node refused Git source reservation")
+            node.push_job_commits(root, self.config.repo, commits)
+            prepared = node.call(
+                "prepare-source", **key, repo=self.config.repo,
+                request_id=spec.request_id, arm=spec.arm, sha=sha,
+                candidate_sha=candidate_sha, candidate_overlay=candidate_overlay,
+                job_ref=ref,
+                _transport_timeout=90,
+            )
+            if not isinstance(prepared, Mapping) or prepared.get("status") != "prepared":
+                raise RemoteCIError("node refused Git source preparation")
+            checkout = prepared.get("checkout_dir")
+            expected_checkout = (
+                Path(node.box.managed_run_directory) / "tmp"
+                / str(lease.get("lease_id"))
+                / (self.config.checkout_basename or "source-checkout")
+            )
+            if not isinstance(checkout, str) or checkout != str(expected_checkout):
+                raise RemoteCIError("node returned an unexpected Git source path")
+            verified = node.call(
+                "verify-source", **key, repo=self.config.repo,
+                request_id=spec.request_id, arm=spec.arm,
+                expected_tree=expected_tree,
+                _transport_timeout=90,
+            )
+            if not isinstance(verified, Mapping) or verified.get("status") != "verified":
+                raise RemoteCIError("node refused the Git source tree identity gate")
+            return checkout
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError,
+                RemoteCIError) as exc:
+            _LOG.info(
+                "Git source transport fell back to bundle for %s/%s: %s",
+                spec.request_id, spec.arm, type(exc).__name__,
+            )
+            try:
+                node.call(
+                    "abandon-source", **key, repo=self.config.repo,
+                    request_id=spec.request_id, arm=spec.arm,
+                    _transport_timeout=30,
+                )
+            except Exception:
+                pass
+            return None
+
+    def _prepare_request_bundle_with_basis(
+        self, spec: ArmSpec, node: RemoteNode,
+        request_record: dict[str, Any], *,
+        transport_timeout: float, admission_deadline: float | None,
+        lease_id: str | None = None, lease_token: str | None = None,
+    ) -> tuple[Path | None, str | None]:
+        basis = None
+        diagnostic: dict[str, Any] = {
+            "condition": "node-no-confirmed-basis",
+            "commit": None,
+            "_request_id": spec.request_id,
+            "_arm": spec.arm,
+        }
+        request: dict[str, Any] = {"repo": self.config.repo}
+        if lease_id is not None and lease_token is not None:
+            request.update(lease_id=lease_id, lease_token=lease_token)
+        try:
+            response = node.call(
+                "bundle-basis", **request,
+                _transport_timeout=transport_timeout,
+            )
+        except RemoteCIError as exc:
+            diagnostic.update(
+                condition="lookup-error", error_type=type(exc).__name__,
+            )
+        else:
+            candidate = response.get("commit") if isinstance(response, Mapping) else None
+            if isinstance(candidate, str):
+                if _SHA_RE.fullmatch(candidate.lower()):
+                    basis = candidate.lower()
+                    diagnostic.update(condition="basis-confirmed", commit=basis)
+                else:
+                    diagnostic.update(condition="invalid-basis-commit")
+
+        extra_refs = _candidate_bundle_extra_refs(spec)
+        bundle_deadline = time.monotonic() + BUNDLE_PREPARATION_TIMEOUT_SECONDS
+        if admission_deadline is not None:
+            bundle_deadline = min(admission_deadline, bundle_deadline)
+        try:
+            bundle_path = self._create_request_bundle(
+                spec, basis, extra_refs=extra_refs, deadline=bundle_deadline,
+                basis_diagnostic=diagnostic,
+                expected_snapshot_parent=(
+                    spec.head_sha if spec.arm == "candidate" and spec.dirty else None
+                ),
+            )
+        finally:
+            request_record["bundle_basis"] = {
+                key: value for key, value in diagnostic.items()
+                if not key.startswith("_")
+            }
+            _log_bundle_basis_diagnostic(diagnostic)
+        return bundle_path, basis
+
+    def _create_request_bundle(
+        self, spec: ArmSpec, basis_commit: str | None, *,
+        extra_refs: Sequence[str] = (), deadline: float | None = None,
+        basis_diagnostic: dict[str, Any] | None = None,
+        expected_snapshot_parent: str | None = None,
+    ) -> Path | None:
+        if (spec.snapshot_root is None or not spec.snapshot_ref
+                or spec.bundle_path is None):
+            return None
+        snapshot_sha = (spec.snapshot_sha or spec.sha).lower()
+        basis = (
+            basis_commit.lower()
+            if isinstance(basis_commit, str) and _SHA_RE.fullmatch(basis_commit.lower())
+            else None
+        )
+        if basis_commit is not None and basis is None and basis_diagnostic is not None:
+            basis_diagnostic["condition"] = "invalid-basis-commit"
+        extra_refs = tuple(extra_refs)
+        bundle_path = spec.bundle_path
+        if (snapshot_sha == spec.candidate_sha.lower()
+                and bundle_path.parent.resolve(strict=False)
+                == self.config.queue_dir.resolve(strict=False)):
+            bundle_path = self.config.queue_dir / f"{spec.request_id}.bundle"
+        # In paired queue runs, the base arm is prepared first and may include
+        # the candidate ref. That bundle is a safe superset for the candidate
+        # arm, so reuse it for the same request, snapshot, and basis.
+        cache_key = (spec.request_id, snapshot_sha, basis)
+        with self._request_bundle_cache_lock:
+            cached_items = tuple(self._request_bundle_cache.items())
+        cached_paths = sorted(
+            (
+                (key, path) for key, path in cached_items
+                if key[0] == spec.request_id
+            ),
+            key=lambda item: item[0] != cache_key,
+        )
+        for _cached_key, cached_path in cached_paths:
+            cached_prerequisites = self._request_bundle_can_serve(
+                spec, cached_path, snapshot_sha, basis, extra_refs,
+                deadline=deadline,
+            )
+            if cached_prerequisites is not None:
+                if cached_prerequisites:
+                    _set_bundle_basis_diagnostic(basis_diagnostic, "basis-used")
+                elif basis is not None:
+                    _set_bundle_basis_diagnostic(
+                        basis_diagnostic, "cached-full-bundle",
+                    )
+                with self._request_bundle_cache_lock:
+                    self._request_bundle_cache[cache_key] = cached_path
+                return cached_path
+        if spec.snapshot_ref.startswith("refs/"):
+            reference_exists = subprocess.run(
+                ["git", "-C", str(spec.snapshot_root), "show-ref", "--verify",
+                 "--quiet", spec.snapshot_ref],
+                capture_output=True, env=_snapshot_git_environment(),
+                timeout=_snapshot_timeout(deadline, BUNDLE_PREPARATION_TIMEOUT_SECONDS),
+            )
+            if reference_exists.returncode != 0:
+                raise RemoteCIError("candidate snapshot reference no longer exists")
+        else:
+            _git_output(
+                spec.snapshot_root,
+                ["rev-parse", "--verify", f"{spec.snapshot_ref}^{{commit}}"],
+                deadline=deadline,
+            )
+        pinned_ref = (
+            "refs/goalflight/remote-ci/bundle-source/" + uuid.uuid4().hex
+        )
+        _git_output(
+            spec.snapshot_root,
+            ["update-ref", pinned_ref, snapshot_sha, "0" * len(snapshot_sha)],
+            deadline=deadline,
+        )
+        try:
+            bundle = _create_snapshot_bundle(
+                spec.snapshot_root, pinned_ref, bundle_path, snapshot_sha,
+                basis_commit, extra_refs=extra_refs, deadline=deadline,
+                basis_diagnostic=basis_diagnostic,
+                expected_snapshot_parent=expected_snapshot_parent,
+            )
+        finally:
+            _git_output(
+                spec.snapshot_root,
+                ["update-ref", "-d", pinned_ref, snapshot_sha],
+                deadline=deadline,
+            )
+        if bundle is not None:
+            with self._request_bundle_cache_lock:
+                self._request_bundle_cache[cache_key] = bundle
+        return bundle
+
     def _lease_key(self, record: Mapping[str, Any]) -> tuple[str, str]:
         return (str(record["run_directory"]), str(record["lease_token"]))
+
+    @staticmethod
+    def _project_seats_in_use(records: Any, repo: str) -> int | None:
+        if not isinstance(records, list):
+            return None
+        return sum(
+            1 for record in records
+            if isinstance(record, Mapping)
+            and record.get("repo") == repo
+            and record.get("state") != "released"
+            and isinstance(record.get("token_index"), int)
+            and not isinstance(record.get("token_index"), bool)
+            and record["token_index"] >= 0
+        )
+
+    @staticmethod
+    def _disk_floor_skip_cause(box: BoxConfig, health: Mapping[str, Any]) -> str | None:
+        floor = box.min_free_gib
+        if floor is None:
+            return None
+        free_gib = health.get("free_disk_gib")
+        if (isinstance(free_gib, bool) or not isinstance(free_gib, (int, float))
+                or not math.isfinite(free_gib) or free_gib < 0):
+            return "disk-space-unknown"
+        if free_gib < floor:
+            return f"below-disk-floor (free={free_gib:.1f} GiB, floor={floor:g} GiB)"
+        return None
 
     @staticmethod
     def _normalize_hostname(value: str) -> str:
         normalized = value.strip().lower()
         return normalized[:-6] if normalized.endswith(".local") else normalized
 
-    def choose_box(
+    def _eligible_box_names(
+        self, box_set: Sequence[str] | None = None,
+    ) -> set[str]:
+        eligible = set(self.nodes) - set(getattr(self.config, "deny_boxes", ()))
+        if box_set is not None:
+            eligible.intersection_update(box_set)
+        return {
+            name for name in eligible
+            if self.nodes[name].box.max_concurrent_seats > 0
+        }
+
+    def _choose_box_local_r2(
         self, requested: str | None = None, *, excluding: Sequence[str] = (),
         deadline: float | None = None, _with_host: bool = False,
+        _require_project_seat: bool = False,
     ) -> str | BoxPlacement:
         ranked: list[tuple[int, float, int, int, str, str, str]] = []
         excluded = set(excluding)
         names = ([requested] if requested is not None and requested not in excluded
                  else [] if requested is not None else
                  [name for name in sorted(self.nodes) if name not in excluded])
-        measured_boxes: list[tuple[str, float, int, str, str | None]] = []
+        measured_boxes: list[tuple[str, float, int, bool, str, str | None]] = []
         skip_causes: dict[str, str] = {}
+        box_reasons: dict[str, str] = {}
+        reached_boxes: set[str] = set()
+        saturated_boxes: set[str] = set()
+        cpu_unknown_boxes: set[str] = set()
+        transient_probe_boxes: set[str] = set()
+        disk_unavailable_boxes: set[str] = set()
+        resource_floor_boxes: set[str] = set()
+        cordoned_boxes: set[str] = set()
         if deadline is None:
-            deadline = time.monotonic() + self.config.admission.max_wait_seconds
+            deadline = time.monotonic() + self.config.runner.timeout_seconds
         eligible: list[str] = []
         for name in names:
             node = self.nodes.get(name)
@@ -2926,22 +4572,55 @@ class RemoteRunner:
                         for path in node.box.required_paths
                     ]
                 except RemoteCIError as exc:
+                    box_reasons[name] = "unhealthy"
                     skip_causes[name] = f"probe-error ({exc})"
 
-        def record_health(name: str, health: Any) -> None:
+        def record_health(name: str, health: Any, leases: Any) -> None:
             if not isinstance(health, Mapping):
+                reached_boxes.add(name)
+                box_reasons[name] = "unhealthy"
                 skip_causes[name] = "bad-load (malformed health response)"
+                return
+            if _health_is_cordoned(health):
+                reached_boxes.add(name)
+                box_reasons[name] = "cordoned"
+                cordoned_boxes.add(name)
+                skip_causes[name] = "cordoned"
                 return
             if health.get("status") == "unknown":
                 reason = health.get("reason")
                 detail = reason if isinstance(reason, str) and reason else "reason unavailable"
+                if reason == "admission-lock-timeout":
+                    reached_boxes.add(name)
+                    box_reasons[name] = "busy"
+                    saturated_boxes.add(name)
+                    skip_causes[name] = f"saturated ({detail})"
+                    return
                 skip_causes[name] = f"health-unknown ({detail})"
+                return
+            reached_boxes.add(name)
+            box_reasons[name] = "unhealthy"
+            if health.get("status") == "unhealthy":
+                reason = health.get("reason")
+                detail = reason if isinstance(reason, str) and reason else "reason unavailable"
+                skip_causes[name] = f"unhealthy ({detail})"
                 return
             missing_paths = health.get("missing_required_paths", [])
             if missing_paths:
                 skip_causes[name] = (
                     "missing-paths (" + ", ".join(str(path) for path in missing_paths) + ")"
                 )
+                return
+            if health.get("admission_busy") is True:
+                box_reasons[name] = "busy"
+                saturated_boxes.add(name)
+                skip_causes[name] = "saturated (admission lock is busy)"
+                return
+            if (health.get("resource_floor_refuses") is True
+                    or health.get("reason") == "resource-floor"):
+                box_reasons[name] = "busy"
+                resource_floor_boxes.add(name)
+                skip_causes[name] = "resource-floor"
                 return
             measured = health.get("load", {})
             if not isinstance(measured, Mapping):
@@ -2964,20 +4643,32 @@ class RemoteRunner:
                     f"hostname-mismatch (expected={expected}, measured={hostname})"
                 )
                 return
-            if _with_host:
-                try:
-                    peer_address = ipaddress.ip_address(peer_address).compressed
-                except (TypeError, ValueError):
+            if (_with_host or Path(node.box.remote_exec[0]).name == "ssh"):
+                peer_address = _health_peer_address(health)
+                if peer_address is None:
                     skip_causes[name] = "bad-load (missing or invalid SSH peer address)"
                     return
+            if busy is None or load is None:
+                box_reasons[name] = "busy"
+                saturated_boxes.add(name)
+                skip_causes[name] = "saturated (CPU sample is unknown)"
+                return
             if (isinstance(load, bool) or not isinstance(load, (int, float))
                     or isinstance(busy, bool) or not isinstance(busy, (int, float))
                     or not math.isfinite(load) or not math.isfinite(busy)
                     or not 0 <= busy <= 1):
                 skip_causes[name] = f"bad-load (load1={load!r}, busy={busy!r})"
                 return
+            disk_cause = self._disk_floor_skip_cause(node.box, health)
+            if disk_cause is not None:
+                box_reasons[name] = "busy"
+                disk_unavailable_boxes.add(name)
+                skip_causes[name] = disk_cause
+                return
             if (float(load) >= SATURATION_LOAD_FACTOR * node.box.p_cores
                     and float(busy) >= SATURATION_BUSY_FRACTION):
+                box_reasons[name] = "busy"
+                saturated_boxes.add(name)
                 skip_causes[name] = f"saturated (load1={float(load):g}, busy={float(busy):.3f})"
                 return
             score = max(
@@ -2987,32 +4678,73 @@ class RemoteRunner:
             free = tokens.get("free", 0) if isinstance(tokens, Mapping) else 0
             if isinstance(free, bool) or not isinstance(free, int):
                 free = 0
-            measured_boxes.append((name, score, free, hostname, peer_address))
+            project_seats_in_use = self._project_seats_in_use(leases, self.config.repo)
+            measured_boxes.append((
+                name, score, free,
+                project_seats_in_use is not None
+                and project_seats_in_use < node.box.max_concurrent_seats,
+                hostname, peer_address,
+            ))
 
-        def probe_health(name: str, required_paths: list[str]) -> Any:
-            transient_signatures = (
-                "connection reset by peer",
-                "read from remote host",
-                "connection closed by remote host",
-                "closed by remote host",
-                "connection timed out",
-                "port 22 timed out",
-                "operation timed out",
-                "connection refused",
-                "broken pipe",
-            )
+        def probe_health(name: str, required_paths: list[str]) -> tuple[Any, Any]:
+            def transport_timeout() -> float:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RemoteTransportTimeoutError(
+                        "placement deadline expired before Studio health probe",
+                    )
+                return min(REMOTE_HEALTH_PROBE_TIMEOUT_SECONDS, remaining)
+
             for attempt in range(3):
                 try:
-                    return self.nodes[name].call(
+                    node = self.nodes[name]
+                    health = node.call(
                         "health",
-                        _transport_timeout=REMOTE_HEALTH_PROBE_TIMEOUT_SECONDS,
+                        _transport_timeout=transport_timeout(),
                         required_paths=required_paths,
                     )
+                    if (isinstance(health, Mapping)
+                            and health.get("status") == "unknown"
+                            and health.get("reason") == "admission-lock-timeout"):
+                        return health, None
+                    if (isinstance(health, Mapping)
+                            and health.get("admission_busy") is True
+                            and Path(node.box.remote_exec[0]).name != "ssh"):
+                        return health, None
+                    if (isinstance(health, Mapping)
+                            and Path(node.box.remote_exec[0]).name == "ssh"):
+                        # Placement returns this address for the run transport.
+                        # Probe health again through that exact pinned SSH path
+                        # so a route that cannot run is never admitted as healthy.
+                        peer_address = _health_peer_address(health)
+                        if peer_address is None:
+                            return health, None
+                        node = node.with_pinned_host(peer_address)
+                        health = node.call(
+                            "health",
+                            _transport_timeout=transport_timeout(),
+                            required_paths=required_paths,
+                        )
+                        if (isinstance(health, Mapping)
+                                and health.get("status") == "unknown"
+                                and health.get("reason") == "admission-lock-timeout"):
+                            return health, None
+                        if (isinstance(health, Mapping)
+                                and health.get("admission_busy") is True):
+                            return health, None
+                        if _health_peer_address(health) is None:
+                            return health, None
+                    try:
+                        leases = node.call(
+                            "list", repo=self.config.repo, active_only=True,
+                            _transport_timeout=transport_timeout(),
+                        )
+                    except Exception:
+                        # Unknown project occupancy is not treated as a free seat.
+                        leases = None
+                    return health, leases
                 except RemoteTransportError as exc:
-                    message = str(exc).lower()
-                    if attempt == 2 or not any(
-                        signature in message for signature in transient_signatures
-                    ):
+                    if attempt == 2 or not _is_transient_health_probe_error(exc):
                         raise
                     backoff = min(max(self.config.poll_seconds, 0.05), 0.25)
                     if (time.monotonic() + backoff
@@ -3033,35 +4765,513 @@ class RemoteRunner:
                 for future in concurrent.futures.as_completed(futures):
                     name = futures[future]
                     try:
-                        health = future.result()
+                        health, leases = future.result()
                     except RemoteTransportTimeoutError as exc:
                         skip_causes[name] = f"timeout ({exc})"
                     except RemoteCIError as exc:
-                        skip_causes[name] = f"probe-error ({exc})"
+                        if _is_unknown_cpu_probe_error(exc):
+                            reached_boxes.add(name)
+                            cpu_unknown_boxes.add(name)
+                            skip_causes[name] = f"health-unknown (CPU sample: {exc})"
+                        elif (_is_transient_health_probe_error(exc)
+                              and "connection refused" not in str(exc).lower()):
+                            reached_boxes.add(name)
+                            transient_probe_boxes.add(name)
+                            skip_causes[name] = f"health-unknown (transient probe: {exc})"
+                        else:
+                            box_reasons[name] = "unhealthy"
+                            skip_causes[name] = f"probe-error ({exc})"
                     else:
-                        record_health(name, health)
+                        record_health(name, health, leases)
         if not measured_boxes:
             details = "; ".join(
                 f"{name}: {skip_causes.get(name, 'no eligible health result')}"
                 for name in names
             )
-            if any(cause.startswith((
-                    "probe-error", "timeout", "probe-not-started", "health-unknown"))
+            if any(cause.startswith(("timeout", "probe-not-started", "health-unknown"))
                    for cause in skip_causes.values()):
                 raise HealthProbeUnknown(
                     "could not probe Studio health; placement is unknown"
                     + (f"; {details}" if details else "; no boxes to probe")
+                )
+            if reached_boxes:
+                unhealthy_boxes = {
+                    name for name in reached_boxes
+                    if (getattr(self.config, "admission_mode", None) != "box"
+                        and skip_causes.get(name, "").startswith("unhealthy ("))
+                }
+                temporary_unavailable = (
+                    saturated_boxes | cordoned_boxes | disk_unavailable_boxes
+                    | resource_floor_boxes | cpu_unknown_boxes | transient_probe_boxes
+                    | unhealthy_boxes
+                )
+                if reached_boxes <= temporary_unavailable:
+                    reasons = [reason for present, reason in (
+                        (bool(reached_boxes & saturated_boxes), "saturated"),
+                        (bool(unhealthy_boxes), "unhealthy"),
+                        (bool(reached_boxes & cpu_unknown_boxes), "CPU sample unknown"),
+                        (bool(reached_boxes & transient_probe_boxes), "health probe unavailable"),
+                        (bool(reached_boxes & cordoned_boxes), "cordoned"),
+                        (bool(reached_boxes & disk_unavailable_boxes), "below configured disk floor"),
+                        (bool(reached_boxes & resource_floor_boxes), "resource floor"),
+                    ) if present]
+                    error = NoCapacityAvailable(
+                        "studios " + " or ".join(reasons)
+                        + (f"; {details}" if details else "")
+                    )
+                    error.box_reasons = box_reasons.copy()
+                    if unhealthy_boxes:
+                        error.retryable_unhealthy_boxes = frozenset(unhealthy_boxes)
+                    raise error
+                raise NoHealthyBox(
+                    "no healthy Studio" + (f"; {details}" if details else "; no boxes to probe")
                 )
             raise NoHealthyBox(
                 "no healthy Studio" + (f"; {details}" if details else "; no boxes to probe")
             )
         with self._placement_lock:
             cursor = self._placement_cursor % max(1, len(names))
-            for name, score, free, hostname, peer_address in measured_boxes:
+            project_seat_candidates = [
+                row for row in measured_boxes if row[3]
+            ]
+            if _require_project_seat and not project_seat_candidates:
+                raise NoCapacityAvailable(
+                    f"no free project seat on box {requested!r}"
+                )
+            candidates = project_seat_candidates or measured_boxes
+            for name, score, free, _has_project_seat, hostname, peer_address in candidates:
                 position = names.index(name)
                 rotation = (position - cursor) % max(1, len(names))
-                ranked.append((0 if free > 0 else 1, score, -free, rotation,
-                               name, hostname, peer_address))
+                if project_seat_candidates:
+                    ranked.append((0, score, 0, rotation, name, hostname, peer_address))
+                else:
+                    ranked.append((0 if free > 0 else 1, score, -free, rotation,
+                                   name, hostname, peer_address))
+            selected = min(ranked)
+            if requested is None:
+                self._placement_cursor = (names.index(selected[4]) + 1) % len(names)
+            if _with_host:
+                assert selected[6] is not None
+                return BoxPlacement(selected[4], selected[5], selected[6])
+            return selected[4]
+    def choose_box(
+        self, requested: str | None = None, *, excluding: Sequence[str] = (),
+        deadline: float | None = None, _with_host: bool = False,
+        _require_project_seat: bool = False, box_set: Sequence[str] | None = None,
+    ) -> str | BoxPlacement:
+        if deadline is None:
+            deadline = time.monotonic() + self.config.runner.timeout_seconds
+        drain_boxes = _drain_unavailable_boxes(self.config)
+        denied_boxes = set(getattr(self.config, "deny_boxes", ()))
+        configured_boxes = set(self.nodes)
+        eligible_boxes = self._eligible_box_names(box_set)
+        if not eligible_boxes:
+            if box_set is not None:
+                raise NoHealthyBox(
+                    "requested box set has no eligible boxes in the daemon pool "
+                    "after deny_boxes and seat limits"
+                )
+            raise NoHealthyBox(
+                "no configured Studio is eligible after deny_boxes and seat limits"
+            )
+        if requested is not None and requested not in eligible_boxes:
+            raise NoCapacityAvailable(
+                f"box {requested!r} is outside the request's eligible box set"
+            )
+        excluded = (
+            set(excluding) | drain_boxes | denied_boxes
+            | (configured_boxes - eligible_boxes)
+        )
+        if requested is not None and requested in drain_boxes:
+            raise NoCapacityAvailable(
+                f"box {requested} is unavailable while a project drain is held"
+            )
+        if requested is None and drain_boxes and not (set(self.nodes) - excluded):
+            raise NoCapacityAvailable("all Studio placement is held by a project drain")
+        chooser = (self._choose_box_local_r2
+                   if getattr(self.config, "fallback", "local") != "queue"
+                   else self._choose_box_queue)
+        try:
+            return chooser(
+                requested, excluding=tuple(sorted(excluded)),
+                deadline=deadline, _with_host=_with_host,
+                _require_project_seat=_require_project_seat,
+            )
+        except NoCapacityAvailable as exc:
+            per_box_reasons = getattr(exc, "box_reasons", {})
+            blocking_admission = getattr(self.config, "admission_mode", None) != "box"
+            retryable_unhealthy = (
+                frozenset(getattr(exc, "retryable_unhealthy_boxes", ()))
+                if blocking_admission else frozenset()
+            )
+            if box_set is not None and all(
+                (
+                    "unconfigured" if name not in configured_boxes
+                    else "denied" if name in denied_boxes
+                    else "unconfigured" if self.nodes[name].box.max_concurrent_seats <= 0
+                    else "unavailable" if name in drain_boxes or name in excluding
+                    else per_box_reasons.get(name, "unknown")
+                ) in {"cordoned", "denied", "unconfigured", "unhealthy"}
+                and name not in retryable_unhealthy
+                for name in box_set
+            ):
+                raise NoHealthyBox(
+                    f"requested box set has no uncordoned eligible box: {exc}"
+                ) from exc
+            raise
+        except HealthProbeUnknown as exc:
+            if getattr(self.config, "admission_mode", None) == "box":
+                raise
+            placement_names = (
+                {requested} if requested is not None
+                else set(box_set) if box_set is not None
+                else configured_boxes
+            )
+            denied_box_names = frozenset(placement_names & denied_boxes)
+            if denied_box_names:
+                error = HealthProbeUnknown(
+                    f"{exc}; " + "; ".join(
+                        f"{name}: denied" for name in sorted(denied_box_names)
+                    )
+                )
+                error.denied_box_names = denied_box_names
+                raise error from exc
+            raise
+
+    def _choose_box_queue(
+        self, requested: str | None = None, *, excluding: Sequence[str] = (),
+        deadline: float | None = None, _with_host: bool = False,
+        _require_project_seat: bool = False,
+    ) -> str | BoxPlacement:
+        ranked: list[tuple[int, float, int, int, str, str, str]] = []
+        excluded = set(excluding)
+        names = ([requested] if requested is not None and requested not in excluded
+                 else [] if requested is not None else
+                 [name for name in sorted(self.nodes) if name not in excluded])
+        measured_boxes: list[tuple[str, float, int, bool, str, str | None]] = []
+        skip_causes: dict[str, str] = {}
+        box_reasons: dict[str, str] = {}
+        reached_boxes: set[str] = set()
+        saturated_boxes: set[str] = set()
+        capacity_unavailable_boxes: set[str] = set()
+        cpu_unknown_boxes: set[str] = set()
+        transient_probe_boxes: set[str] = set()
+        disk_unavailable_boxes: set[str] = set()
+        resource_floor_boxes: set[str] = set()
+        cordoned_boxes: set[str] = set()
+        # Invariant: a reached box that is only saturated or out of tokens is temporarily
+        # unavailable, never excluded or added to tried, and may be re-pinned; only hard
+        # failures (unhealthy, hostname mismatch, missing paths, bad load) exclude a box.
+        # Wait while any reached box is temporarily unavailable and the admission deadline
+        # remains; after any saturation seen, deadline expiry means studios-saturated.
+        if deadline is None:
+            deadline = time.monotonic() + self.config.runner.timeout_seconds
+        eligible: list[str] = []
+        for name in names:
+            node = self.nodes.get(name)
+            if node is None:
+                skip_causes[name] = "not-configured"
+            elif node.box.max_concurrent_seats <= 0:
+                skip_causes[name] = "no-seats-configured"
+            else:
+                eligible.append(name)
+
+        probe_inputs: dict[str, list[str]] = {}
+        if time.monotonic() >= deadline:
+            for name in eligible:
+                skip_causes[name] = "probe-not-started (placement deadline expired)"
+        else:
+            for name in eligible:
+                node = self.nodes[name]
+                try:
+                    probe_inputs[name] = [
+                        _expand_profile_value(
+                            path, node.box.env, f"boxes.{name}.required_paths",
+                        )
+                        for path in node.box.required_paths
+                    ]
+                except RemoteCIError as exc:
+                    box_reasons[name] = "unhealthy"
+                    skip_causes[name] = f"probe-error ({exc})"
+
+        def record_health(name: str, health: Any, leases: Any) -> None:
+            if not isinstance(health, Mapping):
+                reached_boxes.add(name)
+                box_reasons[name] = "unhealthy"
+                skip_causes[name] = "bad-load (malformed health response)"
+                return
+            if _health_is_cordoned(health):
+                reached_boxes.add(name)
+                box_reasons[name] = "cordoned"
+                cordoned_boxes.add(name)
+                skip_causes[name] = "cordoned"
+                return
+            if health.get("status") == "unknown":
+                reason = health.get("reason")
+                detail = reason if isinstance(reason, str) and reason else "reason unavailable"
+                if reason == "admission-lock-timeout":
+                    reached_boxes.add(name)
+                    box_reasons[name] = "busy"
+                    saturated_boxes.add(name)
+                    skip_causes[name] = f"saturated ({detail})"
+                    return
+                skip_causes[name] = f"health-unknown ({detail})"
+                return
+            reached_boxes.add(name)
+            box_reasons[name] = "unhealthy"
+            if health.get("status") == "unhealthy":
+                reason = health.get("reason")
+                detail = reason if isinstance(reason, str) and reason else "reason unavailable"
+                skip_causes[name] = f"unhealthy ({detail})"
+                return
+            missing_paths = health.get("missing_required_paths", [])
+            if missing_paths:
+                skip_causes[name] = (
+                    "missing-paths (" + ", ".join(str(path) for path in missing_paths) + ")"
+                )
+                return
+            if health.get("admission_busy") is True:
+                box_reasons[name] = "busy"
+                saturated_boxes.add(name)
+                skip_causes[name] = "saturated (admission lock is busy)"
+                return
+            if (health.get("resource_floor_refuses") is True
+                    or health.get("reason") == "resource-floor"):
+                box_reasons[name] = "busy"
+                resource_floor_boxes.add(name)
+                skip_causes[name] = "resource-floor"
+                return
+            measured = health.get("load", {})
+            if not isinstance(measured, Mapping):
+                skip_causes[name] = "bad-load (missing load sample)"
+                return
+            hostname = measured.get("hostname")
+            peer_address = health.get("peer_address")
+            busy = measured.get("cpu_busy_fraction")
+            load = measured.get("load1")
+            tokens = health.get("tokens", {})
+            if (not isinstance(hostname, str) or not hostname.strip()
+                    or any(character.isspace() or ord(character) < 32
+                           for character in hostname)):
+                skip_causes[name] = "bad-load (missing measured hostname)"
+                return
+            node = self.nodes[name]
+            expected = node.box.expected_hostname
+            if self._normalize_hostname(hostname) != self._normalize_hostname(expected):
+                skip_causes[name] = (
+                    f"hostname-mismatch (expected={expected}, measured={hostname})"
+                )
+                return
+            if (_with_host or Path(node.box.remote_exec[0]).name == "ssh"):
+                peer_address = _health_peer_address(health)
+                if peer_address is None:
+                    skip_causes[name] = "bad-load (missing or invalid SSH peer address)"
+                    return
+            if busy is None or load is None:
+                box_reasons[name] = "busy"
+                saturated_boxes.add(name)
+                skip_causes[name] = "saturated (CPU sample is unknown)"
+                return
+            if (isinstance(load, bool) or not isinstance(load, (int, float))
+                    or isinstance(busy, bool) or not isinstance(busy, (int, float))
+                    or not math.isfinite(load) or not math.isfinite(busy)
+                    or not 0 <= busy <= 1):
+                skip_causes[name] = f"bad-load (load1={load!r}, busy={busy!r})"
+                return
+            disk_cause = self._disk_floor_skip_cause(node.box, health)
+            if disk_cause is not None:
+                box_reasons[name] = "busy"
+                disk_unavailable_boxes.add(name)
+                skip_causes[name] = disk_cause
+                return
+            if (float(load) >= SATURATION_LOAD_FACTOR * node.box.p_cores
+                    and float(busy) >= SATURATION_BUSY_FRACTION):
+                box_reasons[name] = "busy"
+                saturated_boxes.add(name)
+                skip_causes[name] = f"saturated (load1={float(load):g}, busy={float(busy):.3f})"
+                return
+            score = max(
+                float(load) / (SATURATION_LOAD_FACTOR * node.box.p_cores),
+                float(busy),
+            )
+            free = tokens.get("free", 0) if isinstance(tokens, Mapping) else 0
+            if isinstance(free, bool) or not isinstance(free, int):
+                free = 0
+            if free <= 0 and self.config.fallback == "queue":
+                box_reasons[name] = "busy"
+                capacity_unavailable_boxes.add(name)
+                skip_causes[name] = "no-free-tokens"
+                return
+            project_seats_in_use = self._project_seats_in_use(leases, self.config.repo)
+            measured_boxes.append((
+                name, score, free,
+                project_seats_in_use is not None
+                and project_seats_in_use < node.box.max_concurrent_seats,
+                hostname, peer_address,
+            ))
+
+        def probe_health(name: str, required_paths: list[str]) -> tuple[Any, Any]:
+            def transport_timeout() -> float:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RemoteTransportTimeoutError(
+                        "placement deadline expired before Studio health probe",
+                    )
+                return min(REMOTE_HEALTH_PROBE_TIMEOUT_SECONDS, remaining)
+
+            for attempt in range(3):
+                try:
+                    node = self.nodes[name]
+                    health = node.call(
+                        "health",
+                        _transport_timeout=transport_timeout(),
+                        required_paths=required_paths,
+                    )
+                    if (isinstance(health, Mapping)
+                            and health.get("status") == "unknown"
+                            and health.get("reason") == "admission-lock-timeout"):
+                        return health, None
+                    if (isinstance(health, Mapping)
+                            and health.get("admission_busy") is True
+                            and Path(node.box.remote_exec[0]).name != "ssh"):
+                        return health, None
+                    if (isinstance(health, Mapping)
+                            and Path(node.box.remote_exec[0]).name == "ssh"):
+                        peer_address = _health_peer_address(health)
+                        if peer_address is None:
+                            return health, None
+                        node = node.with_pinned_host(peer_address)
+                        health = node.call(
+                            "health",
+                            _transport_timeout=transport_timeout(),
+                            required_paths=required_paths,
+                        )
+                        if (isinstance(health, Mapping)
+                                and health.get("status") == "unknown"
+                                and health.get("reason") == "admission-lock-timeout"):
+                            return health, None
+                        if (isinstance(health, Mapping)
+                                and health.get("admission_busy") is True):
+                            return health, None
+                        if _health_peer_address(health) is None:
+                            return health, None
+                    try:
+                        leases = node.call(
+                            "list", repo=self.config.repo, active_only=True,
+                            _transport_timeout=transport_timeout(),
+                        )
+                    except Exception:
+                        # Unknown project occupancy is not treated as a free seat.
+                        leases = None
+                    return health, leases
+                except RemoteTransportError as exc:
+                    if attempt == 2 or not _is_transient_health_probe_error(exc):
+                        raise
+                    backoff = min(max(self.config.poll_seconds, 0.05), 0.25)
+                    if (time.monotonic() + backoff
+                            + REMOTE_HEALTH_PROBE_TIMEOUT_SECONDS >= deadline):
+                        raise
+                    self.sleeper(backoff)
+
+        if probe_inputs:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=len(probe_inputs), thread_name_prefix="remote-ci-health",
+            ) as probes:
+                futures = {
+                    probes.submit(
+                        probe_health, name, required_paths,
+                    ): name
+                    for name, required_paths in probe_inputs.items()
+                }
+                for future in concurrent.futures.as_completed(futures):
+                    name = futures[future]
+                    try:
+                        health, leases = future.result()
+                    except RemoteTransportTimeoutError as exc:
+                        skip_causes[name] = f"timeout ({exc})"
+                    except RemoteCIError as exc:
+                        if _is_unknown_cpu_probe_error(exc):
+                            reached_boxes.add(name)
+                            cpu_unknown_boxes.add(name)
+                            skip_causes[name] = f"health-unknown (CPU sample: {exc})"
+                        elif (_is_transient_health_probe_error(exc)
+                              and "connection refused" not in str(exc).lower()):
+                            reached_boxes.add(name)
+                            transient_probe_boxes.add(name)
+                            skip_causes[name] = f"health-unknown (transient probe: {exc})"
+                        else:
+                            box_reasons[name] = "unhealthy"
+                            skip_causes[name] = f"probe-error ({exc})"
+                    else:
+                        record_health(name, health, leases)
+        if not measured_boxes:
+            details = "; ".join(
+                f"{name}: {skip_causes.get(name, 'no eligible health result')}"
+                for name in names
+            )
+            if any(cause.startswith(("timeout", "probe-not-started", "health-unknown"))
+                   for cause in skip_causes.values()):
+                raise HealthProbeUnknown(
+                    "could not probe Studio health; placement is unknown"
+                    + (f"; {details}" if details else "; no boxes to probe")
+                )
+            if reached_boxes:
+                unhealthy_boxes = {
+                    name for name in reached_boxes
+                    if (getattr(self.config, "admission_mode", None) != "box"
+                        and skip_causes.get(name, "").startswith("unhealthy ("))
+                }
+                if (self.config.fallback == "queue"
+                        and reached_boxes & (saturated_boxes | capacity_unavailable_boxes
+                                              | cordoned_boxes | disk_unavailable_boxes
+                                              | resource_floor_boxes | cpu_unknown_boxes
+                                              | transient_probe_boxes | unhealthy_boxes)):
+                    reasons = [reason for present, reason in (
+                        (bool(reached_boxes & saturated_boxes), "saturated"),
+                        (bool(unhealthy_boxes), "unhealthy"),
+                        (bool(reached_boxes & cpu_unknown_boxes), "CPU sample unknown"),
+                        (bool(reached_boxes & transient_probe_boxes), "health probe unavailable"),
+                        (bool(reached_boxes & cordoned_boxes), "cordoned"),
+                        (bool(reached_boxes & capacity_unavailable_boxes), "out of tokens"),
+                        (bool(reached_boxes & disk_unavailable_boxes), "below configured disk floor"),
+                        (bool(reached_boxes & resource_floor_boxes), "resource floor"),
+                    ) if present]
+                    if not (saturated_boxes or cordoned_boxes or disk_unavailable_boxes
+                            or resource_floor_boxes or cpu_unknown_boxes
+                            or transient_probe_boxes or unhealthy_boxes):
+                        reasons = ["out of tokens"]
+                    error = NoCapacityAvailable(
+                        "studios " + " or ".join(reasons)
+                        + (f"; {details}" if details else "")
+                    )
+                    error.box_reasons = box_reasons.copy()
+                    if unhealthy_boxes:
+                        error.retryable_unhealthy_boxes = frozenset(unhealthy_boxes)
+                    raise error
+                raise NoHealthyBox(
+                    "no healthy Studio" + (f"; {details}" if details else "; no boxes to probe")
+                )
+            raise NoHealthyBox(
+                "no healthy Studio" + (f"; {details}" if details else "; no boxes to probe")
+            )
+        with self._placement_lock:
+            cursor = self._placement_cursor % max(1, len(names))
+            project_seat_candidates = [
+                row for row in measured_boxes if row[3]
+            ]
+            if _require_project_seat and not project_seat_candidates:
+                raise NoCapacityAvailable(
+                    f"no free project seat on box {requested!r}"
+                )
+            candidates = project_seat_candidates or measured_boxes
+            for name, score, free, _has_project_seat, hostname, peer_address in candidates:
+                position = names.index(name)
+                rotation = (position - cursor) % max(1, len(names))
+                if project_seat_candidates:
+                    ranked.append((0, score, 0, rotation, name, hostname, peer_address))
+                else:
+                    ranked.append((0 if free > 0 else 1, score, -free, rotation,
+                                   name, hostname, peer_address))
             selected = min(ranked)
             if requested is None:
                 self._placement_cursor = (names.index(selected[4]) + 1) % len(names)
@@ -3073,6 +5283,19 @@ class RemoteRunner:
     def _node_for_lease(
         self, node: RemoteNode, record: Mapping[str, Any],
     ) -> RemoteNode:
+        box_name = record.get("box", node.box.name)
+        if not isinstance(box_name, str) or not box_name:
+            raise AmbiguousRemoteError("remote lease has no configured box name")
+        configured_node = self.nodes.get(box_name)
+        if configured_node is None:
+            raise AmbiguousRemoteError(
+                f"remote lease names unknown configured box {box_name!r}"
+            )
+        if node.box.name != box_name:
+            raise AmbiguousRemoteError(
+                f"remote lease box {box_name!r} differs from configured box "
+                f"{node.box.name!r}"
+            )
         identity = record.get("remote_run")
         if identity is not None and not isinstance(identity, Mapping):
             raise AmbiguousRemoteError("remote lease has an invalid run identity")
@@ -3080,11 +5303,11 @@ class RemoteRunner:
         if not isinstance(hostname, str) or not hostname.strip():
             raise AmbiguousRemoteError("remote lease has no measured node hostname")
         if self._normalize_hostname(hostname) != self._normalize_hostname(
-            node.box.expected_hostname,
+            configured_node.box.expected_hostname,
         ):
             raise AmbiguousRemoteError(
                 f"remote lease host {hostname!r} differs from configured box "
-                f"{node.box.expected_hostname!r}"
+                f"{configured_node.box.expected_hostname!r}"
             )
         address = record.get("destination_address")
         if not isinstance(address, str) or not address:
@@ -3101,17 +5324,20 @@ class RemoteRunner:
                     "remote run address differs from its persisted lease address"
                 )
         try:
-            normalized_address = ipaddress.ip_address(address).compressed
+            ipaddress.ip_address(address)
         except ValueError as exc:
             raise AmbiguousRemoteError(
                 f"remote lease peer address {address!r} is invalid"
             ) from exc
-        if node.pinned_host is not None and normalized_address != node.pinned_host:
-            raise AmbiguousRemoteError(
-                f"remote lease address {address!r} differs from pinned peer "
-                f"{node.pinned_host!r}"
-            )
-        return node.with_pinned_host(normalized_address)
+        return configured_node
+
+    def _fresh_pinned_node(
+        self, node: RemoteNode, record: Mapping[str, Any],
+    ) -> RemoteNode:
+        configured_node = self._node_for_lease(node, record)
+        if Path(configured_node.box.remote_exec[0]).name != "ssh":
+            return configured_node
+        return _verified_control_node(configured_node)
 
     def _owns(self, record: Mapping[str, Any]) -> bool:
         return (
@@ -3132,10 +5358,78 @@ class RemoteRunner:
             return None
         return goalflight_compat.process_identity_matches(pid, token)
 
-    @staticmethod
     def _status(
-        node: "RemoteNode", key: Mapping[str, str], *, phase: str,
-    ) -> Mapping[str, Any]:
+        self, node: "RemoteNode", key: Mapping[str, str], *, phase: str,
+        overall_deadline: float | Callable[[], float] | None = None,
+        phase_deadline: float | Callable[[], float | None] | None = None,
+        disable_multiplexing: bool = False,
+        on_retry: Callable[[], None] | None = None,
+        max_attempts: int | None = None,
+    ) -> Mapping[str, Any] | None:
+        if overall_deadline is not None:
+            def deadline_value(value):
+                return value() if callable(value) else value
+
+            attempts = 0
+            last_error: RemoteCIError | None = None
+            started = time.monotonic()
+            backoff_cap = REMOTE_STATUS_TIMEOUT_SECONDS / 4
+            backoff = min(self.config.poll_seconds, backoff_cap)
+            force_no_multiplexing = disable_multiplexing
+            while True:
+                now = time.monotonic()
+                overall_limit = deadline_value(overall_deadline)
+                overall_remaining = overall_limit - now
+                if overall_remaining <= 0:
+                    detail = repr(last_error) if last_error is not None else "no status RPC attempted"
+                    elapsed = now - started
+                    raise RemoteTransportTimeoutError(
+                        f"{phase} failed: overall result deadline expired after "
+                        f"{elapsed:.3f}s elapsed; attempts={attempts}; last error={detail}"
+                    ) from last_error
+                phase_limit = (
+                    deadline_value(phase_deadline) if force_no_multiplexing else None
+                )
+                phase_remaining = (
+                    phase_limit - now if phase_limit is not None else overall_remaining
+                )
+                if phase_limit is not None and phase_remaining <= 0:
+                    return None
+                remaining = min(overall_remaining, phase_remaining)
+                attempts += 1
+                try:
+                    return node.call(
+                        "status", **key,
+                        _transport_timeout=min(REMOTE_STATUS_TIMEOUT_SECONDS, remaining),
+                        _disable_multiplexing=force_no_multiplexing,
+                    )
+                except (RemoteTransportTimeoutError, RemoteTransportError) as exc:
+                    last_error = exc
+                    force_no_multiplexing = True
+                    if on_retry is not None:
+                        on_retry()
+                    if max_attempts is not None and attempts >= max_attempts:
+                        raise RemoteTransportTimeoutError(
+                            f"{phase} failed after {attempts} attempts "
+                            f"(deadline per attempt={REMOTE_STATUS_TIMEOUT_SECONDS:g}s; "
+                            f"last error={exc!r})"
+                        ) from exc
+                    now = time.monotonic()
+                    overall_remaining = deadline_value(overall_deadline) - now
+                    if overall_remaining <= 0:
+                        continue
+                    phase_limit = deadline_value(phase_deadline)
+                    phase_remaining = (
+                        phase_limit - now if phase_limit is not None else overall_remaining
+                    )
+                    if phase_limit is not None and phase_remaining <= 0:
+                        return None
+                    remaining = min(overall_remaining, phase_remaining)
+                    self.sleeper(min(backoff, remaining))
+                    backoff = min(backoff * 2, backoff_cap)
+                except RemoteCIError as exc:
+                    raise RemoteCIError(f"{phase} failed: {exc}") from exc
+
         for attempt in range(2):
             try:
                 return node.call(
@@ -3145,7 +5439,7 @@ class RemoteRunner:
             except RemoteTransportTimeoutError as exc:
                 if attempt == 1:
                     raise RemoteTransportTimeoutError(
-                        f"{phase} failed: {exc}"
+                        f"{phase} failed after {attempt + 1} attempts (deadline per attempt={REMOTE_STATUS_TIMEOUT_SECONDS:g}s; last error={exc!r})"
                     ) from exc
             except RemoteCIError as exc:
                 raise RemoteCIError(f"{phase} failed: {exc}") from exc
@@ -3166,7 +5460,9 @@ class RemoteRunner:
         fresh = self._status(node, key, phase="forgotten-run status")
         if fresh.get("state") == "released":
             return "finished"
-        if not self._owns(fresh) or self._lease_key(fresh) in self._inflight:
+        if (not self._owns(fresh)
+                or (fresh.get("request_id"), fresh.get("arm")) in self._pending_enqueues
+                or self._lease_key(fresh) in self._inflight):
             return "owned"
         expected = {name: fresh.get(name) for name in
                     ("owner_host", "owner_pid", "owner_start_token", "owner_identity")}
@@ -3195,10 +5491,13 @@ class RemoteRunner:
             timeout = min(timeout, remaining / 2)
             if timeout < REMOTE_TRANSPORT_ALLOWANCE_SECONDS:
                 return
-        for record in node.call("list", _transport_timeout=timeout):
+        for record in node.call(
+                "list", repo=self.config.repo, active_only=True,
+                _transport_timeout=timeout):
             if record.get("state") == "released" or not self._owns(record):
                 continue
-            if self._lease_key(record) in self._inflight:
+            if ((record.get("request_id"), record.get("arm")) in self._pending_enqueues
+                    or self._lease_key(record) in self._inflight):
                 continue
             record_timeout = timeout
             if deadline is not None:
@@ -3209,9 +5508,16 @@ class RemoteRunner:
                     REMOTE_TRANSPORT_ALLOWANCE_SECONDS,
                     min(record_timeout, remaining / 4),
                 )
-            self._release_forgotten(
-                node, record, transport_timeout=record_timeout,
-            )
+            try:
+                self._release_forgotten(
+                    node, record, transport_timeout=record_timeout,
+                )
+            except AmbiguousRemoteError as exc:
+                _LOG.warning(
+                    "Skipping forgotten remote lease %s on box %r: %s",
+                    record.get("lease_id", "<unknown>"),
+                    record.get("box", node.box.name), exc,
+                )
 
     def _cancel_best_effort(
         self, node: "RemoteNode", key: Mapping[str, str] | None,
@@ -3227,7 +5533,9 @@ class RemoteRunner:
         elif request_id is not None:
             try:
                 records = [value for value in node.call(
-                    "list", _transport_timeout=transport_timeout,
+                    "list", repo=self.config.repo,
+                    request_id=request_id, arm=arm,
+                    _transport_timeout=transport_timeout,
                 )
                            if value.get("request_id") == request_id
                            and value.get("arm") == arm]
@@ -3277,33 +5585,25 @@ class RemoteRunner:
                 test_command=self.config.runner.test_command,
             )
             expand_template = True
+        argv = list(_command_with_override(
+            argv, command_override, cwd_relative=spec.cwd_relative,
+            profile_enabled=self.config.profile_enabled,
+            pytest_workers_cap=self.config.runner.pytest_workers_cap,
+        ))
 
         env = _build_command_environment(
             spec.caller_env, self.config.runner.env, node.box.env,
             profile_enabled=self.config.profile_enabled,
         )
+        if command_override and command_override.whole_suite:
+            env[RESULT_ARTIFACT_LIMIT_ENV] = str(
+                _result_artifact_limit_bytes(self.config.runner.env)
+            )
         env.update({"GOALFLIGHT_REMOTE_CI_" + name.upper(): str(value)
                     for name, value in known.items()})
-        environment_recipe = dict(self.config.environment)
-        if "interpreter" in environment_recipe:
-            environment_recipe["interpreter"] = _expand_profile_value(
-                environment_recipe["interpreter"], node.box.env,
-                "environment.interpreter",
-            )
-            environment_recipe["version_probe"] = [
-                _expand_profile_value(value, node.box.env, "environment.version_probe")
-                for value in environment_recipe["version_probe"]
-            ]
-        base_overlays = [
-            {
-                **overlay,
-                "source": _expand_profile_value(
-                    overlay["source"], node.box.env,
-                    f"base_overlays[{index}].source",
-                ),
-            }
-            for index, overlay in enumerate(self.config.base_overlays)
-        ]
+        environment_recipe = _expanded_environment_recipe(self.config, node.box)
+        base_overlays = _expanded_base_overlays(self.config, node.box)
+        seat_sibling_links = _expanded_seat_sibling_links(self.config, node.box)
         receipt_probes = {}
         for name, probe in self.config.receipt_probes.items():
             receipt_probes[name] = {
@@ -3338,6 +5638,8 @@ class RemoteRunner:
             ),
             "GOALFLIGHT_REMOTE_CI_RECEIPT_PROBES_JSON": json.dumps(receipt_probes),
             "GOALFLIGHT_REMOTE_CI_BASE_OVERLAYS_JSON": json.dumps(base_overlays),
+            "GOALFLIGHT_REMOTE_CI_SEAT_SIBLING_LINKS_JSON": json.dumps(
+                seat_sibling_links),
             "GOALFLIGHT_REMOTE_CI_PYTHON_INTERPRETER": node.box.python_interpreter,
             "GOALFLIGHT_REMOTE_CI_CHECKOUT_BASENAME": self.config.checkout_basename,
             "GOALFLIGHT_REMOTE_CI_EXPECTED_HOSTNAME": node.box.expected_hostname or "",
@@ -3349,6 +5651,9 @@ class RemoteRunner:
             "GOALFLIGHT_REMOTE_CI_EMIT_RECEIPT": (
                 "1" if spec.command is not None or self.config.profile_enabled
                 or command_override else "0"
+            ),
+            "GOALFLIGHT_REMOTE_CI_EMIT_REPORT_LOG": (
+                "1" if command_override and command_override.whole_suite else "0"
             ),
             "GOALFLIGHT_REMOTE_CI_QUEUE_WAIT_SECONDS": str(
                 self.config.admission.queue_wait_seconds),
@@ -3363,6 +5668,10 @@ class RemoteRunner:
             "argv": argv,
             "env": env,
             "timeout": self.config.runner.timeout_seconds,
+            "wall_timeout": (
+                command_override.wall_timeout_seconds
+                if command_override is not None else None
+            ),
             "cwd": "",
             "emit_receipt": (
                 spec.command is not None or self.config.profile_enabled
@@ -3374,9 +5683,69 @@ class RemoteRunner:
             command["env_unset"] = list(command_override.env_unset)
         return command
 
+    def _fetch_verified_stream_tail(
+        self, node: RemoteNode, key: Mapping[str, str], name: str,
+        snapshot: Mapping[str, Any] | None,
+    ) -> tuple[str, bool, int]:
+        try:
+            fetched = node.call(
+                "fetch", **key, stream=name, last_kb=256,
+                _transport_timeout=REMOTE_STATUS_TIMEOUT_SECONDS,
+            )
+        except RemoteCIError as exc:
+            if "capture changed after completion" in str(exc):
+                raise ReceiptError(str(exc)) from exc
+            raise
+        if (not isinstance(fetched, Mapping) or fetched.get("status") != "ok"
+                or fetched.get("compression") != "gzip"):
+            raise ReceiptError(f"node could not fetch the {name} stream")
+        encoded = fetched.get("body_gzip_base64")
+        if not isinstance(encoded, str):
+            raise ReceiptError(f"node returned an invalid {name} stream body")
+        try:
+            body = gzip.decompress(base64.b64decode(encoded))
+        except (OSError, EOFError, ValueError, zlib.error) as exc:
+            raise ReceiptError(f"node returned an invalid {name} stream body: {exc}") from exc
+        if (len(body) != fetched.get("size_bytes")
+                or hashlib.sha256(body).hexdigest() != fetched.get("sha256")):
+            raise ReceiptError(f"node {name} stream digest did not verify")
+        snapshot_size = snapshot.get("size_bytes") if isinstance(snapshot, Mapping) else None
+        tail = snapshot.get("tail") if isinstance(snapshot, Mapping) else None
+        encoded_tail = tail.get("bytes_base64") if isinstance(tail, Mapping) else None
+        try:
+            snapshot_tail = (
+                base64.b64decode(encoded_tail, validate=True)
+                if isinstance(encoded_tail, str) else None
+            )
+        except ValueError as exc:
+            raise ReceiptError(
+                f"capture changed after completion: invalid {name} snapshot tail"
+            ) from exc
+        fetched_stream_size = fetched.get("stream_size_bytes")
+        if (isinstance(snapshot_size, bool) or not isinstance(snapshot_size, int)
+                or snapshot_size < 0
+                or isinstance(fetched_stream_size, bool)
+                or not isinstance(fetched_stream_size, int)
+                or fetched_stream_size != snapshot_size
+                or snapshot_tail is None
+                or (snapshot_size > 0 and not snapshot_tail)
+                or len(snapshot_tail) > snapshot_size
+                or len(body) < len(snapshot_tail)
+                or (body[-len(snapshot_tail):] if snapshot_tail else b"") != snapshot_tail):
+            raise ReceiptError(f"capture changed after completion: {name} stream differs from status")
+        omitted_bytes = fetched.get("omitted_bytes", 0)
+        if isinstance(omitted_bytes, bool) or not isinstance(omitted_bytes, int):
+            omitted_bytes = 0
+        return (
+            body.decode("utf-8", errors="replace"),
+            fetched.get("truncated") is True,
+            omitted_bytes,
+        )
+
     def _resident_terminal_outcome(
         self, spec: ArmSpec, node: RemoteNode, key: Mapping[str, str],
-        record: Mapping[str, Any],
+        record: Mapping[str, Any], *,
+        collection_retry_started_at: float | None = None,
     ) -> ArmOutcome | None:
         completed = record.get("result")
         if not isinstance(completed, Mapping):
@@ -3385,22 +5754,45 @@ class RemoteRunner:
         identity = (RemoteRunIdentity.from_mapping(raw_identity)
                     if isinstance(raw_identity, Mapping) else None)
         kind = completed.get("status")
+        if kind == "MEMORY_LIMIT":
+            return _memory_limit_arm_outcome(spec, record, identity, completed)
         setup_failure_type = completed.get("setup_failure_type")
         if not isinstance(setup_failure_type, str) or not setup_failure_type:
             setup_failure_type = None
         if kind == "capacity-refused":
             return ArmOutcome(spec.arm, "capacity", 75, None, identity,
-                              lease=dict(record), remote_ticket_accepted=True)
+                              lease=dict(record),
+                              error=(str(completed.get("reason"))
+                                     if isinstance(completed.get("reason"), str) else None),
+                              remote_ticket_accepted=True)
+        if kind == "artifact-limit":
+            error = completed.get("error")
+            return ArmOutcome(
+                spec.arm, "artifact-limit", 125, None, identity,
+                error=error if isinstance(error, str) else "remote result artifact exceeded its size cap",
+                lease=dict(record), remote_ticket_accepted=True,
+            )
         if kind == "cancelled":
             return ArmOutcome(spec.arm, "cancelled", int(completed.get("returncode", 130)),
                               None, identity, cancelled=True, lease=dict(record),
                               remote_ticket_accepted=True)
+        if kind == "killed-by-deadline":
+            deadline_error = None
+            deadline_error = (
+                f"killed-by-deadline/{completed.get('deadline_kind') or 'unknown'}: "
+                f"wall={completed.get('wall_seconds')}s "
+                f"cpu={completed.get('cpu_seconds')}s "
+                f"last_progress={completed.get('last_progress')} bytes"
+            )
+            return ArmOutcome(spec.arm, "killed-by-deadline", 124, None, identity,
+                              timed_out=True, cancelled=True, lease=dict(record),
+                              error=deadline_error, remote_ticket_accepted=True)
         if kind == "deadline" or completed.get("timed_out"):
             return ArmOutcome(spec.arm, "timeout", 124, None, identity,
                               timed_out=True, cancelled=True, lease=dict(record),
                               remote_ticket_accepted=(
                                   False if kind == "expired"
-                                  and completed.get("command_started") is False else True
+                                  and completed.get("command_started") is not True else True
                               ))
         command_started = completed.get("command_started") is True
         exit_known = completed.get("exit_known") is True
@@ -3411,37 +5803,104 @@ class RemoteRunner:
                 lease=dict(record), setup_failure_type=setup_failure_type,
                 remote_ticket_accepted=True,
             )
+        returncode = completed.get("returncode")
+        released_exit_known = (
+            record.get("state") == "released" and exit_known
+            and isinstance(returncode, int) and not isinstance(returncode, bool)
+        )
+        released_died_exit_unknown = (
+            record.get("state") == "released" and kind == "died"
+            and command_started and not exit_known
+        )
+        retry_collection = released_exit_known or released_died_exit_unknown
+        retry_started_at = (
+            collection_retry_started_at
+            if isinstance(collection_retry_started_at, (int, float))
+            and not isinstance(collection_retry_started_at, bool)
+            else time.time()
+        )
+        collection_retry_deadline = (
+            time.monotonic() + max(
+                0.0,
+                retry_started_at + RESIDENT_COLLECTION_RETRY_WINDOW_SECONDS - time.time(),
+            )
+            if retry_collection else None
+        )
+
+        def collection_pending(
+            reason: str, *, invalid_receipt: bool = False,
+        ) -> ArmOutcome:
+            prefix = (
+                "receipt-invalid-pending"
+                if released_exit_known and invalid_receipt else
+                "known-exit-pending"
+                if released_exit_known else "exit-unknown, output missing"
+            )
+            collected_returncode = (
+                returncode if isinstance(returncode, int)
+                and not isinstance(returncode, bool) else 2
+            )
+            return ArmOutcome(
+                spec.arm, "collection-pending", collected_returncode, None, identity,
+                error=f"{prefix}: {reason}",
+                lease=dict(record), remote_ticket_accepted=True,
+            )
+
+        if retry_collection:
+            streams = completed.get("streams")
+            unavailable = [
+                name for name in ("stdout", "stderr")
+                if (isinstance(streams, Mapping)
+                    and isinstance(streams.get(name), Mapping)
+                    and streams[name].get("available") is False)
+            ]
+            if unavailable:
+                return collection_pending(
+                    f"remote {' and '.join(unavailable)} stream unavailable",
+                    invalid_receipt=True,
+                )
+        receipt_valid = False
         try:
             output_parts = []
             omitted = []
+            fetch_node = node
+            if (isinstance(node, RemoteNode)
+                    and Path(node.box.remote_exec[0]).name == "ssh"):
+                fetch_node = self._fresh_pinned_node(node, record)
             for name in ("stdout", "stderr"):
-                fetched = node.call(
-                    "fetch", **key, stream=name, last_kb=256,
-                    _transport_timeout=REMOTE_STATUS_TIMEOUT_SECONDS,
-                )
-                if (not isinstance(fetched, Mapping) or fetched.get("status") != "ok"
-                        or fetched.get("compression") != "gzip"):
-                    raise ReceiptError(f"node could not fetch the {name} stream")
-                body = gzip.decompress(base64.b64decode(fetched["body_gzip_base64"]))
-                if (len(body) != fetched.get("size_bytes")
-                        or hashlib.sha256(body).hexdigest() != fetched.get("sha256")):
-                    raise ReceiptError(f"node {name} stream digest did not verify")
-                output_parts.append(body.decode("utf-8", errors="replace"))
-                if fetched.get("truncated") is True:
-                    omitted.append(f"{name} omitted {fetched.get('omitted_bytes', 0)} bytes")
+                try:
+                    streams = completed.get("streams")
+                    snapshot = streams.get(name) if isinstance(streams, Mapping) else None
+                    output, truncated, omitted_bytes = self._fetch_verified_stream_tail(
+                        fetch_node, key, name, snapshot,
+                    )
+                except RemoteCIError as exc:
+                    if (isinstance(exc, (RemoteTransportError, RemoteTransportTimeoutError))
+                            and retry_collection):
+                        return collection_pending(
+                            f"{name} stream fetch failed: {exc}",
+                            invalid_receipt=True,
+                        )
+                    invalid_receipt = _known_exit_invalid_receipt_outcome(
+                        spec, record, completed, identity,
+                        f"{name} stream fetch failed: {exc}",
+                    )
+                    if invalid_receipt is not None and kind == "workload-lost":
+                        return invalid_receipt
+                    if kind != "workload-lost":
+                        raise
+                    detail = str(completed.get("error") or "remote workload was lost")
+                    return ArmOutcome(
+                        spec.arm, "setup-failed", 2, None, identity,
+                        error=f"{detail}; stream fetch failed: {exc}",
+                        lease=dict(record), setup_failure_type=setup_failure_type,
+                        remote_ticket_accepted=True,
+                    )
+                output_parts.append(output)
+                if truncated:
+                    omitted.append(f"{name} omitted {omitted_bytes} bytes")
             receipt = receipt_from_output("\n".join(output_parts))
             execution_argv = spec.command or self.config.runner.command
-            receipt = replace(
-                receipt,
-                metadata={
-                    **receipt.metadata,
-                    **_daemon_config_receipt_metadata(self.config),
-                    **_execution_receipt_metadata(
-                        execution_argv, spec.selection, spec.caller_env,
-                        spec.receipt_metadata,
-                    ),
-                },
-            )
             sample = record.get("sample")
             sampled_hostname = sample.get("hostname") if isinstance(sample, Mapping) else None
             expected_hostname = self._normalize_hostname(node.box.expected_hostname)
@@ -3449,18 +5908,83 @@ class RemoteRunner:
                     or self._normalize_hostname(sampled_hostname) != expected_hostname
                     or self._normalize_hostname(receipt.hostname) != expected_hostname):
                 raise ReceiptError("receipt hostname differs from the measured node")
-        except (ReceiptError, KeyError, ValueError, OSError) as exc:
-            if isinstance(exc, (KeyError, ValueError, OSError)):
-                raise RemoteCIError(f"resident result stream could not be verified: {exc}") from exc
+            receipt_valid = True
+            artifacts = self._fetch_command_artifacts(
+                spec, fetch_node, key, record,
+                retry_deadline=collection_retry_deadline,
+            )
+            receipt = replace(
+                receipt,
+                metadata={
+                    **receipt.metadata,
+                    **({"result_artifacts": artifacts} if artifacts else {}),
+                    **_daemon_config_receipt_metadata(self.config),
+                    **_execution_receipt_metadata(
+                        execution_argv, spec.selection, spec.caller_env,
+                        spec.receipt_metadata,
+                    ),
+                },
+            )
+        except ReceiptError as exc:
             detail = str(exc)
             if omitted:
                 detail += "; truncated output: " + ", ".join(omitted)
+            if not receipt_valid:
+                invalid_receipt = _known_exit_invalid_receipt_outcome(
+                    spec, record, completed, identity, detail,
+                )
+                if invalid_receipt is not None:
+                    return invalid_receipt
+            else:
+                known_exit = _known_exit_red_outcome(
+                    spec, record, completed, identity, detail,
+                )
+                if known_exit is not None:
+                    return known_exit
             return ArmOutcome(
                 spec.arm, "setup-failed", 2, None, identity, error=detail,
                 lease=dict(record), setup_failure_type=setup_failure_type,
                 remote_ticket_accepted=True,
             )
-        returncode = completed.get("returncode")
+        except ResultArtifactUnavailableError as exc:
+            if retry_collection:
+                return collection_pending(str(exc))
+            known_exit = _known_exit_red_outcome(
+                spec, record, completed, identity,
+                f"result artifact unavailable: {exc}",
+            )
+            if known_exit is not None:
+                return known_exit
+            return ArmOutcome(
+                spec.arm, "setup-failed", 2, None, identity, error=str(exc),
+                lease=dict(record), setup_failure_type=setup_failure_type,
+                remote_ticket_accepted=True,
+            )
+        except (RemoteCIError, KeyError, ValueError, OSError) as exc:
+            if retry_collection:
+                detail = str(exc)
+                if omitted:
+                    detail += "; truncated output: " + ", ".join(omitted)
+                return collection_pending(detail, invalid_receipt=not receipt_valid)
+            detail = str(exc)
+            if omitted:
+                detail += "; truncated output: " + ", ".join(omitted)
+            if not receipt_valid:
+                invalid_receipt = _known_exit_invalid_receipt_outcome(
+                    spec, record, completed, identity, detail,
+                )
+                if invalid_receipt is not None:
+                    return invalid_receipt
+            else:
+                known_exit = _known_exit_red_outcome(
+                    spec, record, completed, identity,
+                    f"result collection failed: {detail}",
+                )
+                if known_exit is not None:
+                    return known_exit
+            if isinstance(exc, RemoteCIError):
+                raise
+            raise RemoteCIError(f"resident result stream could not be verified: {exc}") from exc
         if isinstance(returncode, bool) or not isinstance(returncode, int):
             return ArmOutcome(
                 spec.arm, "setup-failed", 2, None, identity,
@@ -3472,15 +5996,153 @@ class RemoteRunner:
         return ArmOutcome(spec.arm, status, returncode, receipt, identity,
                           lease=dict(record), remote_ticket_accepted=True)
 
+    def _fetch_command_artifacts(
+        self, spec: ArmSpec, node: RemoteNode, key: Mapping[str, str],
+        record: Mapping[str, Any], *, retry_deadline: float | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        override = self.config.runner.command_overrides.get(spec.command_id or "")
+        if override is None or not override.whole_suite:
+            return {}
+        if (isinstance(node, RemoteNode)
+                and Path(node.box.remote_exec[0]).name == "ssh"):
+            try:
+                node = self._fresh_pinned_node(node, record)
+            except RemoteCIError as exc:
+                raise ReceiptError(f"result artifact route verification failed: {exc}") from exc
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", spec.request_id)
+                or spec.arm not in {"base", "candidate"}
+                or not isinstance(spec.command_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", spec.command_id)):
+            raise ReceiptError("result artifact destination identity is unsafe")
+        definitions = {
+            "junitxml": "pytest-results.xml",
+            "report_log": "pytest-report.jsonl",
+        }
+        artifact_limit_bytes = _result_artifact_limit_bytes(self.config.runner.env)
+        command_artifacts_dir = self.config.result_dir / "artifacts" / spec.command_id
+        request_artifacts_dir = command_artifacts_dir / spec.request_id
+        destination_dir = request_artifacts_dir / spec.arm
+        artifacts: dict[str, dict[str, Any]] = {}
+        try:
+            for name, filename in definitions.items():
+                transport_timeout = (
+                    BUNDLE_TRANSFER_TIMEOUT_SECONDS + REMOTE_TRANSPORT_ALLOWANCE_SECONDS
+                )
+                if retry_deadline is not None:
+                    remaining = retry_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ResultArtifactUnavailableError(
+                            f"node could not fetch the {name} result artifact: "
+                            "collection retry window expired"
+                        )
+                    transport_timeout = min(transport_timeout, remaining)
+                try:
+                    fetched = node.call(
+                        "fetch", **key, artifact=name,
+                        _transport_timeout=transport_timeout,
+                    )
+                except (RemoteTransportError, RemoteTransportTimeoutError) as exc:
+                    raise ResultArtifactUnavailableError(
+                        f"node could not fetch the {name} result artifact: {exc}"
+                    ) from exc
+                except RemoteCIError as exc:
+                    raise ReceiptError(
+                        f"node could not fetch the {name} result artifact: {exc}"
+                    ) from exc
+                if isinstance(fetched, Mapping) and fetched.get("status") == "missing":
+                    raise ResultArtifactUnavailableError(
+                        f"node could not fetch the {name} result artifact: artifact is missing"
+                    )
+                if not isinstance(fetched, Mapping) or fetched.get("status") != "ok":
+                    detail = fetched.get("error") if isinstance(fetched, Mapping) else None
+                    raise ReceiptError(
+                        f"node could not fetch the {name} result artifact"
+                        + (f": {detail}" if isinstance(detail, str) else "")
+                    )
+                encoded = fetched.get("body_gzip_base64")
+                expected_size = fetched.get("size_bytes")
+                expected_digest = fetched.get("sha256")
+                if (fetched.get("compression") != "gzip"
+                        or not isinstance(encoded, str)
+                        or isinstance(expected_size, bool)
+                        or not isinstance(expected_size, int)
+                        or expected_size < 0 or expected_size > artifact_limit_bytes
+                        or not isinstance(expected_digest, str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", expected_digest)):
+                    raise ReceiptError(f"node returned invalid {name} artifact metadata")
+                max_compressed = artifact_limit_bytes + 1024 * 1024
+                if len(encoded) > 4 * ((max_compressed + 2) // 3):
+                    raise ReceiptError(f"node {name} artifact exceeds the transfer cap")
+                try:
+                    compressed = base64.b64decode(encoded, validate=True)
+                    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    body_parts = []
+                    pending = compressed
+                    body_size = 0
+                    while pending:
+                        piece = decoder.decompress(
+                            pending, artifact_limit_bytes - body_size + 1,
+                        )
+                        body_parts.append(piece)
+                        body_size += len(piece)
+                        if body_size > artifact_limit_bytes:
+                            raise ReceiptError(f"node {name} artifact exceeds the size cap")
+                        pending = decoder.unconsumed_tail
+                    tail = decoder.flush(artifact_limit_bytes - body_size + 1)
+                    body_parts.append(tail)
+                    body_size += len(tail)
+                    if (body_size > artifact_limit_bytes or not decoder.eof
+                            or decoder.unused_data):
+                        raise ReceiptError(f"node returned invalid gzip data for {name}")
+                    body = b"".join(body_parts)
+                except (ValueError, zlib.error) as exc:
+                    raise ReceiptError(f"node {name} artifact could not be decompressed") from exc
+                if (len(body) != expected_size
+                        or hashlib.sha256(body).hexdigest() != expected_digest):
+                    raise ReceiptError(f"node {name} artifact digest did not verify")
+                destination = destination_dir / filename
+                _atomic_write_bytes(destination, body)
+                artifacts[name] = {
+                    "path": str(destination), "size_bytes": len(body),
+                    "sha256": expected_digest,
+                }
+        finally:
+            if request_artifacts_dir.is_dir():
+                try:
+                    os.utime(request_artifacts_dir, None)
+                    runs = []
+                    for path in command_artifacts_dir.iterdir():
+                        info = path.lstat()
+                        if stat.S_ISDIR(info.st_mode):
+                            runs.append((path.name == spec.request_id, info.st_mtime_ns, path))
+                    runs.sort(key=lambda row: (row[0], row[1]), reverse=True)
+                    for _current, _mtime_ns, old_run in runs[MAX_RESULT_ARTIFACT_RUNS_PER_COMMAND:]:
+                        shutil.rmtree(old_run)
+                except OSError as exc:
+                    raise ReceiptError(f"result artifact retention failed: {exc}") from exc
+        return artifacts
+
     def _lookup_resident_submission(
         self, node: RemoteNode, spec: ArmSpec,
     ) -> Mapping[str, Any] | None:
-        records = node.call("list", _transport_timeout=REMOTE_STATUS_TIMEOUT_SECONDS)
+        records = node.call(
+            "list", repo=self.config.repo,
+            request_id=spec.request_id, arm=spec.arm,
+            _transport_timeout=REMOTE_STATUS_TIMEOUT_SECONDS,
+        )
         if not isinstance(records, list):
             raise RemoteCIError("resident ticket lookup response was not a list")
-        if any(isinstance(record, Mapping) and record.get("state") == "UNREADABLE"
-               for record in records):
-            raise RemoteCIError("resident ticket lookup contains unreadable metadata")
+        for record in records:
+            if not isinstance(record, Mapping) or record.get("state") != "UNREADABLE":
+                continue
+            request_id = record.get("request_id")
+            arm = record.get("arm")
+            resident = record.get("resident_submission")
+            if (not isinstance(request_id, str) or not isinstance(arm, str)
+                    or resident is not True):
+                raise RemoteCIError("resident ticket lookup contains unidentified unreadable metadata")
+            if request_id == spec.request_id and arm == spec.arm:
+                raise RemoteCIError("resident ticket lookup contains unreadable metadata")
         existing = next((record for record in records
                          if isinstance(record, Mapping)
                          and record.get("request_id") == spec.request_id
@@ -3492,8 +6154,96 @@ class RemoteRunner:
             raise RemoteCIError("resident ticket lookup did not identify its ticket")
         return existing
 
-    def _run_resident_arm(self, spec: ArmSpec) -> ArmOutcome:
+    def _admit_new_work(
+        self, placement: str | BoxPlacement, operation: str, *,
+        with_host: bool, deadline: float,
+        prepare: Callable[[str | BoxPlacement], tuple[RemoteNode, Mapping[str, Any]]],
+        before_call: Callable[[str | BoxPlacement, RemoteNode], None] | None = None,
+        box_set: Sequence[str] | None = None,
+    ) -> tuple[str | BoxPlacement, RemoteNode, Any]:
+        """Fence a work-creating RPC against a drain census and reroute if needed."""
+        if operation not in {"submit", "enqueue"}:
+            raise ValueError(f"unsupported work-admission operation: {operation!r}")
+        eligible_boxes = self._eligible_box_names(box_set)
+        tried: set[str] = set()
+        current = placement
+        while True:
+            box_name = current.box_name if isinstance(current, BoxPlacement) else current
+            if time.monotonic() >= deadline:
+                raise NoCapacityAvailable("request deadline expired before remote work admission")
+            destination_eligible = box_name in eligible_boxes
+            if destination_eligible:
+                node, arguments = prepare(current)
+                if node.box.name != box_name:
+                    raise RemoteCIError("work preparation selected a different box")
+            else:
+                node, arguments = None, {}
+            blocked = False
+            callback_started = False
+            call_started = False
+            try:
+                with _drain_file_lock(
+                    self.config, exclusive=False, deadline=deadline,
+                    timeout_message="placement deadline expired before remote work admission",
+                ):
+                    if (not destination_eligible
+                            or box_name in _drain_unavailable_boxes(self.config)):
+                        blocked = True
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise NoCapacityAvailable(
+                                "request deadline expired before remote work admission"
+                            )
+                        arguments = dict(arguments)
+                        arguments["_transport_timeout"] = min(
+                            arguments.get("_transport_timeout", remaining), remaining,
+                        )
+                        assert node is not None
+                        if before_call is not None:
+                            callback_started = True
+                            before_call(current, node)
+                        call_started = True
+                        assert node is not None
+                        return current, node, node.call(operation, **arguments)
+            except RemoteCIError as exc:
+                if (call_started and operation == "enqueue"
+                        and _is_unknown_cpu_probe_error(exc)):
+                    raise NoCapacityAvailable(
+                        f"cpu-unknown; enqueue probe failed: {exc}"
+                    ) from exc
+                if not callback_started and not call_started:
+                    raise NoCapacityAvailable(str(exc)) from exc
+                raise
+            if not blocked:
+                raise AssertionError("work admission exited without a result or drain block")
+            tried.add(box_name)
+            try:
+                current = self.choose_box(
+                    excluding=tuple(sorted(tried)), deadline=deadline,
+                    _with_host=with_host,
+                    **({"box_set": box_set} if box_set is not None else {}),
+                )
+            except NoCapacityAvailable as exc:
+                raise NoCapacityAvailable(
+                    f"box {box_name} is unavailable while a project drain is held; {exc}"
+                ) from exc
+
+    def _run_resident_arm(
+        self, spec: ArmSpec, *, admission_deadline: float | None = None,
+    ) -> ArmOutcome:
         state = _load_resident_arm(spec.spool_path, spec.arm)
+        configured_node = self.nodes.get(spec.box)
+        pin_route_required = (
+            isinstance(configured_node, RemoteNode)
+            and Path(configured_node.box.remote_exec[0]).name == "ssh"
+        )
+        bundle_transfer = state.get("bundle_transfer")
+        if not isinstance(bundle_transfer, dict):
+            bundle_transfer = None
+        bundle_bytes = state.get("bundle_bytes")
+        if isinstance(bundle_bytes, bool) or not isinstance(bundle_bytes, int):
+            bundle_bytes = None
         if (state.get("phase") == "preparing"
                 and _request_cancelled(self.config, spec.request_id, spec.caller_identity)):
             return ArmOutcome(spec.arm, "cancelled", 130, None, cancelled=True,
@@ -3512,24 +6262,101 @@ class RemoteRunner:
                 return ArmOutcome(spec.arm, "cancelled", 130, None, cancelled=True,
                                   remote_ticket_accepted=None)
             try:
-                self.choose_box(
-                    requested=spec.box,
-                    deadline=time.monotonic() + self.config.admission.max_wait_seconds,
+                placement_deadline = (
+                    admission_deadline if admission_deadline is not None
+                    else time.monotonic() + _command_queue_wait_seconds(
+                        self.config, spec.command_id,
+                    )
                 )
+                requested_node = self.nodes.get(spec.box)
+                requested_pin_route = (
+                    isinstance(requested_node, RemoteNode)
+                    and Path(requested_node.box.remote_exec[0]).name == "ssh"
+                )
+                try:
+                    persisted_box = _request_box_pin(spec.spool_path)
+                except RemoteCIError:
+                    persisted_box = None
+                if (isinstance(persisted_box, str) and persisted_box in self.nodes
+                        and persisted_box not in getattr(self.config, "deny_boxes", ())
+                        and (spec.box_set is None or persisted_box in spec.box_set)):
+                    selected_box = persisted_box
+                    placement = None
+                else:
+                    try:
+                        selected_box = self.choose_box(
+                            requested=spec.box, deadline=placement_deadline,
+                            _with_host=requested_pin_route,
+                            **({"box_set": spec.box_set} if spec.box_set is not None else {}),
+                        )
+                    except NoCapacityAvailable as requested_error:
+                        requested_box_eligible = (
+                            spec.box in self._eligible_box_names(spec.box_set)
+                        )
+                        if requested_box_eligible:
+                            raise requested_error
+                        selected_box = self.choose_box(
+                            excluding=(spec.box,), deadline=placement_deadline,
+                            _with_host=requested_pin_route,
+                            **({"box_set": spec.box_set}
+                               if spec.box_set is not None else {}),
+                        )
+                    placement = (selected_box if isinstance(selected_box, BoxPlacement)
+                                 else None)
+                    if placement is not None:
+                        selected_box = placement.box_name
+            except NoCapacityAvailable as exc:
+                return ArmOutcome(spec.arm, "capacity", 75, None, error=str(exc),
+                                  remote_ticket_accepted=None)
+            except HealthProbeUnknown as exc:
+                return ArmOutcome(spec.arm, "capacity", 75, None, error=str(exc),
+                                  remote_ticket_accepted=None)
             except RemoteCIError as exc:
                 return ArmOutcome(spec.arm, "setup-failed", 2, None, error=str(exc),
                                   remote_ticket_accepted=None)
-            state = {
-                "phase": "preparing", "box": spec.box, "owner": self._owner(),
-            }
+            spec = replace(spec, box=str(selected_box))
+            selected_node = self.nodes.get(spec.box)
+            pin_route_required = (
+                isinstance(selected_node, RemoteNode)
+                and Path(selected_node.box.remote_exec[0]).name == "ssh"
+            )
+            if (pin_route_required
+                    and (placement is None or placement.box_name != spec.box)):
+                try:
+                    placement = self.choose_box(
+                        requested=spec.box, deadline=placement_deadline,
+                        _with_host=True,
+                        **({"box_set": spec.box_set} if spec.box_set is not None else {}),
+                    )
+                    if (not isinstance(placement, BoxPlacement)
+                            or placement.box_name != spec.box):
+                        raise RemoteCIError(
+                            "resident placement did not return the selected measured host"
+                        )
+                except NoCapacityAvailable as exc:
+                    return ArmOutcome(spec.arm, "capacity", 75, None, error=str(exc),
+                                      remote_ticket_accepted=None)
+                except HealthProbeUnknown as exc:
+                    return ArmOutcome(spec.arm, "capacity", 75, None, error=str(exc),
+                                      remote_ticket_accepted=None)
+                except RemoteCIError as exc:
+                    return ArmOutcome(spec.arm, "setup-failed", 2, None, error=str(exc),
+                                      remote_ticket_accepted=None)
+            state = {"phase": "preparing", "box": spec.box, "owner": self._owner()}
+            if placement is not None:
+                state.update(
+                    measured_hostname=placement.measured_hostname,
+                    destination_address=placement.peer_address,
+                )
             try:
+                _persist_request_box(spec.spool_path, spec.box)
                 _save_resident_arm(spec.spool_path, spec.arm, state)
             except RemoteCIError as exc:
                 return ArmOutcome(spec.arm, "setup-failed", 2, None, error=str(exc),
                                   remote_ticket_accepted=None)
+        phase = state.get("phase")
         box = str(state.get("box") or spec.box)
         if box not in self.nodes:
-            phase = state.get("phase")
             error = f"resident ticket names unknown box {box!r}; collection is pending"
             if phase in {"submitting", "accepted", "collecting"}:
                 return ArmOutcome(
@@ -3547,6 +6374,45 @@ class RemoteRunner:
             )
         spec = replace(spec, box=box)
         node = self.nodes[box]
+        pin_route_required = (
+            isinstance(node, RemoteNode)
+            and Path(node.box.remote_exec[0]).name == "ssh"
+        )
+        phase = state.get("phase")
+        if (pin_route_required and phase == "preparing"
+                and box in self._eligible_box_names(spec.box_set)):
+            try:
+                placement = self.choose_box(
+                    requested=box,
+                    deadline=(
+                        admission_deadline if admission_deadline is not None
+                        else time.monotonic() + _command_queue_wait_seconds(
+                            self.config, spec.command_id,
+                        )
+                    ),
+                    _with_host=True,
+                    **({"box_set": spec.box_set} if spec.box_set is not None else {}),
+                )
+                if (not isinstance(placement, BoxPlacement)
+                        or placement.box_name != box):
+                    raise RemoteCIError(
+                        "resident placement did not return the saved measured host"
+                    )
+                state.update(
+                    measured_hostname=placement.measured_hostname,
+                    destination_address=placement.peer_address,
+                )
+                _save_resident_arm(spec.spool_path, spec.arm, state)
+                node = node.with_pinned_host(placement.peer_address)
+            except NoCapacityAvailable as exc:
+                return ArmOutcome(spec.arm, "capacity", 75, None, error=str(exc),
+                                  remote_ticket_accepted=None)
+            except HealthProbeUnknown as exc:
+                return ArmOutcome(spec.arm, "capacity", 75, None, error=str(exc),
+                                  remote_ticket_accepted=None)
+            except RemoteCIError as exc:
+                return ArmOutcome(spec.arm, "setup-failed", 2, None,
+                                  error=str(exc), remote_ticket_accepted=None)
         owner = state.get("owner")
         if not isinstance(owner, Mapping):
             return ArmOutcome(spec.arm, "setup-failed", 2, None,
@@ -3554,7 +6420,6 @@ class RemoteRunner:
                               remote_ticket_accepted=(
                                   None if state.get("phase") == "preparing" else True
                               ))
-        phase = state.get("phase")
         if phase == "submitting":
             try:
                 existing = self._lookup_resident_submission(node, spec)
@@ -3571,8 +6436,16 @@ class RemoteRunner:
                     error="resident submit ticket is not visible yet; reconciliation will retry",
                     remote_ticket_accepted=None,
                 )
+            try:
+                if pin_route_required:
+                    node = self._node_for_lease(node, existing)
+            except RemoteCIError as exc:
+                return ArmOutcome(spec.arm, "submitted", 0, None, error=str(exc),
+                                  remote_ticket_accepted=None)
             state.update(
                 phase="accepted",
+                measured_hostname=existing.get("measured_hostname"),
+                destination_address=existing.get("destination_address"),
                 ticket={
                     "run_dir": existing["run_directory"],
                     "lease_token": existing["lease_token"],
@@ -3587,113 +6460,290 @@ class RemoteRunner:
                                   remote_ticket_accepted=None)
             phase = "accepted"
         if phase in {"preparing", "submitting"}:
-            try:
-                bundle_path_value = state.get("bundle_path")
+            prepared: dict[str, tuple[ArmSpec, dict[str, Any]]] = {}
+            submit_started = False
+            placement_deadline = (
+                admission_deadline if admission_deadline is not None
+                else time.monotonic() + _command_queue_wait_seconds(
+                    self.config, spec.command_id,
+                )
+            )
+
+            def prepare_submit(
+                placement: str | BoxPlacement,
+            ) -> tuple[RemoteNode, Mapping[str, Any]]:
+                target_box = (
+                    placement.box_name if isinstance(placement, BoxPlacement)
+                    else placement
+                )
+                target_spec = replace(spec, box=target_box)
+                target_node = node if target_box == box else self.nodes[target_box]
+                target_state = dict(state)
+                target_state["box"] = target_box
+                bundle_path_value = target_state.get("bundle_path")
+                if target_box != box:
+                    bundle_path_value = None
+                    target_state.pop("basis_commit", None)
+                    target_state.pop("command", None)
+                target_pin_required = (
+                    isinstance(target_node, RemoteNode)
+                    and Path(target_node.box.remote_exec[0]).name == "ssh"
+                )
+                if target_pin_required:
+                    if isinstance(placement, BoxPlacement):
+                        target_node = target_node.with_pinned_host(
+                            placement.peer_address,
+                        )
+                        target_state.update(
+                            measured_hostname=placement.measured_hostname,
+                            destination_address=placement.peer_address,
+                        )
+                    elif (target_box == box and target_node.pinned_host
+                          and target_state.get("destination_address") == target_node.pinned_host):
+                        pass
+                    else:
+                        raise RemoteCIError(
+                            "resident submit placement is missing its measured host pin"
+                        )
                 if isinstance(bundle_path_value, str):
                     bundle_path = Path(bundle_path_value)
                 else:
-                    if (spec.snapshot_root is None or not spec.snapshot_ref
-                            or spec.bundle_path is None):
+                    if (target_spec.snapshot_root is None or not target_spec.snapshot_ref
+                            or target_spec.bundle_path is None):
                         raise RemoteCIError(
                             "box admission requires a durable candidate snapshot bundle"
                         )
-                    basis = None
-                    try:
-                        basis_result = node.call(
-                            "bundle-basis", repo=self.config.repo,
-                            _transport_timeout=BUNDLE_BASIS_TIMEOUT_SECONDS,
-                        )
-                        candidate = (basis_result.get("commit")
-                                     if isinstance(basis_result, Mapping) else None)
-                        if isinstance(candidate, str):
-                            basis = candidate
-                    except RemoteCIError:
-                        basis = None
-                    bundle_path = _create_snapshot_bundle(
-                        spec.snapshot_root, spec.snapshot_ref, spec.bundle_path,
-                        spec.snapshot_sha or spec.sha, basis,
-                        extra_refs=(
-                            (f"refs/goalflight/remote-ci/{spec.request_id}/candidate",)
-                            if (spec.arm == "base"
-                                and spec.candidate_sha != (spec.snapshot_sha or spec.sha))
-                            else ()
+                    bundle_path, basis = self._prepare_request_bundle_with_basis(
+                        target_spec, target_node, target_state,
+                        transport_timeout=min(
+                            BUNDLE_BASIS_TIMEOUT_SECONDS,
+                            max(0.001, placement_deadline - time.monotonic()),
                         ),
-                        deadline=time.monotonic() + BUNDLE_PREPARATION_TIMEOUT_SECONDS,
+                        admission_deadline=placement_deadline,
                     )
                     if bundle_path is None:
                         # submit requires a streamed body even when the box
                         # already confirms this exact snapshot.
                         basis = None
-                        bundle_path = _create_snapshot_bundle(
-                            spec.snapshot_root, spec.snapshot_ref, spec.bundle_path,
-                            spec.snapshot_sha or spec.sha, None,
-                            extra_refs=(
-                                (f"refs/goalflight/remote-ci/{spec.request_id}/candidate",)
-                                if (spec.arm == "base"
-                                    and spec.candidate_sha != (spec.snapshot_sha or spec.sha))
-                                else ()
+                        bundle_path = self._create_request_bundle(
+                            target_spec, None,
+                            extra_refs=_candidate_bundle_extra_refs(target_spec),
+                            deadline=(
+                                min(placement_deadline,
+                                    time.monotonic() + BUNDLE_PREPARATION_TIMEOUT_SECONDS)
                             ),
-                            deadline=time.monotonic() + BUNDLE_PREPARATION_TIMEOUT_SECONDS,
                         )
                     if bundle_path is None:
                         raise RemoteCIError("could not build a candidate bundle for submit")
-                    state.update(
+                    target_state.update(
                         basis_commit=basis.lower() if basis else None,
                         bundle_path=str(bundle_path),
                     )
-                if not isinstance(state.get("command"), Mapping):
-                    state["command"] = self._resident_command_spec(spec, node)
-                state["phase"] = "submitting"
-                _save_resident_arm(spec.spool_path, spec.arm, state)
-            except (OSError, RemoteCIError, subprocess.SubprocessError, ValueError) as exc:
-                state.update(phase="failed", error=str(exc), remote_ticket_accepted=None)
-                with contextlib.suppress(RemoteCIError):
+                if (not isinstance(target_state.get("command"), Mapping)
+                        or target_box != box):
+                    target_state["command"] = self._resident_command_spec(
+                        target_spec, target_node,
+                    )
+                target_override = self.config.runner.command_overrides.get(
+                    target_spec.command_id or "",
+                )
+                exclusive_per_box = bool(
+                    target_override and target_override.exclusive_per_box
+                )
+                prepared[target_box] = (target_spec, target_state)
+                return target_node, {
+                    "candidate_bundle_path": str(bundle_path),
+                    "request_id": target_spec.request_id,
+                    "arm": target_spec.arm,
+                    "owner": dict(owner),
+                    "repo": self.config.repo,
+                    "max_concurrent_seats": (
+                        1 if exclusive_per_box
+                        else target_node.box.max_concurrent_seats
+                    ),
+                    "exclusive_per_box": exclusive_per_box,
+                    "queue_wait_seconds": max(
+                        0.0,
+                        min(
+                            _command_queue_wait_seconds(
+                                self.config, target_spec.command_id,
+                            ),
+                            placement_deadline - time.monotonic(),
+                        ),
+                    ),
+                    "checkout_basename": self.config.checkout_basename,
+                    "python_interpreter": target_node.box.python_interpreter,
+                    "command": dict(target_state["command"]),
+                    "basis_commit": target_state.get("basis_commit"),
+                }
+
+            def checkpoint_submit(
+                placement: str | BoxPlacement, target_node: RemoteNode,
+            ) -> None:
+                nonlocal box, node, spec, state, submit_started
+                target_box = (
+                    placement.box_name if isinstance(placement, BoxPlacement)
+                    else placement
+                )
+                target_spec, target_state = prepared[target_box]
+                if spec.spool_path is not None:
+                    with _drain_file_lock(
+                        self.config, exclusive=False, deadline=placement_deadline,
+                    ):
+                        if _request_cancelled(
+                            self.config, spec.request_id, spec.caller_identity,
+                        ):
+                            raise RemoteCIError("request was cancelled before resident submit")
+                        persisted_box = _request_box_pin(spec.spool_path)
+                        if persisted_box is not None and persisted_box != target_box:
+                            _clear_request_box(spec.spool_path, persisted_box)
+                        _persist_request_box(spec.spool_path, target_box)
+                        spec = target_spec
+                        state = target_state
+                        state["phase"] = "submitting"
+                        box = target_box
+                        node = target_node
+                        _save_resident_arm(spec.spool_path, spec.arm, state)
+                        submit_started = True
+                else:
+                    persisted_box = _request_box_pin(spec.spool_path)
+                    if persisted_box is not None and persisted_box != target_box:
+                        _clear_request_box(spec.spool_path, persisted_box)
+                    _persist_request_box(spec.spool_path, target_box)
+                    spec = target_spec
+                    state = target_state
+                    state["phase"] = "submitting"
+                    box = target_box
+                    node = target_node
                     _save_resident_arm(spec.spool_path, spec.arm, state)
-                return ArmOutcome(spec.arm, "setup-failed", 2, None, error=str(exc),
-                                  remote_ticket_accepted=None)
+                    submit_started = True
+
+            def submit_with_admission() -> Any:
+                nonlocal box, node, spec
+                selected_placement, selected_node, submitted = self._admit_new_work(
+                    box, "submit", with_host=pin_route_required,
+                    deadline=placement_deadline,
+                    prepare=prepare_submit, before_call=checkpoint_submit,
+                    box_set=spec.box_set,
+                )
+                box = (
+                    selected_placement.box_name
+                    if isinstance(selected_placement, BoxPlacement)
+                    else selected_placement
+                )
+                spec = replace(spec, box=box)
+                node = selected_node
+                return submitted
+
             try:
-                record = node.call(
-                    "submit",
-                    candidate_bundle_path=state["bundle_path"],
-                    request_id=spec.request_id, arm=spec.arm,
-                    owner=dict(owner), repo=self.config.repo,
-                    max_concurrent_seats=node.box.max_concurrent_seats,
-                    checkout_basename=self.config.checkout_basename,
-                    python_interpreter=node.box.python_interpreter,
-                    command=dict(state["command"]),
-                    basis_commit=state.get("basis_commit"),
+                record = submit_with_admission()
+            except NoCapacityAvailable as exc:
+                if submit_started:
+                    raise
+                try:
+                    _clear_request_box(spec.spool_path, box)
+                    _save_resident_arm(spec.spool_path, spec.arm, {})
+                except RemoteCIError as cleanup_error:
+                    return ArmOutcome(
+                        spec.arm, "setup-failed", 2, None,
+                        error=f"could not reset refused resident placement: {cleanup_error}",
+                        remote_ticket_accepted=False,
+                    )
+                return ArmOutcome(
+                    spec.arm, "capacity", 75, None, error=str(exc),
+                    remote_ticket_accepted=False,
                 )
             except RemoteSubmitRejectedError as exc:
-                try:
-                    existing = self._lookup_resident_submission(node, spec)
-                except RemoteCIError as list_error:
-                    return ArmOutcome(
-                        spec.arm, "submitted", 0, None,
-                        error=f"submit reply was ambiguous: {exc}; ticket lookup failed: {list_error}",
-                        remote_ticket_accepted=None,
-                    )
-                if isinstance(existing, Mapping):
+                missing_basis = "basis commit is no longer available" in str(exc)
+                invalid_bundle = "candidate bundle verification failed" in str(exc)
+                # A resident ticket cannot pin its basis until submit arrives;
+                # if the node pruned it in that window, retry the same snapshot
+                # as a self-contained bundle before treating the lease as failed.
+                if ((missing_basis or invalid_bundle)
+                        and state.get("basis_commit")):
+                    try:
+                        if (spec.snapshot_root is None or not spec.snapshot_ref
+                                or spec.bundle_path is None):
+                            raise RemoteCIError(
+                                "cannot rebuild a full bundle without the candidate snapshot"
+                            )
+                        extra_refs = _candidate_bundle_extra_refs(spec)
+                        full_bundle = self._create_request_bundle(
+                            spec, None, extra_refs=extra_refs,
+                            deadline=(time.monotonic()
+                                      + BUNDLE_PREPARATION_TIMEOUT_SECONDS),
+                        )
+                        if full_bundle is None:
+                            raise RemoteCIError(
+                                "could not build a full candidate bundle after basis verification failed"
+                            )
+                        state.update(basis_commit=None, bundle_path=str(full_bundle))
+                        bundle_basis = state.get("bundle_basis")
+                        if isinstance(bundle_basis, dict):
+                            _set_bundle_basis_diagnostic(
+                                bundle_basis, "basis-rejected-full-retry",
+                            )
+                            _log_bundle_basis_diagnostic(
+                                bundle_basis, request_id=spec.request_id,
+                                arm=spec.arm,
+                            )
+                        _save_resident_arm(spec.spool_path, spec.arm, state)
+                    except (OSError, RemoteCIError, subprocess.SubprocessError, ValueError) as exc:
+                        state.update(
+                            phase="failed", error=str(exc), remote_ticket_accepted=False,
+                        )
+                        with contextlib.suppress(RemoteCIError):
+                            _save_resident_arm(spec.spool_path, spec.arm, state)
+                        return ArmOutcome(
+                            spec.arm, "setup-failed", 2, None, error=str(exc),
+                            remote_ticket_accepted=False,
+                        )
+                    try:
+                        record = submit_with_admission()
+                    except RemoteSubmitRejectedError as retry_error:
+                        exc = retry_error
+                    except RemoteCIError as retry_error:
+                        return ArmOutcome(
+                            spec.arm, "submitted", 0, None,
+                            error=str(retry_error), remote_ticket_accepted=None,
+                        )
+                    else:
+                        exc = None
+                if exc is not None:
+                    try:
+                        existing = self._lookup_resident_submission(node, spec)
+                    except RemoteCIError as list_error:
+                        return ArmOutcome(
+                            spec.arm, "submitted", 0, None,
+                            error=f"submit reply was ambiguous: {exc}; ticket lookup failed: {list_error}",
+                            remote_ticket_accepted=None,
+                        )
+                    if isinstance(existing, Mapping):
+                        state.update(
+                            phase="accepted",
+                            ticket={
+                                "run_dir": existing.get("run_directory"),
+                                "lease_token": existing.get("lease_token"),
+                                "lease_id": existing.get("lease_id"),
+                                "ticket": existing.get("ticket"),
+                            },
+                        )
+                        with contextlib.suppress(RemoteCIError):
+                            _save_resident_arm(spec.spool_path, spec.arm, state)
+                        existing_lease = dict(existing)
+                        bundle_basis = state.get("bundle_basis")
+                        if isinstance(bundle_basis, Mapping):
+                            existing_lease["bundle_basis"] = dict(bundle_basis)
+                        return ArmOutcome(spec.arm, "submitted", 0, None,
+                                          lease=existing_lease,
+                                          remote_ticket_accepted=True)
                     state.update(
-                        phase="accepted",
-                        ticket={
-                            "run_dir": existing.get("run_directory"),
-                            "lease_token": existing.get("lease_token"),
-                            "lease_id": existing.get("lease_id"),
-                            "ticket": existing.get("ticket"),
-                        },
+                        phase="failed", error=str(exc), remote_ticket_accepted=False,
                     )
                     with contextlib.suppress(RemoteCIError):
                         _save_resident_arm(spec.spool_path, spec.arm, state)
-                    return ArmOutcome(spec.arm, "submitted", 0, None,
-                                      lease=dict(existing),
-                                      remote_ticket_accepted=True)
-                state.update(
-                    phase="failed", error=str(exc), remote_ticket_accepted=False,
-                )
-                with contextlib.suppress(RemoteCIError):
-                    _save_resident_arm(spec.spool_path, spec.arm, state)
-                return ArmOutcome(spec.arm, "setup-failed", 2, None, error=str(exc),
-                                  remote_ticket_accepted=False)
+                    return ArmOutcome(spec.arm, "setup-failed", 2, None, error=str(exc),
+                                      remote_ticket_accepted=False)
             except RemoteCIBundleTooLargeError as exc:
                 state.update(
                     phase="failed", error=str(exc), remote_ticket_accepted=False,
@@ -3702,17 +6752,45 @@ class RemoteRunner:
                     _save_resident_arm(spec.spool_path, spec.arm, state)
                 return ArmOutcome(spec.arm, "setup-failed", 2, None, error=str(exc),
                                   remote_ticket_accepted=False)
-            except RemoteCIError as exc:
-                # A transport failure can arrive after the node published the
-                # ticket. The saved submitting phase makes retry idempotent.
-                return ArmOutcome(spec.arm, "submitted", 0, None, error=str(exc),
+            except (OSError, RemoteCIError, subprocess.SubprocessError, ValueError) as exc:
+                if submit_started:
+                    # A transport failure can arrive after the node published
+                    # the ticket. The submitting checkpoint makes retry idempotent.
+                    return ArmOutcome(spec.arm, "submitted", 0, None, error=str(exc),
+                                      remote_ticket_accepted=None)
+                state.update(phase="failed", error=str(exc), remote_ticket_accepted=None)
+                with contextlib.suppress(RemoteCIError):
+                    _save_resident_arm(spec.spool_path, spec.arm, state)
+                return ArmOutcome(spec.arm, "setup-failed", 2, None, error=str(exc),
                                   remote_ticket_accepted=None)
+            refusal = record.get("result") if isinstance(record, Mapping) else None
+            if (isinstance(refusal, Mapping)
+                    and refusal.get("status") == "capacity-refused"
+                    and refusal.get("reason") == "cordoned"):
+                _save_resident_arm(spec.spool_path, spec.arm, {})
+                return ArmOutcome(
+                    spec.arm, "capacity", 75, None,
+                    error="cordoned",
+                    remote_ticket_accepted=False,
+                )
+            record = dict(record) if isinstance(record, Mapping) else record
+            if isinstance(record, dict):
+                bundle_transfer = record.pop("_bundle_transfer_metrics", None)
+                if not isinstance(bundle_transfer, dict):
+                    bundle_transfer = None
             if (not isinstance(record, Mapping)
                     or not isinstance(record.get("run_directory"), str)
                     or not isinstance(record.get("lease_token"), str)):
                 return ArmOutcome(spec.arm, "submitted", 0, None,
                                   error="submit response did not identify its ticket",
                                   remote_ticket_accepted=None)
+            record = dict(record)
+            bundle_basis = state.get("bundle_basis")
+            if isinstance(bundle_basis, Mapping):
+                record["bundle_basis"] = dict(bundle_basis)
+            bundle_bytes = None
+            with contextlib.suppress(OSError, TypeError):
+                bundle_bytes = Path(state["bundle_path"]).stat().st_size
             state.update(
                 phase="accepted",
                 ticket={
@@ -3721,6 +6799,8 @@ class RemoteRunner:
                     "lease_id": record.get("lease_id"),
                     "ticket": record.get("ticket"),
                 },
+                bundle_bytes=bundle_bytes,
+                bundle_transfer=bundle_transfer,
             )
             try:
                 _save_resident_arm(spec.spool_path, spec.arm, state)
@@ -3729,12 +6809,18 @@ class RemoteRunner:
                 # this request safely because node submit is idempotent.
                 return ArmOutcome(spec.arm, "submitted", 0, None, error=str(exc),
                                   remote_ticket_accepted=None)
-            bundle_bytes = None
-            with contextlib.suppress(OSError, TypeError):
-                bundle_bytes = Path(state["bundle_path"]).stat().st_size
+            if not (spec.arm == "base" and spec.candidate_sha
+                    != (spec.snapshot_sha or spec.sha)
+                    and _SHA_RE.fullmatch(
+                        str(state.get("basis_commit", "")).lower(),
+                    )):
+                _remove_request_spool_bundle(
+                    self.config, Path(state["bundle_path"]),
+                )
             return ArmOutcome(spec.arm, "submitted", 0, None,
                               lease=dict(record), bundle_bytes=bundle_bytes,
-                              remote_ticket_accepted=True)
+                              remote_ticket_accepted=True,
+                              bundle_transfer=bundle_transfer)
 
         ticket = state.get("ticket")
         if not isinstance(ticket, Mapping):
@@ -3754,11 +6840,8 @@ class RemoteRunner:
                     self.config, spec.request_id, spec.caller_identity,
                 )):
             try:
-                cancel_result = node.call("cancel", **key, expected_owner=dict(owner))
+                node.call("cancel", **key, expected_owner=dict(owner))
                 state["cancel_requested"] = True
-                if (isinstance(cancel_result, Mapping)
-                        and cancel_result.get("status") == "cancelled"):
-                    state["cancel_acknowledged"] = True
                 _save_resident_arm(spec.spool_path, spec.arm, state)
             except RemoteCIError as exc:
                 return ArmOutcome(spec.arm, "submitted", 0, None, error=str(exc),
@@ -3770,19 +6853,185 @@ class RemoteRunner:
             )
             if not isinstance(record, Mapping):
                 raise RemoteCIError("resident status response was not an object")
-            outcome = self._resident_terminal_outcome(spec, node, key, record)
+            if record.get("state") == "released" and state.get("cancel_requested") is True:
+                state["cancel_acknowledged"] = True
+                _save_resident_arm(spec.spool_path, spec.arm, state)
+            collection_retry = state.get("collection_retry")
+            retry_started = (
+                collection_retry.get("started_at")
+                if isinstance(collection_retry, Mapping) else None
+            )
+            retry_attempts = (
+                collection_retry.get("attempts")
+                if isinstance(collection_retry, Mapping) else None
+            )
+            retry_at = (
+                collection_retry.get("retry_at")
+                if isinstance(collection_retry, Mapping) else None
+            )
+            if (record.get("state") == "released"
+                    and isinstance(retry_started, (int, float))
+                    and not isinstance(retry_started, bool)
+                    and isinstance(retry_attempts, int)
+                    and not isinstance(retry_attempts, bool)):
+                retry_now = time.time()
+                retry_error = collection_retry.get("error")
+                if not isinstance(retry_error, str) or not retry_error:
+                    retry_error = "missing-output: remote output collection failed"
+                retry_returncode = collection_retry.get("returncode")
+                if (isinstance(retry_returncode, bool)
+                        or not isinstance(retry_returncode, int)):
+                    retry_returncode = 2
+                raw_identity = record.get("remote_run")
+                retry_identity = (
+                    RemoteRunIdentity.from_mapping(raw_identity)
+                    if isinstance(raw_identity, Mapping) else None
+                )
+                if (retry_attempts >= RESIDENT_COLLECTION_RETRY_MAX_ATTEMPTS
+                        or retry_now - retry_started >= RESIDENT_COLLECTION_RETRY_WINDOW_SECONDS):
+                    completed = record.get("result")
+                    if isinstance(completed, Mapping):
+                        known_exit = _known_exit_collection_outcome(
+                            spec, record, completed, retry_identity, retry_error,
+                        )
+                        if known_exit is not None:
+                            return replace(
+                                known_exit, bundle_bytes=bundle_bytes,
+                                bundle_transfer=bundle_transfer,
+                            )
+                    return ArmOutcome(
+                        spec.arm, "missing-output", retry_returncode, None, retry_identity,
+                        error=retry_error, lease=dict(record),
+                        remote_ticket_accepted=True, bundle_bytes=bundle_bytes,
+                        bundle_transfer=bundle_transfer,
+                    )
+                if (isinstance(retry_at, (int, float))
+                        and not isinstance(retry_at, bool) and retry_now < retry_at):
+                    return ArmOutcome(
+                        spec.arm, "submitted", 0, None, retry_identity,
+                        error=retry_error, lease=dict(record),
+                        remote_ticket_accepted=True, bundle_bytes=bundle_bytes,
+                        bundle_transfer=bundle_transfer,
+                    )
+            prior_retry = state.get("collection_retry")
+            retry_started_at = (
+                prior_retry.get("started_at")
+                if isinstance(prior_retry, Mapping) else None
+            )
+            if (not isinstance(retry_started_at, (int, float))
+                    or isinstance(retry_started_at, bool)):
+                retry_started_at = time.time()
+            outcome = self._resident_terminal_outcome(
+                spec, node, key, record,
+                collection_retry_started_at=retry_started_at,
+            )
+            if outcome is not None and outcome.status == "collection-pending":
+                now = time.time()
+                attempts = (
+                    prior_retry.get("attempts")
+                    if isinstance(prior_retry, Mapping) else None
+                )
+                if not isinstance(attempts, int) or isinstance(attempts, bool):
+                    attempts = 0
+                attempts += 1
+                delay = 0.0
+                if RESIDENT_COLLECTION_RETRY_BACKOFF_SECONDS:
+                    backoff_index = min(
+                        attempts - 1, len(RESIDENT_COLLECTION_RETRY_BACKOFF_SECONDS) - 1,
+                    )
+                    delay = RESIDENT_COLLECTION_RETRY_BACKOFF_SECONDS[backoff_index]
+                retry_state = {
+                    "started_at": retry_started_at,
+                    "attempts": attempts,
+                    "retry_at": now + delay,
+                    "returncode": outcome.returncode,
+                    "error": outcome.error,
+                }
+                state["collection_retry"] = retry_state
+                _save_resident_arm(spec.spool_path, spec.arm, state)
+                if (attempts >= RESIDENT_COLLECTION_RETRY_MAX_ATTEMPTS
+                        or now - retry_started_at >= RESIDENT_COLLECTION_RETRY_WINDOW_SECONDS):
+                    completed = record.get("result")
+                    if isinstance(completed, Mapping):
+                        known_exit = _known_exit_collection_outcome(
+                            spec, record, completed, outcome.identity, outcome.error,
+                        )
+                        if known_exit is not None:
+                            return replace(
+                                known_exit, bundle_bytes=bundle_bytes,
+                                bundle_transfer=bundle_transfer,
+                            )
+                    return replace(
+                        outcome, status="missing-output", bundle_bytes=bundle_bytes,
+                        bundle_transfer=bundle_transfer,
+                    )
+                return ArmOutcome(
+                    spec.arm, "submitted", 0, None, outcome.identity,
+                    error=outcome.error, lease=outcome.lease,
+                    remote_ticket_accepted=True, bundle_bytes=bundle_bytes,
+                    bundle_transfer=bundle_transfer,
+                )
             if outcome is not None:
-                return outcome
+                if "collection_retry" in state:
+                    state.pop("collection_retry", None)
+                    _save_resident_arm(spec.spool_path, spec.arm, state)
+                return replace(
+                    outcome, bundle_bytes=bundle_bytes,
+                    bundle_transfer=bundle_transfer,
+                )
             if state.get("phase") != "collecting":
                 state["phase"] = "collecting"
                 _save_resident_arm(spec.spool_path, spec.arm, state)
             return ArmOutcome(spec.arm, "submitted", 0, None,
-                              lease=dict(record), remote_ticket_accepted=True)
+                              lease=dict(record), remote_ticket_accepted=True,
+                              bundle_bytes=bundle_bytes,
+                              bundle_transfer=bundle_transfer)
         except RemoteCIError as exc:
             # Sleep and a disconnected SSH session are expected for resident
             # tickets. Keep ownership and retry on the next daemon pass.
+            collection_retry = state.get("collection_retry")
+            if isinstance(collection_retry, Mapping):
+                retry_started = collection_retry.get("started_at")
+                retry_attempts = collection_retry.get("attempts")
+                retry_error = collection_retry.get("error")
+                retry_returncode = collection_retry.get("returncode")
+                known_exit_error = (
+                    isinstance(retry_error, str)
+                    and retry_error.startswith((
+                        "receipt-invalid-pending: ", "known-exit-pending: ",
+                    ))
+                )
+                retry_window_expired = (
+                    isinstance(retry_started, (int, float))
+                    and not isinstance(retry_started, bool)
+                    and (time.time() - retry_started
+                         >= RESIDENT_COLLECTION_RETRY_WINDOW_SECONDS)
+                )
+                retry_attempts_exhausted = (
+                    isinstance(retry_attempts, int)
+                    and not isinstance(retry_attempts, bool)
+                    and retry_attempts >= RESIDENT_COLLECTION_RETRY_MAX_ATTEMPTS
+                )
+                if (known_exit_error
+                        and (retry_window_expired or retry_attempts_exhausted)
+                        and isinstance(retry_returncode, int)
+                        and not isinstance(retry_returncode, bool)):
+                    completed = {
+                        "exit_known": True, "returncode": retry_returncode,
+                    }
+                    record = {"state": "released", "result": completed}
+                    known_exit = _known_exit_collection_outcome(
+                        spec, record, completed, None, retry_error,
+                    )
+                    if known_exit is not None:
+                        return replace(
+                            known_exit, bundle_bytes=bundle_bytes,
+                            bundle_transfer=bundle_transfer,
+                        )
             return ArmOutcome(spec.arm, "submitted", 0, None, error=str(exc),
-                              remote_ticket_accepted=True)
+                              remote_ticket_accepted=True,
+                              bundle_bytes=bundle_bytes,
+                              bundle_transfer=bundle_transfer)
 
     def run_arm(
         self, spec: ArmSpec, *, admission_deadline: float | None = None,
@@ -3790,7 +7039,9 @@ class RemoteRunner:
         if _request_cancelled(self.config, spec.request_id, spec.caller_identity):
             if (self.config.admission_mode == "box"
                     and _load_resident_arm(spec.spool_path, spec.arm)):
-                return self._run_resident_arm(spec)
+                return self._run_resident_arm(
+                    spec, admission_deadline=admission_deadline,
+                )
             return ArmOutcome(spec.arm, "cancelled", 130, None, cancelled=True)
         resident_state = (
             _load_resident_arm(spec.spool_path, spec.arm)
@@ -3811,7 +7062,17 @@ class RemoteRunner:
                         profile_root,
                         ["ls-tree", "-r", "--name-only", "-z", spec.snapshot_sha],
                     ).split("\0")))
-                if spec.command is not None:
+                if (spec.command is not None and command_override is not None
+                        and command_override.whole_suite):
+                    if snapshot_files is not None:
+                        has_tests = any(path.startswith("tests/") for path in snapshot_files)
+                    else:
+                        has_tests = (profile_root / "tests").is_dir()
+                    if not has_tests:
+                        raise RemoteCIError(
+                            "whole-suite command snapshot does not contain tests/"
+                        )
+                elif spec.command is not None:
                     selected = _profile_command_files(
                         spec.command, label="profiled command",
                         generated_node_id=spec.generated_node_id,
@@ -3840,55 +7101,109 @@ class RemoteRunner:
                     error=str(exc),
                 )
         if self.config.admission_mode == "box":
-            return self._run_resident_arm(spec)
+            return self._run_resident_arm(spec, admission_deadline=admission_deadline)
         node = self.nodes[spec.box]
         # An explicit box choice is a placement pin, not proof that the alias
         # still names the configured physical Studio. Verify on every run.
+        exclusive_per_box = bool(
+            command_override and command_override.exclusive_per_box
+        )
+        command_queue_wait = _command_queue_wait_seconds(
+            self.config, spec.command_id,
+        )
         deadline = (
             admission_deadline if admission_deadline is not None
-            else time.monotonic() + self.config.admission.max_wait_seconds
+            else time.monotonic() + command_queue_wait
         )
         placement = self.choose_box(
             requested=spec.box, deadline=deadline, _with_host=True,
+            **({"box_set": spec.box_set} if spec.box_set is not None else {}),
         )
         if not isinstance(placement, BoxPlacement):
             raise RemoteCIError("box selection did not return a measured destination")
-        if placement.box_name != spec.box:
-            raise RemoteCIError("box selection changed the requested placement")
-        # Keep every operation for this lease on the server verified during
-        # placement; lease identity is checked before work starts.
+        spec = replace(spec, box=placement.box_name)
+        # Pin the work-creating RPC to the destination verified by health.
+        # Follow-up operations use the configured box route after admission.
         node = self.nodes[placement.box_name].with_pinned_host(placement.peer_address)
         key: dict[str, str] | None = None
+        record: Mapping[str, Any] = {}
         started = False
         expected_owner = self._owner()
         try:
             if _request_cancelled(self.config, spec.request_id, spec.caller_identity):
                 return ArmOutcome(spec.arm, "cancelled", 130, None, cancelled=True)
-            enqueue_args = {
-                "request_id": spec.request_id, "arm": spec.arm,
-                "owner": expected_owner, "repo": self.config.repo,
-                "max_concurrent_seats": node.box.max_concurrent_seats,
-                "checkout_basename": self.config.checkout_basename,
-            }
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return ArmOutcome(spec.arm, "capacity", 75, None)
-            queue_wait_seconds = min(
-                self.config.admission.max_wait_seconds, remaining,
-            )
+                return ArmOutcome(
+                    spec.arm, "capacity", 75, None,
+                )
+            queue_wait_seconds = min(command_queue_wait, remaining)
             node_queue_wait_seconds = (
-                0 if self.config.fallback == "fail" else queue_wait_seconds
+                0 if self.config.fallback == "fail" and not exclusive_per_box
+                else queue_wait_seconds
             )
-            enqueue_args["queue_wait_seconds"] = node_queue_wait_seconds
-            record = node.call(
-                "enqueue",
-                _transport_timeout=(
-                    node_queue_wait_seconds + REMOTE_TRANSPORT_ALLOWANCE_SECONDS
-                ),
-                **enqueue_args,
-            )
-            key = {"run_dir": record["run_directory"], "lease_token": record["lease_token"]}
-            self._inflight.add((key["run_dir"], key["lease_token"]))
+
+            def prepare_enqueue(
+                selected: str | BoxPlacement,
+            ) -> tuple[RemoteNode, Mapping[str, Any]]:
+                selected_box = (
+                    selected.box_name if isinstance(selected, BoxPlacement) else selected
+                )
+                selected_node = self.nodes[selected_box].with_pinned_host(
+                    selected.peer_address if isinstance(selected, BoxPlacement)
+                    else self.nodes[selected_box].box.host
+                )
+                return selected_node, {
+                    "request_id": spec.request_id,
+                    "arm": spec.arm,
+                    "owner": expected_owner,
+                    "repo": self.config.repo,
+                    "max_concurrent_seats": (
+                        1 if exclusive_per_box
+                        else selected_node.box.max_concurrent_seats
+                    ),
+                    "exclusive_per_box": exclusive_per_box,
+                    "checkout_basename": self.config.checkout_basename,
+                    "queue_wait_seconds": node_queue_wait_seconds,
+                    "_transport_timeout": (
+                        node_queue_wait_seconds + REMOTE_TRANSPORT_ALLOWANCE_SECONDS
+                    ),
+                }
+
+            def persist_enqueue_box(
+                selected: str | BoxPlacement, _selected_node: RemoteNode,
+            ) -> None:
+                selected_box = (
+                    selected.box_name if isinstance(selected, BoxPlacement) else selected
+                )
+                persisted_box = _request_box_pin(spec.spool_path)
+                if persisted_box is not None and persisted_box != selected_box:
+                    _clear_request_box(spec.spool_path, persisted_box)
+                _persist_request_box(spec.spool_path, selected_box)
+
+            # The node creates the lease before enqueue replies. Reap must
+            # recognize it by request/arm until we can register its lease key.
+            pending = (spec.request_id, spec.arm)
+            self._pending_enqueues.add(pending)
+            try:
+                placement, node, record = self._admit_new_work(
+                    placement, "enqueue", with_host=True, deadline=deadline,
+                    prepare=prepare_enqueue, before_call=persist_enqueue_box,
+                    box_set=spec.box_set,
+                )
+                record = dict(record)
+                spec = replace(
+                    spec,
+                    box=(placement.box_name if isinstance(placement, BoxPlacement) else placement),
+                )
+                key = {"run_dir": record["run_directory"], "lease_token": record["lease_token"]}
+                self._inflight.add((key["run_dir"], key["lease_token"]))
+            finally:
+                self._pending_enqueues.discard(pending)
+            # Admission is pinned to the health-checked peer. Later lease
+            # operations follow the configured box alias so a saved route
+            # cannot strand the run after the client leaves that network.
+            node = self.nodes[spec.box]
             self._node_for_lease(node, record)
             if (record.get("state") == "queued"
                     and time.monotonic() >= deadline):
@@ -3900,7 +7215,11 @@ class RemoteRunner:
                 self._node_for_lease(node, record)
                 completed = record.get("result")
                 if isinstance(completed, Mapping) and completed.get("status") == "capacity-refused":
-                    return ArmOutcome(spec.arm, "capacity", 75, None, lease=record)
+                    reason = completed.get("reason")
+                    return ArmOutcome(
+                        spec.arm, "capacity", 75, None, lease=record,
+                        error=str(reason) if isinstance(reason, str) else None,
+                    )
                 if isinstance(completed, Mapping):
                     started = True
                     return self._watch(spec, node, key, expected_owner)
@@ -3922,7 +7241,9 @@ class RemoteRunner:
                         raise AmbiguousRemoteError(
                             f"could not confirm queued run {spec.request_id}/{spec.arm} was withdrawn"
                         )
-                    return ArmOutcome(spec.arm, "capacity", 75, None, lease=record)
+                    return ArmOutcome(
+                        spec.arm, "capacity", 75, None, lease=record,
+                    )
                 if (not first_status_after_enqueue
                         and not record.get("holder_alive")):
                     raise AdmissionError("node admission holder exited before admission")
@@ -3950,6 +7271,12 @@ class RemoteRunner:
                 "slot_dir": str(record.get("slot") or ""),
                 "checkout_dir": str(record.get("checkout_dir") or record.get("slot") or ""),
             }
+            source_checkout = None
+            if self.config.git_push_transport:
+                source_checkout = self._prepare_git_source(spec, node, key, record)
+                if source_checkout is not None:
+                    record = {**record, "checkout_dir": source_checkout}
+                    values["checkout_dir"] = source_checkout
             command = (
                 list(spec.command)
                 if spec.command is not None
@@ -3961,39 +7288,39 @@ class RemoteRunner:
                           test_command=self.config.runner.test_command,
                       ))
             )
+            command = list(_command_with_override(
+                command, command_override, cwd_relative=spec.cwd_relative,
+                profile_enabled=profile_enabled,
+                pytest_workers_cap=self.config.runner.pytest_workers_cap,
+            ))
             profile_env = {}
             if profile_enabled and self.config.checkout_basename:
-                profile_paths = [str(Path(values["checkout_dir"]).parent)]
+                checkout_dir = Path(values["checkout_dir"])
+                profile_paths = [str(checkout_dir.parent)]
+                runner_pythonpath = self.config.runner.env.get("PYTHONPATH", "")
+                for entry in runner_pythonpath.split(os.pathsep):
+                    if entry:
+                        path = Path(entry)
+                        profile_paths.append(str(path if path.is_absolute() else checkout_dir / path))
                 box_pythonpath = node.box.env.get("PYTHONPATH", "")
                 if box_pythonpath:
-                    profile_paths.append(box_pythonpath)
+                    profile_paths.extend(part for part in box_pythonpath.split(os.pathsep) if part)
                 profile_env["PYTHONPATH"] = os.pathsep.join(profile_paths)
             env = _build_command_environment(
                 spec.caller_env, self.config.runner.env, node.box.env,
                 profile_enabled=profile_enabled,
                 profile_env=profile_env,
             )
-            env.update({"GOALFLIGHT_REMOTE_CI_" + name.upper(): value for name, value in values.items()})
-            environment_recipe = dict(self.config.environment)
-            if "interpreter" in environment_recipe:
-                environment_recipe["interpreter"] = _expand_profile_value(
-                    environment_recipe["interpreter"], node.box.env,
-                    "environment.interpreter",
+            if command_override and command_override.whole_suite:
+                env[RESULT_ARTIFACT_LIMIT_ENV] = str(
+                    _result_artifact_limit_bytes(self.config.runner.env)
                 )
-                environment_recipe["version_probe"] = [
-                    _expand_profile_value(value, node.box.env, "environment.version_probe")
-                    for value in environment_recipe["version_probe"]
-                ]
-            base_overlays = [
-                {
-                    **overlay,
-                    "source": _expand_profile_value(
-                        overlay["source"], node.box.env,
-                        f"base_overlays[{index}].source",
-                    ),
-                }
-                for index, overlay in enumerate(self.config.base_overlays)
-            ]
+            env.update({"GOALFLIGHT_REMOTE_CI_" + name.upper(): value for name, value in values.items()})
+            environment_recipe = _expanded_environment_recipe(self.config, node.box)
+            base_overlays = _expanded_base_overlays(self.config, node.box)
+            seat_sibling_links = _expanded_seat_sibling_links(
+                self.config, node.box,
+            )
             env.update({
                 "GOALFLIGHT_REMOTE_CI_TEST_FILES_JSON": json.dumps(list(spec.test_files)),
                 "GOALFLIGHT_REMOTE_CI_OVERLAY_PATHS_JSON": json.dumps(
@@ -4024,6 +7351,8 @@ class RemoteRunner:
                     for name, probe in self.config.receipt_probes.items()
                 }),
                 "GOALFLIGHT_REMOTE_CI_BASE_OVERLAYS_JSON": json.dumps(base_overlays),
+                "GOALFLIGHT_REMOTE_CI_SEAT_SIBLING_LINKS_JSON": json.dumps(
+                    seat_sibling_links),
                 "GOALFLIGHT_REMOTE_CI_PYTHON_INTERPRETER": node.box.python_interpreter,
                 "GOALFLIGHT_REMOTE_CI_CHECKOUT_BASENAME": self.config.checkout_basename,
                 "GOALFLIGHT_REMOTE_CI_EXPECTED_HOSTNAME": node.box.expected_hostname or "",
@@ -4037,6 +7366,9 @@ class RemoteRunner:
                 "GOALFLIGHT_REMOTE_CI_EMIT_RECEIPT": (
                     "1" if spec.command is not None or profile_enabled or command_override else "0"
                 ),
+                "GOALFLIGHT_REMOTE_CI_EMIT_REPORT_LOG": (
+                    "1" if command_override and command_override.whole_suite else "0"
+                ),
                 "GOALFLIGHT_REMOTE_CI_QUEUE_WAIT_SECONDS": str(self.config.admission.queue_wait_seconds),
                 "GOALFLIGHT_REMOTE_CI_PROJECT_ID": self.config.repo,
                 "GOALFLIGHT_REMOTE_CI_POLICY_OUTCOME": (
@@ -4044,44 +7376,60 @@ class RemoteRunner:
                 ),
             })
             bundle_path = spec.bundle_path
-            if (spec.snapshot_root is not None and spec.snapshot_ref
+            bundle_transfer = None
+            bundle_basis_record = None
+            if (source_checkout is None
+                    and spec.snapshot_root is not None and spec.snapshot_ref
                     and spec.bundle_path is not None):
-                basis = None
-                try:
-                    response = node.call(
-                        "bundle-basis", repo=self.config.repo,
-                        lease_id=record["lease_id"],
-                        lease_token=record["lease_token"],
-                        _transport_timeout=BUNDLE_BASIS_TIMEOUT_SECONDS,
-                    )
-                    candidate = response.get("commit") if isinstance(response, Mapping) else None
-                    if isinstance(candidate, str):
-                        basis = candidate
-                except RemoteCIError:
-                    # An unreadable basis requires a self-contained bundle.
-                    basis = None
-                bundle_deadline = (
-                    time.monotonic() + BUNDLE_PREPARATION_TIMEOUT_SECONDS
+                bundle_path, _basis = self._prepare_request_bundle_with_basis(
+                    spec, node, record,
+                    transport_timeout=BUNDLE_BASIS_TIMEOUT_SECONDS,
+                    admission_deadline=None,
+                    lease_id=record["lease_id"],
+                    lease_token=record["lease_token"],
                 )
-                bundle_path = _create_snapshot_bundle(
-                    spec.snapshot_root, spec.snapshot_ref, spec.bundle_path,
-                    spec.snapshot_sha or spec.sha, basis,
-                    deadline=bundle_deadline,
-                )
-            if bundle_path is not None:
+                bundle_basis_record = record.get("bundle_basis")
+            env.pop("GOALFLIGHT_REMOTE_CI_JOB_CHECKOUT", None)
+            if source_checkout is not None:
+                bundle_bytes = 0
+            elif bundle_path is not None:
                 try:
                     bundle_bytes = bundle_path.stat().st_size
                 except OSError:
                     bundle_bytes = None
                 try:
-                    remote_bundle = node.transfer_bundle(bundle_path, key["run_dir"])
+                    transfer_started = time.monotonic()
+                    transfer_node = (
+                        self._fresh_pinned_node(node, record)
+                        if Path(node.box.remote_exec[0]).name == "ssh"
+                        else node
+                    )
+                    remote_bundle = transfer_node.transfer_bundle(
+                        bundle_path, key["run_dir"],
+                    )
+                    if not _candidate_bundle_extra_refs(spec):
+                        _remove_request_spool_bundle(self.config, bundle_path)
                 except RemoteCIError as exc:
+                    bundle_transfer = exc.bundle_transfer
+                    if (not isinstance(bundle_transfer, dict)
+                            and bundle_bytes is not None):
+                        bundle_transfer = _bundle_transfer_metrics(
+                            0, time.monotonic() - transfer_started, False,
+                            bundle_bytes=bundle_bytes,
+                        )
                     return ArmOutcome(spec.arm, "setup-failed", 2, None,
                                       error=str(exc), lease=record,
-                                      bundle_bytes=bundle_bytes)
+                                      bundle_bytes=bundle_bytes,
+                                      bundle_transfer=bundle_transfer)
+                if bundle_bytes is not None:
+                    bundle_transfer = _bundle_transfer_metrics(
+                        bundle_bytes, time.monotonic() - transfer_started, True,
+                        bundle_bytes=bundle_bytes,
+                    )
                 env["GOALFLIGHT_REMOTE_CI_SOURCE_BUNDLE"] = remote_bundle
             else:
                 bundle_bytes = 0
+                bundle_transfer = None
             if not record.get("command_present"):
                 self._node_for_lease(node, record)
                 if _request_cancelled(self.config, spec.request_id, spec.caller_identity):
@@ -4089,12 +7437,15 @@ class RemoteRunner:
                         spec.arm, "cancelled", 130, None, cancelled=True, lease=record,
                     )
                 started = True
-                slot = Path(record.get("slot") or "")
-                checkout = Path(record.get("checkout_dir") or slot)
+                checkout = Path(values["checkout_dir"])
                 cwd = checkout / spec.cwd_relative if spec.cwd_relative else checkout
                 command_spec = {
                     "argv": command, "env": env,
                     "timeout": self.config.runner.timeout_seconds,
+                    "wall_timeout": (
+                        command_override.wall_timeout_seconds
+                        if command_override is not None else None
+                    ),
                     "cwd": str(cwd),
                     "emit_receipt": (
                         spec.command is not None or profile_enabled or command_override is not None
@@ -4107,9 +7458,19 @@ class RemoteRunner:
             else:
                 started = True
             outcome = self._watch(spec, node, key, expected_owner)
-            return replace(outcome, bundle_bytes=bundle_bytes)
+            if (isinstance(bundle_basis_record, Mapping)
+                    and outcome.lease is not None):
+                outcome_lease = dict(outcome.lease)
+                outcome_lease["bundle_basis"] = dict(bundle_basis_record)
+                outcome = replace(outcome, lease=outcome_lease)
+            return replace(
+                outcome, bundle_bytes=bundle_bytes,
+                bundle_transfer=bundle_transfer,
+            )
         except BaseException as exc:
             if isinstance(exc, RemoteCIError):
+                if key is None and isinstance(exc, NoCapacityAvailable):
+                    raise
                 cleanup_timeout = (
                     REMOTE_TRANSPORT_ALLOWANCE_SECONDS if not started else 30.0
                 )
@@ -4118,7 +7479,7 @@ class RemoteRunner:
                     transport_timeout=cleanup_timeout,
                 )
                 raise AmbiguousRemoteError(
-                    f"remote run {spec.request_id}/{spec.arm} has no clean verified outcome: {exc}"
+                    f"remote run {spec.request_id}/{spec.arm} has no clean verified outcome: {exc}",
                 ) from exc
             raise
         finally:
@@ -4147,20 +7508,57 @@ class RemoteRunner:
     def _watch(self, spec: ArmSpec, node: RemoteNode, key: dict[str, str],
                expected_owner: Mapping[str, Any]) -> ArmOutcome:
         phase = "setup"
-        phase_budgets = _remote_phase_budgets(self.config)
-        phase_deadline = time.monotonic() + phase_budgets[phase]
+        phase_budgets = _remote_phase_budgets(self.config, spec.command_id)
+        watch_started = time.monotonic()
+        overall_result_deadline = watch_started + sum(phase_budgets.values())
+        phase_deadline = watch_started + phase_budgets[phase]
         execution_timed_out = False
         timeout_cancelled = False
         cancel_requested = False
-        while True:
-            record = self._status(node, key, phase="watch status")
-            raw_identity = record.get("remote_run")
-            identity = (RemoteRunIdentity.from_mapping(raw_identity)
-                        if isinstance(raw_identity, Mapping) else None)
-            if getattr(node, "pinned_host", None) is not None:
-                self._node_for_lease(node, record)
-            if (_request_cancel_path(self.config, spec.request_id).exists()
-                    and not cancel_requested):
+        last_record: Mapping[str, Any] | None = None
+        status_force_no_multiplexing = False
+        post_deadline_collection_attempted = False
+
+        def heartbeat_is_fresh(record: Mapping[str, Any]) -> bool:
+            state = record.get("state")
+            heartbeat_at = record.get("heartbeat_at")
+            if (state not in {"admitted", "running"}
+                    or not isinstance(heartbeat_at, (int, float))
+                    or isinstance(heartbeat_at, bool)):
+                return False
+            heartbeat_age = time.time() - heartbeat_at
+            return -5.0 <= heartbeat_age <= _remote_heartbeat_stale_seconds(self.config)
+
+        def publish_heartbeat(record: Mapping[str, Any]) -> None:
+            if heartbeat_is_fresh(record) and spec.spool_path is not None:
+                lease_progress = {
+                    name: record[name] for name in (
+                        "state", "heartbeat_at", "box", "ticket",
+                    ) if name in record
+                }
+                _publish_request_result(
+                    self.config, spec.spool_path,
+                    {
+                        "schema": RESULT_SCHEMA,
+                        "request_id": spec.request_id,
+                        "status": "SUBMITTED",
+                        spec.arm: {
+                            "status": "submitted", "lease": lease_progress,
+                            "remote_ticket_accepted": True,
+                        },
+                        "remote_ticket_accepted": True,
+                    },
+                )
+
+        def process_cancel_request(record: Mapping[str, Any] | None) -> None:
+            nonlocal cancel_requested, timeout_cancelled, phase
+            nonlocal phase_deadline, overall_result_deadline
+            if (_request_cancelled(
+                    self.config, spec.request_id, spec.caller_identity,
+            ) and not cancel_requested):
+                raw_identity = record.get("remote_run") if record is not None else None
+                identity = (RemoteRunIdentity.from_mapping(raw_identity)
+                            if isinstance(raw_identity, Mapping) else None)
                 try:
                     if identity is not None:
                         result = node.call("cancel", **key, identity=identity.to_dict(),
@@ -4170,18 +7568,184 @@ class RemoteRunner:
                                            expected_owner=dict(expected_owner))
                     timeout_cancelled = result.get("status") in {"cancelled", "finished"}
                 except RemoteCIError:
-                    pass
+                    return
                 cancel_requested = True
                 phase = "finalization"
                 phase_deadline = time.monotonic() + phase_budgets[phase]
+                overall_result_deadline = max(
+                    overall_result_deadline, phase_deadline,
+                )
+
+        def status_retry_tick() -> None:
+            process_cancel_request(last_record)
+            if last_record is not None:
+                publish_heartbeat(last_record)
+
+        def current_retry_phase_deadline() -> float | None:
+            if (phase == "execution" and last_record is not None
+                    and heartbeat_is_fresh(last_record)):
+                return None
+            return phase_deadline
+
+        def collect_status() -> Mapping[str, Any] | None:
+            nonlocal post_deadline_collection_attempted
+
+            def collect_after_deadline() -> Mapping[str, Any] | None:
+                nonlocal post_deadline_collection_attempted
+                post_deadline_collection_attempted = True
+                # Bound three status RPCs, with room for their retry backoffs.
+                collection_deadline = (
+                    time.monotonic()
+                    + 4 * REMOTE_STATUS_TIMEOUT_SECONDS
+                )
+                return self._status(
+                    node, key, phase="watch status",
+                    overall_deadline=collection_deadline,
+                    phase_deadline=None,
+                    disable_multiplexing=status_force_no_multiplexing,
+                    on_retry=status_retry_tick,
+                    max_attempts=3,
+                )
+
+            if time.monotonic() >= overall_result_deadline:
+                if post_deadline_collection_attempted:
+                    return last_record
+                return collect_after_deadline()
+            try:
+                return self._status(
+                    node, key, phase="watch status",
+                    overall_deadline=lambda: overall_result_deadline,
+                    phase_deadline=current_retry_phase_deadline,
+                    disable_multiplexing=status_force_no_multiplexing,
+                    on_retry=status_retry_tick,
+                )
+            except RemoteTransportTimeoutError:
+                if (post_deadline_collection_attempted
+                        or time.monotonic() < overall_result_deadline):
+                    raise
+                return collect_after_deadline()
+
+        while True:
+            try:
+                record = collect_status()
+            except RemoteTransportTimeoutError:
+                if not post_deadline_collection_attempted or last_record is None:
+                    raise
+                status_force_no_multiplexing = True
+                record = last_record
+            if (record is None and post_deadline_collection_attempted
+                    and last_record is None):
+                result = node.call(
+                    "release", **key, expected_owner=dict(expected_owner),
+                )
+                timeout_cancelled = result.get("status") in {"cancelled", "finished"}
+                return ArmOutcome(
+                    spec.arm, "timeout", 124, None, None,
+                    timed_out=True, cancelled=timeout_cancelled,
+                    error=None if timeout_cancelled
+                    else "remote cancellation identity unknown",
+                )
+            if record is None:
+                status_force_no_multiplexing = True
+                if last_record is None:
+                    now = time.monotonic()
+                    if phase == "setup" and now >= phase_deadline:
+                        raise AmbiguousRemoteError(
+                            "remote setup exceeded its 300 second wait deadline"
+                        )
+                    if phase == "finalization" and now >= phase_deadline:
+                        if execution_timed_out:
+                            return ArmOutcome(
+                                spec.arm, "timeout", 124, None, None,
+                                timed_out=True, cancelled=timeout_cancelled,
+                                error=None if timeout_cancelled
+                                else "remote cancellation identity unknown",
+                            )
+                        if cancel_requested:
+                            return ArmOutcome(
+                                spec.arm, "cancelled", 130, None, None,
+                                cancelled=True,
+                                error="remote cancellation did not finish before its deadline",
+                            )
+                        raise AmbiguousRemoteError(
+                            "remote finalization exceeded its 300 second wait deadline"
+                        )
+                    continue
+                record = last_record
+            else:
+                last_record = record
+                status_force_no_multiplexing = False
+            raw_identity = record.get("remote_run")
+            identity = (RemoteRunIdentity.from_mapping(raw_identity)
+                        if isinstance(raw_identity, Mapping) else None)
+            if getattr(node, "pinned_host", None) is not None:
+                self._node_for_lease(node, record)
+            process_cancel_request(record)
+            request_abandoned = (
+                spec.spool_path is not None
+                and _request_is_abandoned(self.config, spec.spool_path)
+            )
+            if (request_abandoned and record.get("state") == "released"
+                    and spec.spool_path is not None):
+                _publish_request_result(
+                    self.config, spec.spool_path,
+                    cancel_confirmed_box=spec.box,
+                )
+            elif (request_abandoned and record.get("result") is not None
+                  and not post_deadline_collection_attempted):
+                # Completion is not release confirmation. Keep polling so the
+                # drain tombstone stays until the node has dropped the lease,
+                # while another status RPC can still observe that release.
+                self.sleeper(self.config.poll_seconds)
+                continue
             completed = record.get("result")
+            if post_deadline_collection_attempted and completed is None:
+                if not cancel_requested and not execution_timed_out:
+                    if identity is None:
+                        result = node.call(
+                            "release", **key, expected_owner=dict(expected_owner),
+                        )
+                    else:
+                        result = node.call(
+                            "cancel", **key, identity=identity.to_dict(),
+                            expected_owner=dict(expected_owner),
+                        )
+                    timeout_cancelled = result.get("status") in {"cancelled", "finished"}
+                is_timed_out = execution_timed_out or not cancel_requested
+                error = None if timeout_cancelled else (
+                    "remote cancellation did not finish before its deadline"
+                    if cancel_requested and not execution_timed_out
+                    else "remote cancellation identity unknown"
+                )
+                return ArmOutcome(
+                    spec.arm, "timeout" if is_timed_out else "cancelled",
+                    124 if is_timed_out else 130, None, identity,
+                    timed_out=is_timed_out, cancelled=timeout_cancelled,
+                    error=error, lease=record,
+                )
             if completed is not None:
                 kind = completed.get("status")
+                if kind == "MEMORY_LIMIT":
+                    return _memory_limit_arm_outcome(
+                        spec, record, identity, completed,
+                    )
                 setup_failure_type = completed.get("setup_failure_type")
                 if not isinstance(setup_failure_type, str) or not setup_failure_type:
                     setup_failure_type = None
                 if kind == "capacity-refused":
-                    return ArmOutcome(spec.arm, "capacity", 75, None, identity, lease=record)
+                    reason = completed.get("reason")
+                    return ArmOutcome(
+                        spec.arm, "capacity", 75, None, identity, lease=record,
+                        error=str(reason) if isinstance(reason, str) else None,
+                    )
+                if kind == "artifact-limit":
+                    error = completed.get("error")
+                    return ArmOutcome(
+                        spec.arm, "artifact-limit", 125, None, identity,
+                        error=error if isinstance(error, str)
+                        else "remote result artifact exceeded its size cap",
+                        lease=record, remote_ticket_accepted=True,
+                    )
                 if kind == "cancelled":
                     if execution_timed_out:
                         return ArmOutcome(spec.arm, "timeout", 124, None, identity,
@@ -4190,11 +7754,27 @@ class RemoteRunner:
                     return ArmOutcome(spec.arm, "cancelled", int(completed.get("returncode", 130)),
                                       None, identity, cancelled=True,
                                       lease=record)
+                if kind == "killed-by-deadline":
+                    deadline_kind = completed.get("deadline_kind")
+                    deadline_error = (
+                        f"killed-by-deadline/{deadline_kind or 'unknown'}: "
+                        f"wall={completed.get('wall_seconds')}s "
+                        f"cpu={completed.get('cpu_seconds')}s "
+                        f"last_progress={completed.get('last_progress')} bytes"
+                    )
+                    return ArmOutcome(spec.arm, "killed-by-deadline", 124, None, identity,
+                                      timed_out=True, cancelled=True, lease=record,
+                                      error=deadline_error)
                 if kind == "deadline" or completed.get("timed_out"):
                     return ArmOutcome(spec.arm, "timeout", 124, None, identity,
                                       timed_out=True, cancelled=True,
                                       lease=record)
-                exit_known = completed.get("exit_known") is True
+                workload_returncode = completed.get("returncode")
+                exit_known = (
+                    completed.get("exit_known") is True
+                    and isinstance(workload_returncode, int)
+                    and not isinstance(workload_returncode, bool)
+                )
                 command_started = completed.get("command_started") is True
                 completed_error = completed.get("error")
                 if not isinstance(completed_error, str) or not completed_error.strip():
@@ -4210,13 +7790,13 @@ class RemoteRunner:
                     if tail.get("truncated") is True:
                         stderr_tail = f"{stderr_tail} (stderr tail truncated)"
                 setup_error = completed_error or stderr_tail or "remote setup failed"
-                if ((kind == "setup-failed" or not exit_known)
-                        and not command_started):
+                if not exit_known and not command_started:
                     return ArmOutcome(spec.arm, "setup-failed", 2, None, identity,
                                       error=setup_error,
                                       lease=record,
                                       setup_failure_type=setup_failure_type)
                 omitted: list[str] = []
+                receipt_valid = False
                 try:
                     streams = completed.get("streams")
                     if not isinstance(streams, Mapping):
@@ -4232,7 +7812,32 @@ class RemoteRunner:
                             omitted_bytes = tail.get("omitted_bytes")
                             if isinstance(omitted_bytes, int) and omitted_bytes > 0:
                                 omitted.append(f"{name} omitted {omitted_bytes} bytes")
-                    receipt = receipt_from_output("\n".join(output_parts))
+                    try:
+                        receipt = receipt_from_output("\n".join(output_parts))
+                    except ReceiptError as tail_error:
+                        try:
+                            fetch_node = node
+                            if (isinstance(node, RemoteNode)
+                                    and Path(node.box.remote_exec[0]).name == "ssh"):
+                                fetch_node = self._fresh_pinned_node(node, record)
+                            snapshot = streams.get("stdout")
+                            fetched_stdout, fetched_truncated, fetched_omitted = (
+                                self._fetch_verified_stream_tail(
+                                    fetch_node, key, "stdout", snapshot,
+                                )
+                            )
+                            output_parts[0] = fetched_stdout
+                            omitted = [
+                                detail for detail in omitted
+                                if not detail.startswith("stdout omitted ")
+                            ]
+                            if fetched_truncated and fetched_omitted > 0:
+                                omitted.append(f"stdout omitted {fetched_omitted} bytes")
+                            receipt = receipt_from_output("\n".join(output_parts))
+                        except (RemoteCIError, ReceiptError, OSError, ValueError) as fetch_error:
+                            raise ReceiptError(
+                                f"{tail_error}; verified stdout fetch failed: {fetch_error}"
+                            ) from fetch_error
                     execution_argv = (
                         spec.command if spec.command is not None
                         else self.config.runner.command
@@ -4242,10 +7847,15 @@ class RemoteRunner:
                             or self._normalize_hostname(sampled_hostname)
                             != self._normalize_hostname(receipt.hostname)):
                         raise ReceiptError("receipt hostname differs from the measured node")
+                    receipt_valid = True
+                    artifacts = self._fetch_command_artifacts(
+                        spec, node, key, record,
+                    )
                     receipt = replace(
                         receipt,
                         metadata={
                             **receipt.metadata,
+                            **({"result_artifacts": artifacts} if artifacts else {}),
                             "box_id": spec.box,
                             "expected_hostname": self.config.boxes[spec.box].expected_hostname,
                             "measured_hostname": sampled_hostname,
@@ -4256,45 +7866,76 @@ class RemoteRunner:
                             ),
                         },
                     )
+                except ResultArtifactUnavailableError as exc:
+                    workload_returncode = completed.get("returncode")
+                    if (isinstance(workload_returncode, bool)
+                            or not isinstance(workload_returncode, int)):
+                        workload_returncode = 2
+                    known_exit = _known_exit_collection_outcome(
+                        spec, record, completed, identity,
+                        f"result artifact unavailable: {exc}",
+                    )
+                    if known_exit is not None:
+                        return known_exit
+                    return ArmOutcome(
+                        spec.arm, "missing-output", workload_returncode, None, identity,
+                        error=f"missing-output: {exc}", lease=record,
+                        remote_ticket_accepted=True,
+                    )
                 except ReceiptError as exc:
-                    if "hostname differs" in str(exc):
-                        return ArmOutcome(spec.arm, "setup-failed", 2, None, identity,
-                                          error=str(exc), lease=record,
-                                          setup_failure_type=setup_failure_type)
                     if omitted:
                         exc = ReceiptError(f"{exc}; truncated output: {', '.join(omitted)}")
                     if stderr_tail and stderr_tail not in str(exc):
                         exc = ReceiptError(f"{exc}; stderr tail: {stderr_tail}")
+                    invalid_receipt = _known_exit_invalid_receipt_outcome(
+                        spec, record, completed, identity, str(exc),
+                    ) if not receipt_valid else None
+                    if invalid_receipt is not None:
+                        return invalid_receipt
+                    if receipt_valid and exit_known:
+                        return ArmOutcome(
+                            spec.arm, "red", workload_returncode, None, identity,
+                            error=str(exc), lease=record,
+                            remote_ticket_accepted=True,
+                        )
                     return ArmOutcome(spec.arm, "setup-failed", 2, None, identity,
                                       error=str(exc), lease=record,
                                       setup_failure_type=setup_failure_type)
-                if ((kind == "setup-failed" or not exit_known)
-                        and not command_started):
+                if not exit_known and not command_started:
                     return ArmOutcome(spec.arm, "setup-failed", 2, None, identity,
                                       error=setup_error,
                                       lease=record,
                                       setup_failure_type=setup_failure_type)
-                if kind == "setup-failed" or not exit_known:
+                if not exit_known:
                     return ArmOutcome(spec.arm, "setup-failed", 2, None, identity,
                                       error=completed_error or stderr_tail or "remote exit status unknown",
                                       lease=record,
                                       setup_failure_type=setup_failure_type)
-                returncode = completed["returncode"]
+                returncode = workload_returncode
                 status = (
-                    "green" if returncode == 0
+                    "green" if kind != "setup-failed" and returncode == 0
                     and _receipt_is_green(receipt) else "red"
                 )
                 return ArmOutcome(spec.arm, status, returncode, receipt, identity, lease=record)
             now = time.monotonic()
             state = record.get("state")
+            heartbeat_fresh = heartbeat_is_fresh(record)
+            publish_heartbeat(record)
             if phase == "setup" and (
                     (state == "running" and record.get("command_started") is True)
                     or (state is None and identity is not None)):
                 phase = "execution"
-                phase_deadline = now + self.config.runner.timeout_seconds
+                phase_deadline = now + phase_budgets["execution"]
+                overall_result_deadline = max(
+                    overall_result_deadline,
+                    phase_deadline + phase_budgets["finalization"],
+                )
             if state in {"draining", "released"} and phase != "finalization":
                 phase = "finalization"
                 phase_deadline = now + phase_budgets[phase]
+                overall_result_deadline = max(
+                    overall_result_deadline, phase_deadline,
+                )
             if identity is None:
                 if not record.get("holder_alive"):
                     raise AmbiguousRemoteError(
@@ -4302,7 +7943,7 @@ class RemoteRunner:
                 if phase == "setup" and now >= phase_deadline:
                     raise AmbiguousRemoteError(
                         "remote setup exceeded its 300 second wait deadline")
-                if phase == "execution" and now >= phase_deadline:
+                if phase == "execution" and now >= phase_deadline and not heartbeat_fresh:
                     raise AmbiguousRemoteError(
                         "remote execution timed out before its identity could be verified")
                 if phase == "finalization" and now >= phase_deadline:
@@ -4328,13 +7969,17 @@ class RemoteRunner:
                 raise RemoteCIError("node holder died without a result; remote identity is unknown")
             if phase == "setup" and now >= phase_deadline:
                 raise AmbiguousRemoteError("remote setup exceeded its 300 second deadline")
-            if phase == "execution" and now >= phase_deadline:
+            if (phase == "execution" and now >= phase_deadline
+                    and not heartbeat_fresh):
                 result = node.call("cancel", **key, identity=identity.to_dict(),
                                    expected_owner=dict(expected_owner))
                 timeout_cancelled = result["status"] in {"cancelled", "finished"}
                 execution_timed_out = True
                 phase = "finalization"
                 phase_deadline = now + phase_budgets[phase]
+                overall_result_deadline = max(
+                    overall_result_deadline, phase_deadline,
+                )
             elif phase == "finalization" and now >= phase_deadline:
                 if execution_timed_out:
                     return ArmOutcome(
@@ -4356,9 +8001,8 @@ class RemoteRunner:
     def reap(self) -> list[dict[str, Any]]:
         results = []
         for name, node in self.nodes.items():
-            # The list call discovers durable routes; lease operations below
-            # use destination_address from each record.
-            for record in node.call("list"):
+            # The configured box alias is the route for all lease operations.
+            for record in node.call("list", active_only=True):
                 if record.get("state") == "UNREADABLE":
                     results.append({
                         "box": name, "lease_id": None, "status": "unreadable",
@@ -4387,6 +8031,7 @@ class RemoteRunner:
                 forgotten = (
                     alive is True
                     and self._owns(record)
+                    and (record.get("request_id"), record.get("arm")) not in self._pending_enqueues
                     and self._lease_key(record) not in self._inflight
                 )
                 if forgotten:
@@ -4446,6 +8091,23 @@ def _arm_is_red(outcome: Mapping[str, Any] | ArmOutcome) -> bool:
         return True
 
 
+def _missing_output_reason(value: Mapping[str, Any]) -> str | None:
+    error = value.get("error")
+    if not isinstance(error, str):
+        return None
+    if error.startswith("missing-output:") or error.startswith("exit-unknown, output missing"):
+        return error
+    return None
+
+
+def _result_has_missing_output(result: Mapping[str, Any]) -> bool:
+    return any(
+        isinstance(result.get(name), Mapping)
+        and _missing_output_reason(result[name]) is not None
+        for name in ("base", "candidate")
+    )
+
+
 def matched_pair_verdict(base: ArmOutcome | Mapping[str, Any], candidate: ArmOutcome | Mapping[str, Any]) -> dict[str, Any]:
     """Return a verdict where BASE collection ImportErrors are RED."""
     # The pair prevents a candidate-only green from hiding a broken tip.
@@ -4462,8 +8124,16 @@ def matched_pair_verdict(base: ArmOutcome | Mapping[str, Any], candidate: ArmOut
             )
         return set()
 
-    base_failures = failures(base)
-    candidate_failures = failures(candidate)
+    def has_receipt(value: ArmOutcome | Mapping[str, Any]) -> bool:
+        receipt = value.receipt if isinstance(value, ArmOutcome) else value.get("receipt")
+        return isinstance(receipt, (RemoteReceipt, Mapping))
+
+    if has_receipt(base) and has_receipt(candidate):
+        base_failures = failures(base)
+        candidate_failures = failures(candidate)
+    else:
+        base_failures = set()
+        candidate_failures = set()
     base_dict = base.to_dict() if isinstance(base, ArmOutcome) else dict(base)
     candidate_dict = candidate.to_dict() if isinstance(candidate, ArmOutcome) else dict(candidate)
     return {
@@ -4524,12 +8194,12 @@ def build_pair_specs(request: Mapping[str, Any], config: DaemonConfig) -> tuple[
         "receipt_metadata": dict(request.get("receipt_metadata", {})),
         "caller_identity": request.get("caller_identity"),
         "spool_path": Path(request["_spool_path"]) if request.get("_spool_path") else None,
+        "box_set": tuple(request["box_set"]) if request.get("box_set") is not None else None,
     }
     snapshot_root = Path(request["snapshot_root"]) if request.get("snapshot_root") else None
     if (config.admission_mode != "box"
+            and config.fallback != "queue"
             and not _request_has_resident_ticket_checkpoint(request)):
-        # Blocking mode historically runs BASE against the same candidate
-        # snapshot and bundle as CANDIDATE, then overlays the candidate tests.
         common.update(
             snapshot_sha=str(request.get("snapshot_sha", common["candidate_sha"])),
             bundle_path=(Path(request["bundle_path"])
@@ -4602,9 +8272,11 @@ def _publish_pair_recheck_count(request: Mapping[str, Any], runner: RemoteRunner
     request_id = str(request["request_id"])
     queued = runner.config.queue_dir / f"{request_id}.json"
     if queued.is_file():
-        selected = json.loads(queued.read_text(encoding="utf-8"))
+        selected = _daemon_request_from_disk(
+            json.loads(queued.read_text(encoding="utf-8")),
+        )
         selected["_pair_rechecked_ids"] = count
-        _atomic_write_json(queued, selected)
+        _atomic_write_json(queued, _daemon_request_for_disk(selected))
 
 
 def _pin_request_box(
@@ -4612,62 +8284,119 @@ def _pin_request_box(
     deadline: float | None = None,
 ) -> dict[str, Any]:
     selected = dict(request)
-    if selected.get("box") is not None and selected["box"] not in excluding:
+    if deadline is None:
+        timeout = getattr(getattr(runner.config, "runner", None), "timeout_seconds", 1.0)
+        deadline = time.monotonic() + timeout
+    pinned_box = selected.get("box")
+    if isinstance(pinned_box, str) and pinned_box not in excluding:
         return selected
-    if deadline is not None:
-        box = runner.choose_box(excluding=excluding, deadline=deadline)
-    else:
-        box = runner.choose_box(excluding=excluding) if excluding else runner.choose_box()
-    selected["box"] = box
-    request_id = str(selected["request_id"])
-    queued = runner.config.queue_dir / f"{request_id}.json"
-    if queued.is_file():
-        # Keep both arms of the matched request pinned to one measured box.
-        _persist_daemon_request(queued, selected)
+    box_set = selected.get("box_set")
+    placement = runner.choose_box(
+        excluding=excluding, deadline=deadline,
+        **({"box_set": box_set} if box_set is not None else {}),
+    )
+    selected["box"] = (
+        placement.box_name if isinstance(placement, BoxPlacement) else placement
+    )
     return selected
 
 
 def _run_arm_with_placement_retries(
-    request: Mapping[str, Any], runner: RemoteRunner, spec: ArmSpec,
-    *, deadline: float,
+    request: Mapping[str, Any], runner: RemoteRunner, spec: ArmSpec, *,
+    deadline: float, pinned_at_entry: bool | None = None,
 ) -> ArmOutcome:
-    tried: set[str] = set()
+    started = request.get("_admission_started_at", time.monotonic())
     selected = dict(request)
-    selected["box"] = spec.box
-    boxes = max(1, len(runner.config.boxes))
-    current = spec
-    unknown_health: HealthProbeUnknown | None = None
+    boxes = set(getattr(runner.config, "boxes", {}))
+    tried: set[str] = set()
+    latest_error: RemoteCIError | None = None
+    capacity_seen = False
+    retry_delay = max(0.005, getattr(runner.config, "poll_seconds", 0.05))
+
+    def wait_for_capacity() -> None:
+        nonlocal retry_delay
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            waited = max(0.0, time.monotonic() - started)
+            raise NoCapacityAvailable(
+                f"remote request timed out waiting for Studio capacity after "
+                f"{waited:.1f}s; {latest_error or 'capacity remained unavailable'}"
+            ) from latest_error
+        sleeper = getattr(runner, "sleeper", None) or time.sleep
+        sleeper(min(retry_delay, remaining))
+        retry_delay = min(retry_delay * 2, 1.0)
+        tried.clear()
+
     while True:
-        remaining = max(0.0, deadline - time.monotonic())
-        available = max(1, boxes - len(tried))
-        attempt_deadline = min(deadline, time.monotonic() + remaining / available)
+        recovering = _request_has_resident_ticket_checkpoint(selected)
+        if time.monotonic() >= deadline and not recovering:
+            wait_for_capacity()
+        current = spec
         try:
-            outcome = runner.run_arm(current, admission_deadline=attempt_deadline)
-        except HealthProbeUnknown as exc:
-            unknown_health = exc
-            outcome = None
-        except NoHealthyBox:
-            outcome = None
-        if outcome is not None and outcome.status != "capacity":
-            return outcome
-        tried.add(current.box)
-        if time.monotonic() >= deadline or len(tried) >= boxes:
-            if outcome is not None:
-                if unknown_health is not None and outcome.status == "capacity":
-                    raise unknown_health
+            if not recovering:
+                selected = _pin_request_box(
+                    selected, runner, excluding=tuple(sorted(tried)), deadline=deadline,
+                )
+            box = selected.get("box")
+            if isinstance(box, str):
+                current = replace(spec, box=box)
+                if isinstance(request, MutableMapping):
+                    request["box"] = box
+            if (recovering
+                    and getattr(runner.config, "admission_mode", None) != "box"):
+                outcome = runner._run_resident_arm(current, admission_deadline=deadline)
+            else:
+                outcome = runner.run_arm(current, admission_deadline=deadline)
+            queue_expired = _expired_queue_without_execution({"candidate": outcome.to_dict()})
+            if outcome.status not in {"capacity", "expired"} and not queue_expired:
                 return outcome
-            if unknown_health is not None:
-                raise unknown_health
-            raise NoHealthyBox("no Studio with headroom remains after placement retries")
-        try:
-            selected = _pin_request_box(
-                selected, runner, excluding=tuple(sorted(tried)), deadline=deadline,
+            if queue_expired:
+                # Expiry before execution releases the ticket; placement may try
+                # another box with the same remaining request budget.
+                _save_resident_arm(spec.spool_path, spec.arm, {})
+                resident = dict(selected.get("_resident") or {})
+                arms = dict(resident.get("arms") or {})
+                arms.pop(spec.arm, None)
+                selected["_resident"] = {**resident, "arms": arms}
+                recovering = False
+                pinned_at_entry = False
+            latest_error = NoCapacityAvailable(
+                f"admission reason: {outcome.error or 'capacity remained unavailable'}"
             )
-        except NoHealthyBox:
-            if unknown_health is not None:
-                raise unknown_health
-            raise
-        current = replace(current, box=str(selected["box"]))
+            capacity_seen = True
+            if outcome.remote_ticket_accepted is True and not queue_expired:
+                # A resident ticket owns its box until collected or withdrawn.
+                wait_for_capacity()
+                continue
+        except (NoCapacityAvailable, HealthProbeUnknown) as exc:
+            latest_error = exc
+            capacity_seen = True
+            if (isinstance(exc, HealthProbeUnknown)
+                    and getattr(runner.config, "fallback", None) == "queue"
+                    and not pinned_at_entry and not recovering):
+                box = selected.get("box")
+                if isinstance(box, str):
+                    _abandon_request_box(selected, spec.spool_path, box)
+                wait_for_capacity()
+                continue
+        except NoHealthyBox as exc:
+            latest_error = exc
+            if not selected.get("box") or pinned_at_entry:
+                raise
+
+        failed_box = selected.get("box")
+        if pinned_at_entry or recovering or not isinstance(failed_box, str):
+            wait_for_capacity()
+            continue
+        repeated_box = failed_box in tried
+        tried.add(failed_box)
+        _abandon_request_box(selected, spec.spool_path, failed_box)
+        if getattr(runner.config, "admission_mode", None) == "box":
+            _save_resident_arm(spec.spool_path, current.arm, {})
+        if repeated_box or not (boxes - tried):
+            if not capacity_seen:
+                raise latest_error
+            wait_for_capacity()
 
 
 def _request_admission_deadline(
@@ -4676,18 +8405,17 @@ def _request_admission_deadline(
     deadline = request.get("_admission_deadline")
     if isinstance(deadline, (int, float)) and not isinstance(deadline, bool):
         return float(deadline)
-    return time.monotonic() + runner.config.admission.max_wait_seconds
+    wait_seconds = _request_admission_wait_seconds(request, runner.config)
+    return time.monotonic() + wait_seconds
 
 
-def _run_request_arm(
-    request: Mapping[str, Any], runner: RemoteRunner, spec: ArmSpec, *,
-    deadline: float,
-) -> ArmOutcome:
-    if runner.config.admission_mode == "box":
-        return runner.run_arm(spec)
-    if _request_has_resident_ticket_checkpoint(request):
-        return runner._run_resident_arm(spec)
-    return _run_arm_with_placement_retries(request, runner, spec, deadline=deadline)
+def _request_admission_wait_seconds(
+    request: Mapping[str, Any], config: DaemonConfig,
+) -> float:
+    command_id = request.get("command_id")
+    if request.get("command") is not None and isinstance(command_id, str):
+        return _command_queue_wait_seconds(config, command_id)
+    return config.runner.timeout_seconds
 
 
 def _arm_acceptance(*outcomes: ArmOutcome) -> bool | None:
@@ -4715,20 +8443,33 @@ def run_matched_pair(request: Mapping[str, Any], runner: RemoteRunner) -> dict[s
             and admission_deadline <= time.monotonic()):
         return {
             "schema": RESULT_SCHEMA, "request_id": request["request_id"],
-            "status": "LOCAL_FALLBACK_REQUIRED",
-            "fallback_reason": "queue-deadline-exceeded",
+            "status": "ERROR",
+            "error": "remote request timed out waiting for Studio admission",
         }
-    selected = _pin_request_box(request, runner, deadline=admission_deadline)
-    base, candidate = build_pair_specs(selected, runner.config)
-    if runner.config.admission_mode == "box":
-        base_outcome = runner.run_arm(base)
-    elif resident_recovery:
-        base_outcome = runner._run_resident_arm(base)
-    else:
-        base_outcome = runner.run_arm(base, admission_deadline=admission_deadline)
+
+    selected_request = dict(request)
+    requested_box = selected_request.get("box")
+    box_was_pinned = (
+        isinstance(requested_box, str) and requested_box in runner.config.boxes
+    )
+    spec_box = (
+        requested_box if isinstance(requested_box, str)
+        and requested_box in runner.config.boxes
+        else next(iter(runner.config.boxes))
+    )
+    specs_request = {**selected_request, "box": spec_box}
+    base, candidate = build_pair_specs(specs_request, runner.config)
+    base_outcome = _run_arm_with_placement_retries(
+        selected_request, runner, base, deadline=admission_deadline,
+        pinned_at_entry=box_was_pinned,
+    )
+    if _outcome_has_memory_limit(base_outcome):
+        return _memory_limit_pair_result(
+            str(request["request_id"]), base=base_outcome,
+        )
     if base_outcome.status == "submitted":
         return _submitted_response(str(request["request_id"]), base=base_outcome)
-    if base_outcome.status not in {"green", "red"}:
+    if base_outcome.status not in {"green", "red", "missing-output"}:
         result = {
             "schema": RESULT_SCHEMA, "request_id": request["request_id"],
             "status": "LOCAL_FALLBACK_REQUIRED",
@@ -4738,31 +8479,36 @@ def run_matched_pair(request: Mapping[str, Any], runner: RemoteRunner) -> dict[s
         if runner.config.admission_mode == "box" or resident_recovery:
             result["remote_ticket_accepted"] = _arm_acceptance(base_outcome)
         error = _setup_failure_detail(base_outcome)
-        if error is not None:
-            result["error"] = error
+        result["error"] = error or (
+            f"remote base arm ended with status {base_outcome.status}"
+        )
         return result
-    candidate_deadline = (
-        time.monotonic() + runner.config.admission.max_wait_seconds
+
+    candidate = replace(
+        candidate, box=str(selected_request.get("box") or base.box),
     )
-    if runner.config.admission_mode == "box":
-        candidate_outcome = runner.run_arm(candidate)
-    elif resident_recovery:
-        candidate_outcome = runner._run_resident_arm(candidate)
-    else:
-        candidate_outcome = runner.run_arm(
-            candidate, admission_deadline=candidate_deadline,
+    candidate_outcome = _run_arm_with_placement_retries(
+        selected_request, runner, candidate, deadline=admission_deadline,
+        pinned_at_entry=box_was_pinned,
+    )
+    if _outcome_has_memory_limit(candidate_outcome):
+        return _memory_limit_pair_result(
+            str(request["request_id"]), base=base_outcome,
+            candidate=candidate_outcome,
         )
     if candidate_outcome.status == "submitted":
         return _submitted_response(
             str(request["request_id"]), base=base_outcome,
             candidate=candidate_outcome,
         )
-    if candidate_outcome.status not in {"green", "red"}:
+    if candidate_outcome.status not in {"green", "red", "missing-output"}:
         result = {
-            "schema": RESULT_SCHEMA,
-            "request_id": request["request_id"],
+            "schema": RESULT_SCHEMA, "request_id": request["request_id"],
             "status": "LOCAL_FALLBACK_REQUIRED",
-            "fallback_reason": f"candidate-{candidate_outcome.status}",
+            "fallback_reason": (
+                "missing-output" if base_outcome.status == "missing-output"
+                else f"candidate-{candidate_outcome.status}"
+            ),
             "base": base_outcome.to_dict(),
             "candidate": candidate_outcome.to_dict(),
         }
@@ -4771,9 +8517,31 @@ def run_matched_pair(request: Mapping[str, Any], runner: RemoteRunner) -> dict[s
                 base_outcome, candidate_outcome,
             )
         error = _setup_failure_detail(candidate_outcome)
-        if error is not None:
-            result["error"] = error
+        result["error"] = error or (
+            f"remote candidate arm ended with status {candidate_outcome.status}"
+        )
         return result
+
+    if (base_outcome.status == "missing-output"
+            or candidate_outcome.status == "missing-output"):
+        result = {
+            "schema": RESULT_SCHEMA, "request_id": request["request_id"],
+            "status": "LOCAL_FALLBACK_REQUIRED",
+            "fallback_reason": "missing-output",
+            "base": base_outcome.to_dict(),
+            "candidate": candidate_outcome.to_dict(),
+            "error": "; ".join(
+                outcome.error or "missing output"
+                for outcome in (base_outcome, candidate_outcome)
+                if outcome.status == "missing-output"
+            ),
+        }
+        if runner.config.admission_mode == "box" or resident_recovery:
+            result["remote_ticket_accepted"] = _arm_acceptance(
+                base_outcome, candidate_outcome,
+            )
+        return result
+
     verdict = matched_pair_verdict(base_outcome, candidate_outcome)
     recheck_count = int(request.get("recheck", 0))
     if recheck_count and verdict["new_failure_node_ids"]:
@@ -4793,13 +8561,22 @@ def run_matched_pair(request: Mapping[str, Any], runner: RemoteRunner) -> dict[s
                         if template.command is not None
                         else replace(template, selection=(node_id,))
                     )
-                    deadline = time.monotonic() + runner.config.admission.max_wait_seconds
-                    outcome = runner.run_arm(spec, admission_deadline=deadline)
+                    outcome = _run_arm_with_placement_retries(
+                        selected_request, runner, spec, deadline=admission_deadline,
+                    )
+                    if _outcome_has_memory_limit(outcome):
+                        result = _memory_limit_pair_result(
+                            str(request["request_id"]), base=base_outcome,
+                            candidate=candidate_outcome,
+                        )
+                        result.update(
+                            memory_limit=outcome.to_dict(), rechecks=classifications,
+                        )
+                        return result
                     if outcome.status not in {"green", "red"}:
                         result = {
                             "schema": RESULT_SCHEMA, "request_id": request["request_id"],
-                            "status": "LOCAL_FALLBACK_REQUIRED",
-                            "fallback_reason": f"recheck-{spec.arm}-{outcome.status}",
+                            "status": "ERROR",
                             "base": base_outcome.to_dict(),
                             "candidate": candidate_outcome.to_dict(),
                             "rechecks": classifications,
@@ -4808,6 +8585,10 @@ def run_matched_pair(request: Mapping[str, Any], runner: RemoteRunner) -> dict[s
                             result["remote_ticket_accepted"] = _arm_acceptance(
                                 base_outcome, candidate_outcome,
                             )
+                        result["error"] = (
+                            _setup_failure_detail(outcome)
+                            or f"remote {spec.arm} recheck ended with status {outcome.status}"
+                        )
                         return result
                     receipt = outcome.receipt
                     is_absent_at_base = (
@@ -4868,9 +8649,6 @@ def run_matched_pair(request: Mapping[str, Any], runner: RemoteRunner) -> dict[s
             base_outcome, candidate_outcome,
         )
     return verdict
-
-
-
 def run_targeted(request: Mapping[str, Any], runner: RemoteRunner) -> dict[str, Any]:
     admission_deadline = _request_admission_deadline(request, runner)
     resident_recovery = _request_has_resident_ticket_checkpoint(request)
@@ -4878,11 +8656,15 @@ def run_targeted(request: Mapping[str, Any], runner: RemoteRunner) -> dict[str, 
             and admission_deadline <= time.monotonic()):
         return {
             "schema": RESULT_SCHEMA, "request_id": request["request_id"],
-            "status": "LOCAL_FALLBACK_REQUIRED",
-            "fallback_reason": "queue-deadline-exceeded",
+            "status": "ERROR",
+            "error": "remote request timed out waiting for Studio admission",
         }
-    selected = _pin_request_box(request, runner, deadline=admission_deadline)
-    box = str(selected["box"])
+    requested_box = request.get("box")
+    box = (
+        requested_box if isinstance(requested_box, str)
+        and requested_box in runner.config.boxes
+        else next(iter(runner.config.boxes))
+    )
     spec = ArmSpec(
         arm="candidate",
         sha=str(request["candidate_sha"]),
@@ -4904,22 +8686,25 @@ def run_targeted(request: Mapping[str, Any], runner: RemoteRunner) -> dict[str, 
         snapshot_ref=str(request["snapshot_ref"]) if request.get("snapshot_ref") else None,
         caller_identity=request.get("caller_identity"),
         spool_path=Path(request["_spool_path"]) if request.get("_spool_path") else None,
+        box_set=tuple(request["box_set"]) if request.get("box_set") is not None else None,
     )
-    outcome = _run_request_arm(selected, runner, spec, deadline=admission_deadline)
+    outcome = _run_arm_with_placement_retries(request, runner, spec, deadline=admission_deadline)
     if outcome.status == "submitted":
         return _submitted_response(str(request["request_id"]), candidate=outcome)
     if outcome.status not in {"green", "red"}:
         result = {
             "schema": RESULT_SCHEMA, "request_id": request["request_id"],
             "status": "LOCAL_FALLBACK_REQUIRED",
-            "fallback_reason": f"candidate-{outcome.status}",
+            "fallback_reason": (
+                "missing-output" if outcome.status == "missing-output"
+                else f"candidate-{outcome.status}"
+            ),
             "candidate": outcome.to_dict(),
         }
         if runner.config.admission_mode == "box" or resident_recovery:
             result["remote_ticket_accepted"] = outcome.remote_ticket_accepted
         error = _setup_failure_detail(outcome)
-        if error is not None:
-            result["error"] = error
+        result["error"] = error or f"remote candidate arm ended with status {outcome.status}"
         return result
     return {
         "schema": RESULT_SCHEMA,
@@ -4937,10 +8722,15 @@ def run_remote_command(request: Mapping[str, Any], runner: RemoteRunner) -> dict
         return {
             "schema": RESULT_SCHEMA,
             "request_id": request["request_id"],
-            "status": "LOCAL_FALLBACK_REQUIRED",
-            "fallback_reason": "queue-deadline-exceeded",
+            "status": "ERROR",
+            "error": "remote request timed out waiting for Studio admission",
         }
-    selected = _pin_request_box(request, runner, deadline=admission_deadline)
+    requested_box = request.get("box")
+    box = (
+        requested_box if isinstance(requested_box, str)
+        and requested_box in runner.config.boxes
+        else next(iter(runner.config.boxes))
+    )
     spec = ArmSpec(
         arm="candidate",
         sha=str(request["candidate_sha"]),
@@ -4949,7 +8739,7 @@ def run_remote_command(request: Mapping[str, Any], runner: RemoteRunner) -> dict
         test_files=(),
         selection=(),
         request_id=str(request["request_id"]),
-        box=str(selected["box"]),
+        box=box,
         overlay=False,
         command=tuple(str(value) for value in request["command"]),
         command_id=str(request["command_id"]),
@@ -4965,22 +8755,25 @@ def run_remote_command(request: Mapping[str, Any], runner: RemoteRunner) -> dict
         snapshot_ref=str(request["snapshot_ref"]) if request.get("snapshot_ref") else None,
         caller_identity=request.get("caller_identity"),
         spool_path=Path(request["_spool_path"]) if request.get("_spool_path") else None,
+        box_set=tuple(request["box_set"]) if request.get("box_set") is not None else None,
     )
-    outcome = _run_request_arm(selected, runner, spec, deadline=admission_deadline)
+    outcome = _run_arm_with_placement_retries(request, runner, spec, deadline=admission_deadline)
     if outcome.status == "submitted":
         return _submitted_response(str(request["request_id"]), candidate=outcome)
     if outcome.status not in {"green", "red"}:
         result = {
             "schema": RESULT_SCHEMA, "request_id": request["request_id"],
             "status": "LOCAL_FALLBACK_REQUIRED",
-            "fallback_reason": f"candidate-{outcome.status}",
+            "fallback_reason": (
+                "missing-output" if outcome.status == "missing-output"
+                else f"candidate-{outcome.status}"
+            ),
             "candidate": outcome.to_dict(),
         }
         if runner.config.admission_mode == "box" or resident_recovery:
             result["remote_ticket_accepted"] = outcome.remote_ticket_accepted
         error = _setup_failure_detail(outcome)
-        if error is not None:
-            result["error"] = error
+        result["error"] = error or f"remote command ended with status {outcome.status}"
         return result
     return {
         "schema": RESULT_SCHEMA,
@@ -5011,11 +8804,52 @@ def _atomic_write_json(path: Path, value: Mapping[str, Any]) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
+def _atomic_write_bytes(path: Path, body: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent),
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+        directory = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
 def _daemon_request_for_disk(request: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        key: value for key, value in request.items()
-        if key not in {"_spool_path", "_admission_deadline"}
+    persisted = {
+        key: item for key, item in request.items()
+        if key not in {"_spool_path", "_admission_deadline", "_admission_started_at"}
     }
+    if persisted.get("command") is not None and persisted.get("base_sha") is not None:
+        derived_files = request.get("test_files")
+        if derived_files == []:
+            derived_files = request.get("derived_test_files", [])
+        persisted["derived_test_files"] = list(derived_files)
+        persisted["test_files"] = []
+    return persisted
+
+
+def _daemon_request_from_disk(request: Mapping[str, Any]) -> dict[str, Any]:
+    restored = dict(request)
+    if restored.get("base_sha") is not None:
+        restored["base_sha"] = _validated_base_sha(restored.get("base_sha"))
+    if restored.get("command") is not None and restored.get("base_sha") is not None:
+        derived_files = restored.get("derived_test_files")
+        if (not isinstance(derived_files, list)
+                or any(not isinstance(path, str) for path in derived_files)):
+            raise RemoteCIError("persisted command request has invalid derived test files")
+        restored["test_files"] = list(derived_files)
+    return restored
 
 
 def _persist_daemon_request(path: Path | None, request: Mapping[str, Any]) -> None:
@@ -5023,11 +8857,74 @@ def _persist_daemon_request(path: Path | None, request: Mapping[str, Any]) -> No
         _atomic_write_json(path, _daemon_request_for_disk(request))
 
 
+def _request_box_pin(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    try:
+        request = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RemoteCIError(f"cannot read request placement before submission: {exc}") from exc
+    if not isinstance(request, dict):
+        raise RemoteCIError("request spool is not an object")
+    box = request.get("box")
+    return box if isinstance(box, str) else None
+
+
+def _persist_request_box(path: Path | None, box: str) -> None:
+    if path is None:
+        return
+    try:
+        request = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RemoteCIError(f"cannot persist request placement before submission: {exc}") from exc
+    if not isinstance(request, dict):
+        raise RemoteCIError("request spool is not an object")
+    current = request.get("box")
+    if current is not None and current != box:
+        raise RemoteCIError(
+            f"request placement is pinned to {current!r}; refusing submission on {box!r}"
+        )
+    if current is None:
+        request["box"] = box
+        try:
+            _atomic_write_json(path, _daemon_request_for_disk(request))
+        except OSError as exc:
+            raise RemoteCIError(
+                f"cannot persist request placement before submission: {exc}"
+            ) from exc
+
+
+def _clear_request_box(path: Path | None, expected_box: str) -> None:
+    if path is None:
+        return
+    try:
+        request = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RemoteCIError(f"cannot clear request placement before retry: {exc}") from exc
+    if not isinstance(request, dict):
+        raise RemoteCIError("request spool is not an object")
+    if request.get("box") == expected_box:
+        del request["box"]
+        try:
+            _atomic_write_json(path, _daemon_request_for_disk(request))
+        except OSError as exc:
+            raise RemoteCIError(f"cannot clear request placement before retry: {exc}") from exc
+
+
+def _abandon_request_box(
+    request: MutableMapping[str, Any], path: Path | None, box: str,
+) -> None:
+    """Clear an abandoned placement pin in memory and in the queued request."""
+    _clear_request_box(path, box)
+    if request.get("box") == box:
+        request["box"] = None
+
+
 def _load_resident_arm(path: Path | None, arm: str) -> dict[str, Any]:
     if path is None:
         return {}
     try:
-        request = json.loads(path.read_text(encoding="utf-8"))
+        request = _daemon_request_from_disk(json.loads(path.read_text(encoding="utf-8")))
         resident = request.get("_resident") if isinstance(request, Mapping) else None
         arms = resident.get("arms") if isinstance(resident, Mapping) else None
         value = arms.get(arm) if isinstance(arms, Mapping) else None
@@ -5047,6 +8944,7 @@ def _save_resident_arm(
         raise RemoteCIError(f"resident request spool became unreadable: {exc}") from exc
     if not isinstance(request, dict):
         raise RemoteCIError("resident request spool is not an object")
+    request = _daemon_request_from_disk(request)
     resident = request.setdefault("_resident", {})
     if not isinstance(resident, dict):
         raise RemoteCIError("resident request checkpoint is invalid")
@@ -5054,7 +8952,7 @@ def _save_resident_arm(
     if not isinstance(arms, dict):
         raise RemoteCIError("resident arm checkpoints are invalid")
     arms[arm] = dict(value)
-    _atomic_write_json(path, request)
+    _atomic_write_json(path, _daemon_request_for_disk(request))
 
 
 def _request_resident_acceptance(path: Path) -> bool | None:
@@ -5106,32 +9004,1149 @@ def submit_request(source: Path, config: DaemonConfig) -> Path:
         payload = json.loads(source.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise RemoteCIError(f"cannot read request {source}: {exc}") from exc
+    if isinstance(payload, Mapping) and payload.get("box_set") is None:
+        payload = dict(payload)
+        payload["box_set"] = sorted(config.boxes)
     request = validate_request(payload, config)
+    request.setdefault("attempt_id", uuid.uuid4().hex)
+    # A client-side hold works while the daemon still runs older deployed code.
     destination = config.queue_dir / f"{request['request_id']}.json"
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists():
-        raise RemoteCIError(f"request already queued: {request['request_id']}")
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=f".{destination.name}.", suffix=".tmp", dir=str(destination.parent)
+    deadline = request.get("_admission_deadline")
+    if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
+        deadline = time.monotonic() + _request_admission_wait_seconds(request, config)
+    waited_for_drain = False
+    with _client_drain_hold(config):
+        while True:
+            with _drain_file_lock(config, exclusive=False, deadline=deadline) as wait_deadline:
+                deadline = wait_deadline
+                if _read_fresh_drain_flag(_drain_flag_path(config)) is None:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    if destination.exists():
+                        raise RemoteCIError(f"request already queued: {request['request_id']}")
+                    descriptor, temporary = tempfile.mkstemp(
+                        prefix=f".{destination.name}.", suffix=".tmp", dir=str(destination.parent)
+                    )
+                    try:
+                        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                            persisted = json.dumps(
+                                _daemon_request_for_disk(request), indent=2, sort_keys=True,
+                            )
+                            stream.write(persisted + "\n")
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        os.replace(temporary, destination)
+                        directory = os.open(str(destination.parent), os.O_RDONLY)
+                        try:
+                            os.fsync(directory)
+                        finally:
+                            os.close(directory)
+                    finally:
+                        Path(temporary).unlink(missing_ok=True)
+                    if waited_for_drain:
+                        print(
+                            f"goalflight-remote-ci: drain cleared; request {request['request_id']} queued",
+                            file=sys.stderr,
+                        )
+                    return destination
+            _wait_for_client_drain(config, deadline=deadline)
+            waited_for_drain = True
+
+
+def _create_client_request_source(payload: Mapping[str, Any], config: DaemonConfig) -> Path:
+    """Stage wrapper input only inside the granted request directory."""
+    deadline = payload.get("_admission_deadline")
+    if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
+        deadline = time.monotonic() + _request_admission_wait_seconds(payload, config)
+    waited_for_drain = False
+    with _client_drain_hold(config):
+        while True:
+            with _drain_file_lock(config, exclusive=False, deadline=deadline) as wait_deadline:
+                deadline = wait_deadline
+                if _read_fresh_drain_flag(_drain_flag_path(config)) is None:
+                    config.queue_dir.mkdir(parents=True, exist_ok=True)
+                    descriptor, temporary = tempfile.mkstemp(
+                        prefix=".request.", suffix=".tmp", dir=str(config.queue_dir),
+                    )
+                    try:
+                        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                            stream.write(json.dumps(payload, sort_keys=True) + "\n")
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        if waited_for_drain:
+                            print(
+                                "goalflight-remote-ci: drain cleared; request "
+                                f"{payload.get('request_id', 'unknown')} queued",
+                                file=sys.stderr,
+                            )
+                        return Path(temporary)
+                    except BaseException:
+                        Path(temporary).unlink(missing_ok=True)
+                        raise
+            _wait_for_client_drain(config, deadline=deadline)
+            waited_for_drain = True
+
+
+def _drain_flag_path(config: DaemonConfig) -> Path:
+    return config.queue_dir.parent / "drain.json"
+
+
+def _drain_lock_path(config: DaemonConfig) -> Path:
+    return config.queue_dir / ".drain.lock"
+
+
+def _drain_hold_dir(config: DaemonConfig) -> Path:
+    return config.queue_dir
+
+
+@contextlib.contextmanager
+def _drain_file_lock(
+    config: DaemonConfig, *, exclusive: bool, deadline: float | None = None,
+    timeout_message: str = "drain wait expired before request publication",
+):
+    path = _drain_lock_path(config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        operation = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RemoteCIError(timeout_message)
+            try:
+                fcntl.flock(descriptor, operation)
+                break
+            except BlockingIOError:
+                if deadline is None:
+                    deadline = time.monotonic() + DRAIN_CLIENT_WAIT_TIMEOUT_SECONDS
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RemoteCIError(timeout_message)
+                time.sleep(min(DRAIN_LOCK_POLL_SECONDS, remaining))
+        yield deadline
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
+def _read_fresh_drain_flag(path: Path) -> dict[str, Any] | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {"unknown": True}
+    if not isinstance(value, Mapping):
+        return {"unknown": True}
+    pid, token = value.get("set_by_pid"), value.get("start_token")
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and isinstance(token, str) and token:
+        if goalflight_compat.process_identity_matches(pid, token) is False:
+            return None
+    return dict(value)
+
+
+def _drain_unavailable_boxes(config: DaemonConfig) -> set[str]:
+    flag = _read_fresh_drain_flag(_drain_flag_path(config))
+    if flag is None:
+        return set()
+    value = flag.get("transport_swap_boxes")
+    if value is None:
+        return set(config.boxes)
+    if (not isinstance(value, list)
+            or any(not isinstance(name, str) or name not in config.boxes for name in value)):
+        return set(config.boxes)
+    return set(value)
+
+
+def _wait_for_client_drain(
+    config: DaemonConfig, *, timeout: float | None = None,
+    deadline: float | None = None,
+    poll: float = DRAIN_SUBMIT_POLL_SECONDS,
+    sleeper: Callable[[float], None] | None = None,
+) -> None:
+    timeout = DRAIN_CLIENT_WAIT_TIMEOUT_SECONDS if timeout is None else timeout
+    sleeper = sleeper or time.sleep
+    path = _drain_flag_path(config)
+    deadline = time.monotonic() + timeout if deadline is None else deadline
+    waiting = False
+    while True:
+        flag = _read_fresh_drain_flag(path)
+        if flag is None:
+            return
+        if not waiting:
+            print(
+                "goalflight-remote-ci: waiting for project drain to finish",
+                file=sys.stderr,
+            )
+            waiting = True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            print(
+                "goalflight-remote-ci: drain wait expired; refusing remote publication",
+                file=sys.stderr,
+            )
+            raise RemoteCIError("drain wait expired before request publication")
+        sleeper(min(poll, remaining))
+
+
+@contextlib.contextmanager
+def _client_drain_hold(config: DaemonConfig):
+    identity = goalflight_compat.process_start_identity(os.getpid())
+    token = identity.get("start_token") if isinstance(identity, Mapping) else ""
+    hold_path: Path | None = None
+    if isinstance(token, str) and token:
+        hold_path = _drain_hold_dir(config) / f".hold-{os.getpid()}-{uuid.uuid4().hex}"
+    previous_handlers: dict[int, Any] = {}
+
+    def terminate(signum: int, _frame: Any) -> None:
+        if hold_path is not None:
+            with contextlib.suppress(OSError):
+                hold_path.unlink(missing_ok=True)
+        raise SystemExit(128 + signum)
+
+    try:
+        if hold_path is not None:
+            for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+                signum = getattr(signal, name, None)
+                if signum is None:
+                    continue
+                try:
+                    previous_handlers[signum] = signal.signal(signum, terminate)
+                except (OSError, ValueError):
+                    continue
+            _atomic_write_json(hold_path, {"pid": os.getpid(), "start_token": token})
+        yield
+    finally:
+        if hold_path is not None:
+            hold_path.unlink(missing_ok=True)
+        for signum, handler in previous_handlers.items():
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(signum, handler)
+
+
+def _project_root(config: DaemonConfig) -> Path:
+    return config.path.resolve().parent.parent
+
+
+def _process_cwd(pid: int) -> Path | None:
+    if sys.platform.startswith("linux"):
+        try:
+            return Path(os.readlink(f"/proc/{pid}/cwd")).resolve()
+        except OSError:
+            return None
+    result = subprocess.run(
+        ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    if result.returncode not in (0, 1):
+        raise OSError("lsof could not inspect process cwd")
+    for line in result.stdout.splitlines():
+        if line.startswith("n"):
+            return Path(line[1:]).resolve()
+    return None
+
+
+def _held_client_pids(config: DaemonConfig) -> tuple[set[int], bool]:
+    directory = _drain_hold_dir(config)
+    try:
+        paths = list(directory.glob(".hold-*"))
+    except OSError:
+        return set(), True
+    pids: set[int] = set()
+    unknown = False
+    for path in paths:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            unknown = True
+            continue
+        pid = value.get("pid") if isinstance(value, Mapping) else None
+        token = value.get("start_token") if isinstance(value, Mapping) else None
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            unknown = True
+            continue
+        if not isinstance(token, str) or not token:
+            unknown = True
+            continue
+        identity = goalflight_compat.process_identity_matches(pid, token)
+        if identity is True:
+            pids.add(pid)
+        elif identity is None:
+            unknown = True
+    return pids, unknown
+
+
+def _client_config_matches(config: DaemonConfig, argv: Sequence[str], cwd: Path) -> bool | None:
+    candidate_path: Path | None = None
+    for index, argument in enumerate(argv):
+        if argument == "--config" and index + 1 < len(argv):
+            candidate_path = Path(argv[index + 1])
+            break
+        if argument.startswith("--config="):
+            candidate_path = Path(argument.split("=", 1)[1])
+            break
+    if candidate_path is not None:
+        if not candidate_path.is_absolute():
+            candidate_path = cwd / candidate_path
+        try:
+            candidate = load_config(candidate_path)
+        except (OSError, RemoteCIError, ValueError):
+            return None
+        return candidate.repo == config.repo
+    if cwd == _project_root(config) or cwd.is_relative_to(_project_root(config)):
+        return True
+    for parent in (cwd, *cwd.parents):
+        candidate_path = parent / ".goal-flight" / "remote-ci.json"
+        if candidate_path.is_file():
+            try:
+                candidate = load_config(candidate_path)
+            except (OSError, RemoteCIError, ValueError):
+                return None
+            return candidate.repo == config.repo
+    return False
+
+
+def _remote_run_clients(config: DaemonConfig) -> tuple[list[int], bool]:
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", "pid=,stat=,comm="],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return [], True
+    if result.returncode != 0:
+        return [], True
+    held_pids, unknown = _held_client_pids(config)
+    clients: list[int] = []
+    for line in result.stdout.splitlines():
+        fields = line.strip().split(None, 2)
+        if len(fields) != 3:
+            if line.strip():
+                unknown = True
+            continue
+        try:
+            pid = int(fields[0])
+        except ValueError:
+            unknown = True
+            continue
+        if not re.fullmatch(r"[A-Za-z][A-Za-z<>+=]*", fields[1]):
+            if "python" in f"{fields[1]} {fields[2]}".casefold():
+                unknown = True
+            continue
+        if fields[1].upper().startswith("Z"):
+            continue
+        if pid in held_pids:
+            continue
+        process_name = Path(fields[2]).name.casefold()
+        if "python" not in process_name:
+            continue
+        argv = goalflight_compat.process_argv(pid)
+        if argv == []:
+            continue
+        if argv is None:
+            identity = goalflight_compat.process_start_identity(pid)
+            start_token = identity.get("start_token") if isinstance(identity, Mapping) else None
+            if isinstance(start_token, str) and start_token:
+                still_same_process = goalflight_compat.process_identity_matches(
+                    pid, start_token,
+                )
+                if still_same_process is not False:
+                    unknown = True
+            elif goalflight_compat.pid_alive(pid):
+                unknown = True
+            continue
+        if len(argv) < 2 or not argv[1].endswith("/goalflight-remote-run"):
+            continue
+        try:
+            cwd = _process_cwd(pid)
+        except (OSError, subprocess.SubprocessError):
+            unknown = True
+            continue
+        if cwd is None:
+            unknown = True
+            continue
+        matches = _client_config_matches(config, argv, cwd)
+        if matches is None:
+            unknown = True
+        elif matches:
+            clients.append(pid)
+    return clients, unknown
+
+
+def _drain_lease_has_terminal_result(lease: Mapping[str, Any]) -> bool:
+    result = lease.get("result")
+    return (
+        lease.get("holder_alive") is False
+        and isinstance(result, Mapping)
+        and isinstance(result.get("status"), str)
+        and bool(result.get("status"))
+    )
+
+
+def in_flight_report(
+    config: DaemonConfig, *, lease_config: DaemonConfig | None = None,
+) -> dict[str, Any]:
+    unknown = False
+    requests: list[str] = []
+    unplaced_client_identities: dict[int, str | None] = {}
+    try:
+        paths = sorted(
+            path for path in config.queue_dir.iterdir()
+            if (path.is_file() and not path.name.startswith(".")
+                and path.name.endswith(".json") and not path.name.endswith(".local.json"))
+        )
+        for path in paths:
+            try:
+                request = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                request = None
+            if _request_blocks_restart_drain(config, path, request):
+                requests.append(path.name)
+                continue
+            caller = request.get("caller_identity") if isinstance(request, Mapping) else None
+            pid = caller.get("pid") if isinstance(caller, Mapping) else None
+            token = caller.get("start_token") if isinstance(caller, Mapping) else None
+            if (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+                    and isinstance(token, str) and token):
+                if pid in unplaced_client_identities \
+                        and unplaced_client_identities[pid] != token:
+                    unplaced_client_identities[pid] = None
+                else:
+                    unplaced_client_identities[pid] = token
+    except OSError:
+        unknown = True
+    try:
+        leases, failed_boxes = _remote_lease_census(lease_config or config)
+    except Exception as exc:
+        leases, failed_boxes = [], [("unknown", f"lease census failed ({exc})", False)]
+    executing: list[dict[str, Any]] = []
+    for lease in leases:
+        if not isinstance(lease, Mapping):
+            unknown = True
+            continue
+        repo = lease.get("repo")
+        if isinstance(repo, str) and repo and repo != config.repo:
+            continue
+        if not isinstance(repo, str) or not repo:
+            unknown = True
+            continue
+        state_value = lease.get("state")
+        if not isinstance(state_value, str) or not state_value.strip():
+            unknown = True
+            continue
+        if _drain_lease_has_terminal_result(lease):
+            continue
+        if state_value.casefold() != "released":
+            executing.append(dict(lease))
+    try:
+        clients, process_unknown = _remote_run_clients(config)
+    except Exception:
+        clients, process_unknown = [], True
+    deferred_clients: set[int] = set()
+    for pid in clients:
+        token = unplaced_client_identities.get(pid)
+        if not isinstance(token, str):
+            continue
+        try:
+            same_process = goalflight_compat.process_identity_matches(pid, token)
+        except Exception:
+            same_process = None
+        if same_process is True:
+            deferred_clients.add(pid)
+        elif same_process is None:
+            process_unknown = True
+    clients = [pid for pid in clients if pid not in deferred_clients]
+    blocking_boxes = []
+    unresolved_boxes = []
+    warnings = []
+    unreachable_abandoned_requests = []
+    for name, reason, unreachable in failed_boxes:
+        if not unreachable:
+            blocking_boxes.append({"box": name, "reason": reason})
+            unresolved_boxes.append((name, reason))
+            continue
+        has_work, local_reason = _local_box_work(config, name)
+        if has_work:
+            blocking_boxes.append({
+                "box": name, "reason": f"{reason}; {local_reason}",
+            })
+            unresolved_boxes.append((name, reason))
+            request_ids = _unreachable_abandoned_requests(config, name)
+            if request_ids:
+                unreachable_abandoned_requests.append({
+                    "box": name, "request_ids": request_ids,
+                })
+        else:
+            accepted_ids = _unreachable_abandoned_requests(
+                config, name, include_accepted=True,
+            )
+            if accepted_ids:
+                warnings.append({
+                    "box": name,
+                    "reason": (
+                        f"{reason}; operator accepted unreachable resident work for "
+                        f"requests {json.dumps(accepted_ids)}"
+                    ),
+                })
+            else:
+                warnings.append({
+                    "box": name,
+                    "reason": f"{reason}; no local lease, ticket, or request for {config.repo}",
+                })
+    unknown = unknown or process_unknown or bool(unresolved_boxes)
+    count = len(requests) + len(executing) + len(clients) + int(unknown)
+    return {
+        "count": count,
+        "requests": requests,
+        "executing_leases": executing,
+        "clients": clients,
+        "unknown": unknown,
+        "blocking_boxes": blocking_boxes,
+        "warnings": warnings,
+        "unreachable_abandoned_requests": unreachable_abandoned_requests,
+        "daemon_config_identity": _daemon_record(config).get("config_identity"),
+    }
+
+
+def _transport_swap_report(
+    config: DaemonConfig, staged_config: DaemonConfig,
+    changed_boxes: set[str],
+) -> dict[str, Any]:
+    """Census only boxes whose transport is changing, plus unplaced spool work."""
+    blocking_boxes: dict[tuple[str, str], dict[str, str]] = {}
+    blocking_leases: dict[tuple[str, str, str], dict[str, Any]] = {}
+    unplaced_requests: list[str] = []
+    unreachable_abandoned_requests: dict[str, set[str]] = {}
+
+    def block_box(name: str, reason: str) -> None:
+        blocking_boxes[(name, reason)] = {"box": name, "reason": reason}
+
+    names = sorted(changed_boxes)
+    live_boxes = {name: config.boxes[name] for name in names}
+    staged_boxes = {name: staged_config.boxes[name] for name in names}
+
+    def census(selected: DaemonConfig) -> None:
+        try:
+            leases, failed = _remote_lease_census(selected)
+        except Exception as exc:
+            for name in names:
+                block_box(name, f"lease census failed ({exc})")
+            return
+        for name, reason, unreachable in failed:
+            if name in changed_boxes:
+                if unreachable:
+                    request_ids = _unreachable_abandoned_requests(config, name)
+                    if request_ids:
+                        unreachable_abandoned_requests.setdefault(name, set()).update(
+                            request_ids,
+                        )
+                    accepted_ids = _unreachable_abandoned_requests(
+                        config, name, include_accepted=True,
+                    )
+                    if accepted_ids and not request_ids:
+                        continue
+                block_box(name, reason)
+        for lease in leases:
+            if not isinstance(lease, Mapping):
+                for name in names:
+                    block_box(name, "lease census returned an unreadable lease")
+                continue
+            box = lease.get("box")
+            if box not in changed_boxes:
+                if box is not None:
+                    continue
+                lease_boxes = names
+            else:
+                lease_boxes = [str(box)]
+            repo = lease.get("repo")
+            if isinstance(repo, str) and repo and repo != config.repo:
+                continue
+            for name in lease_boxes:
+                if not isinstance(repo, str) or not repo:
+                    block_box(name, "lease record has unknown project")
+                    continue
+                state = lease.get("state")
+                if not isinstance(state, str) or not state.strip():
+                    block_box(name, "lease record has unknown state")
+                    continue
+                if _drain_lease_has_terminal_result(lease):
+                    continue
+                if state.casefold() == "released":
+                    continue
+                lease_id = lease.get("lease_id")
+                request_id = lease.get("request_id")
+                detail = {
+                    "box": name,
+                    "lease_id": lease_id if isinstance(lease_id, str) else "unknown",
+                    "request_id": request_id if isinstance(request_id, str) else "unknown",
+                    "state": state,
+                }
+                blocking_leases[(name, detail["lease_id"], state)] = detail
+
+    census(replace(config, boxes=live_boxes))
+    census(replace(staged_config, boxes=staged_boxes))
+
+    for name in names:
+        has_work, reason = _local_box_work(config, name)
+        if has_work:
+            block_box(name, reason or f"local work names box {name}")
+
+    try:
+        paths = sorted(
+            path for path in config.queue_dir.iterdir()
+            if path.is_file() and path.name.endswith(".json")
+            and not path.name.endswith(".local.json") and not path.name.startswith(".")
+        )
+    except FileNotFoundError:
+        paths = []
+    except OSError as exc:
+        paths = []
+        for name in names:
+            block_box(name, f"spool records unreadable ({exc})")
+    for path in paths:
+        if not _request_blocks_drain(config, path):
+            continue
+        try:
+            request = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            request = None
+        box = request.get("box") if isinstance(request, Mapping) else None
+        if not isinstance(box, str) or box not in config.boxes:
+            unplaced_requests.append(path.name)
+            for name in names:
+                block_box(name, f"unplaced spool request {path.name} could be routed to box {name}")
+
+    return {
+        "count": len(blocking_boxes) + len(blocking_leases),
+        "blocking_boxes": list(blocking_boxes.values()),
+        "blocking_leases": list(blocking_leases.values()),
+        "unplaced_requests": unplaced_requests,
+        "unreachable_abandoned_requests": [
+            {"box": name, "request_ids": sorted(request_ids)}
+            for name, request_ids in sorted(unreachable_abandoned_requests.items())
+        ],
+        "daemon_config_identity": _daemon_record(config).get("config_identity"),
+    }
+
+
+def _verify_daemon_successor(
+    config: DaemonConfig, prior_pid: int | None, *, deadline: float,
+    sleeper: Callable[[float], None], expected_config_identity: ConfigIdentity | None = None,
+) -> dict[str, Any]:
+    successor: dict[str, Any] | None = None
+    while (time.monotonic() + DRAIN_SUCCESSOR_STABILITY_SECONDS <= deadline):
+        current = _daemon_record(config)
+        pid = current.get("pid")
+        start_token = current.get("start_token")
+        if (isinstance(pid, int) and pid != prior_pid
+                and current.get("status") == "running"
+                and (expected_config_identity is None or current.get("config_identity") ==
+                     expected_config_identity.__dict__)
+                and isinstance(start_token, str) and start_token
+                and goalflight_compat.process_identity_matches(pid, start_token) is True):
+            successor = current
+            break
+        sleeper(min(1.0, max(0, deadline - time.monotonic())))
+    if successor is None:
+        raise RemoteCIError("restart did not publish a live running daemon before timeout")
+    sleeper(DRAIN_SUCCESSOR_STABILITY_SECONDS)
+    if time.monotonic() > deadline:
+        raise RemoteCIError("successor verification timed out after restart")
+    current = _daemon_record(config)
+    if (current.get("pid") != successor.get("pid")
+            or current.get("start_token") != successor.get("start_token")
+            or current.get("status") != "running"
+            or (expected_config_identity is not None and current.get("config_identity") !=
+                expected_config_identity.__dict__)
+            or goalflight_compat.process_identity_matches(
+                successor["pid"], successor["start_token"],
+            ) is not True):
+        raise RemoteCIError("new daemon did not remain live and running")
+    return dict(successor)
+
+
+def _hold_drain_flag_until_deadline(
+    flag_path: Path, nonce: str, deadline: float,
+    sleeper: Callable[[float], None],
+) -> None:
+    while time.monotonic() < deadline:
+        try:
+            current = json.loads(flag_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return
+        if not isinstance(current, Mapping) or current.get("nonce") != nonce:
+            return
+        refreshed = dict(current)
+        refreshed["heartbeat_at"] = _utc_now()
+        _atomic_write_json(flag_path, refreshed)
+        sleeper(min(DRAIN_CHECK_INTERVAL_SECONDS, deadline - time.monotonic()))
+
+
+def drain_remote_ci(
+    config: DaemonConfig, *, restart: bool = False,
+    timeout: float = DAEMON_DRAIN_TIMEOUT_SECONDS,
+    runner: Callable[..., Any] | None = None,
+    sleeper: Callable[[float], None] | None = None,
+    swap_config: str | os.PathLike[str] | None = None,
+    abandon_unreachable: bool = False,
+) -> None:
+    staged_config = None
+    changed_boxes: set[str] = set()
+    if swap_config is not None:
+        staged_config = load_config(Path(swap_config).expanduser().resolve())
+        if staged_config.repo != config.repo:
+            raise RemoteCIError("staged config names a different repo")
+        if set(staged_config.boxes) != set(config.boxes):
+            raise RemoteCIError("staged config names a different set of boxes")
+        transport_fields = {"host", "remote_exec", "env", "expected_hostname"}
+        for field_name in config.__dataclass_fields__:
+            if field_name in {"path", "config_identity", "boxes"}:
+                continue
+            if getattr(staged_config, field_name) != getattr(config, field_name):
+                raise RemoteCIError(f"staged config changes non-transport field {field_name}")
+        for name in config.boxes:
+            live_fields = config.boxes[name].__dict__
+            staged_fields = staged_config.boxes[name].__dict__
+            if any(live_fields[field] != staged_fields[field]
+                   for field in live_fields if field not in transport_fields):
+                raise RemoteCIError(f"staged config changes non-transport fields for box {name}")
+            if any(live_fields[field] != staged_fields[field]
+                   for field in transport_fields):
+                changed_boxes.add(name)
+    lease_config = replace(config, boxes=staged_config.boxes) if staged_config else config
+
+    def current_report() -> dict[str, Any]:
+        if staged_config and changed_boxes:
+            return _transport_swap_report(config, staged_config, changed_boxes)
+        if staged_config:
+            return in_flight_report(config, lease_config=lease_config)
+        return in_flight_report(config)
+
+    runner = runner or subprocess.run
+    sleeper = sleeper or time.sleep
+    deadline = time.monotonic() + timeout
+    flag_path = _drain_flag_path(config)
+    flag_path.parent.mkdir(parents=True, exist_ok=True)
+    identity = goalflight_compat.process_start_identity(os.getpid())
+    token = identity.get("start_token") if isinstance(identity, Mapping) else None
+    if not isinstance(token, str) or not token:
+        raise RemoteCIError("cannot start drain without a process start token")
+    nonce = uuid.uuid4().hex
+    flag = {
+        "set_at": _utc_now(), "heartbeat_at": _utc_now(),
+        "set_by_pid": os.getpid(), "start_token": token,
+        "nonce": nonce,
+        # Clients honor this absolute bound even while this drainer is live.
+        "deadline_at": _datetime.datetime.fromtimestamp(
+            time.time() + max(0.0, deadline - time.monotonic()),
+            _datetime.timezone.utc,
+        ).isoformat(),
+    }
+    if changed_boxes:
+        flag["transport_swap_boxes"] = sorted(changed_boxes)
+    with _drain_file_lock(
+        config, exclusive=True, deadline=deadline,
+        timeout_message="drain timed out waiting for drain lock; latest blocking boxes: []",
+    ):
+        current = _read_fresh_drain_flag(flag_path)
+        if current is not None:
+            raise RemoteCIError("another live drainer already holds the drain flag")
+        flag_path.unlink(missing_ok=True)
+        descriptor = os.open(str(flag_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                json.dump(flag, stream, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except BaseException:
+            flag_path.unlink(missing_ok=True)
+            raise
+        # Holding the exclusive lock while publishing the flag waits out every
+        # publisher already past its shared check; later publishers see the hold.
+    last_report: dict[str, Any] = {"blocking_boxes": []}
+    last_visibility = float("-inf")
+    previous_handlers: dict[int, Any] = {}
+
+    def terminate(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        try:
+            previous_handlers[signum] = signal.signal(signum, terminate)
+        except ValueError:  # signal handlers can only be installed on the main thread
+            pass
+
+    def timeout_detail(message: str) -> str:
+        blockers = last_report.get("blocking_boxes", [])
+        leases = last_report.get("blocking_leases")
+        if not isinstance(leases, list):
+            leases = [
+                {
+                    key: lease.get(key)
+                    for key in ("box", "lease_id", "request_id", "state")
+                    if key in lease
+                }
+                for lease in last_report.get("executing_leases", [])
+                if isinstance(lease, Mapping)
+            ]
+        requests = last_report.get("unplaced_requests", last_report.get("requests", []))
+        return (
+            f"{message}; latest blocking boxes: {json.dumps(blockers, sort_keys=True)}; "
+            f"latest blocking leases: {json.dumps(leases, sort_keys=True)}; "
+            f"latest blocking requests: {json.dumps(requests, sort_keys=True)}; "
+            "daemon config identity: "
+            f"{json.dumps(last_report.get('daemon_config_identity'), sort_keys=True)}"
+        )
+
+    heartbeat_stop = threading.Event()
+    heartbeat_thread = threading.Thread(
+        target=_drain_heartbeat_loop,
+        args=(config, nonce, heartbeat_stop),
+        name="remote-ci-drain-heartbeat",
+        daemon=True,
     )
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(request, indent=2, sort_keys=True) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, destination)
-        directory = os.open(str(destination.parent), os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        if DRAIN_CHECK_INTERVAL_SECONDS > 0:
+            heartbeat_thread.start()
+        old_pid = _daemon_pid(config)
+        while True:
+            empty_checks = 0
+            while empty_checks < 2:
+                if time.monotonic() >= deadline:
+                    raise RemoteCIError(timeout_detail(
+                        f"drain timed out after {timeout:g}s while requests remained in flight"
+                    ))
+                _refresh_drain_heartbeat(
+                    config, nonce, deadline=deadline,
+                    timeout_message=timeout_detail("drain timed out waiting to refresh drain flag"),
+                )
+                report = current_report()
+                unreachable_requests = report.get("unreachable_abandoned_requests", [])
+                if isinstance(unreachable_requests, list) and unreachable_requests:
+                    if not abandon_unreachable:
+                        details = "; ".join(
+                            f"box {item.get('box')}: request ids "
+                            f"{', '.join(item.get('request_ids', []))}"
+                            for item in unreachable_requests
+                            if isinstance(item, Mapping)
+                            and isinstance(item.get("box"), str)
+                            and isinstance(item.get("request_ids"), list)
+                        )
+                        raise RemoteCIError(
+                            "drain refused because requests with possible work are on "
+                            f"unreachable boxes ({details}); rerun with "
+                            "--abandon-unreachable to accept the risk"
+                        )
+                    accepted_boxes: dict[str, set[str]] = {}
+                    for item in unreachable_requests:
+                        if not isinstance(item, Mapping):
+                            continue
+                        box = item.get("box")
+                        request_ids = item.get("request_ids")
+                        if not isinstance(box, str) or not isinstance(request_ids, list):
+                            continue
+                        for request_id in request_ids:
+                            if isinstance(request_id, str):
+                                accepted_boxes.setdefault(request_id, set()).add(box)
+                    for request_id, boxes in accepted_boxes.items():
+                        request_path = config.queue_dir / f"{request_id}.json"
+                        if request_path.is_file():
+                            _accept_unreachable_abandonment(
+                                config, request_path, sorted(boxes),
+                            )
+                    report = current_report()
+                last_report = report
+                now = time.monotonic()
+                if now >= deadline:
+                    raise RemoteCIError(timeout_detail(
+                        f"drain timed out after {timeout:g}s while requests remained in flight"
+                    ))
+                if now - last_visibility >= DRAIN_CHECK_INTERVAL_SECONDS:
+                    held_pids, _unknown_holds = _held_client_pids(config)
+                    print(
+                        "goalflight-remote-ci: drain holding "
+                        f"{len(held_pids)} submitter(s); "
+                        f"in-flight report: {json.dumps(report, sort_keys=True)}",
+                        file=sys.stderr,
+                    )
+                    last_visibility = now
+                empty_checks = empty_checks + 1 if report["count"] == 0 else 0
+                if empty_checks == 2:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RemoteCIError(timeout_detail("drain timed out while requests remained in flight"))
+                sleeper(min(DRAIN_CHECK_INTERVAL_SECONDS, remaining))
+            if not restart:
+                break
+
+            retry_wait = False
+            rollback_failure: tuple[BaseException, BaseException] | None = None
+            with _drain_file_lock(
+                config, exclusive=True, deadline=deadline,
+                timeout_message=timeout_detail("drain timed out waiting for restart lock"),
+            ):
+                current_flag = _read_fresh_drain_flag(flag_path)
+                if not isinstance(current_flag, Mapping) or current_flag.get("nonce") != nonce:
+                    raise RemoteCIError("drain flag ownership changed before daemon restart")
+                if time.monotonic() >= deadline:
+                    raise RemoteCIError(timeout_detail("drain timed out before daemon restart"))
+                # Keep the exclusive lock from this final census through
+                # kickstart and successor verification: no resumed submitter
+                # can publish into the gap after a sleep or suspend.
+                final_report = current_report()
+                last_report = final_report
+                if time.monotonic() >= deadline:
+                    raise RemoteCIError(timeout_detail("drain timed out before daemon restart"))
+                if final_report["count"] != 0:
+                    retry_wait = True
+                else:
+                    # This final census assumes the running daemon has the
+                    # admission fence from fbbcf0ab; pre-fence daemons could
+                    # start placement after this count. All deployed daemons
+                    # include that fence; pre-fence compatibility is unsupported.
+                    remaining = deadline - time.monotonic()
+                    required_restart_budget = (
+                        DRAIN_KICKSTART_TIMEOUT_SECONDS
+                        + DRAIN_SUCCESSOR_VERIFICATION_BUDGET_SECONDS
+                    )
+                    if remaining < required_restart_budget:
+                        raise RemoteCIError(
+                            timeout_detail("not enough time remained to reserve kickstart and successor verification")
+                        )
+                    _clear_never_started_request_box_pins(config)
+                    backup: Path | None = None
+                    if swap_config is not None:
+                        staged = staged_config.path
+                        live = config.path
+                        backup = live.with_name(live.name + ".bak-" + _datetime.datetime.now(
+                            _datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ"))
+                        os.replace(live, backup)
+                        try:
+                            os.replace(staged, live)
+                        except BaseException:
+                            os.replace(backup, live)
+                            backup = None
+                            raise
+                    label = f"gui/{os.getuid()}/com.goalflight.remote-ci.{config.repo}"
+                    # Keep the restart bounded too: callers hold LOCK_EX across
+                    # kickstart, so the subprocess timeout bounds their wait.
+                    try:
+                        runner(
+                            ["launchctl", "kickstart", "-k", label],
+                            check=True, timeout=DRAIN_KICKSTART_TIMEOUT_SECONDS,
+                        )
+                        _verify_daemon_successor(
+                            config, old_pid,
+                            deadline=time.monotonic() + DRAIN_SUCCESSOR_VERIFICATION_BUDGET_SECONDS,
+                            sleeper=sleeper,
+                            expected_config_identity=(staged_config.config_identity
+                                                      if staged_config else None),
+                        )
+                    except BaseException as restart_error:
+                        if isinstance(restart_error, SystemExit):
+                            if backup is not None:
+                                os.replace(backup, live)
+                                backup = None
+                            raise
+                        if (isinstance(restart_error, subprocess.TimeoutExpired)
+                                or (isinstance(restart_error, RemoteCIError)
+                                    and "timeout" in str(restart_error).casefold())):
+                            if backup is not None or isinstance(restart_error, RemoteCIError):
+                                restart_error = RemoteCIError(timeout_detail(str(restart_error)))
+                        if backup is not None:
+                            os.replace(backup, live)
+                            backup = None
+                            try:
+                                running = _daemon_record(config)
+                                restored_identity = config.config_identity
+                                running_pid = running.get("pid")
+                                running_token = running.get("start_token")
+                                restored_runtime_live = (
+                                    isinstance(running_pid, int) and not isinstance(running_pid, bool)
+                                    and running_pid > 0
+                                    and isinstance(running_token, str) and running_token
+                                    and running.get("status") == "running"
+                                    and running.get("config_identity") == restored_identity.__dict__
+                                    and goalflight_compat.process_identity_matches(
+                                        running_pid, running_token,
+                                    ) is True
+                                )
+                                if restored_runtime_live:
+                                    sleeper(DRAIN_SUCCESSOR_STABILITY_SECONDS)
+                                    stable = _daemon_record(config)
+                                    restored_runtime_live = (
+                                        stable.get("pid") == running_pid
+                                        and stable.get("start_token") == running_token
+                                        and stable.get("status") == "running"
+                                        and stable.get("config_identity") == restored_identity.__dict__
+                                        and goalflight_compat.process_identity_matches(
+                                            running_pid, running_token,
+                                        ) is True
+                                    )
+                                if not restored_runtime_live:
+                                    rollback_pid = _daemon_pid(config)
+                                    runner(
+                                        ["launchctl", "kickstart", "-k", label],
+                                        check=True, timeout=DRAIN_KICKSTART_TIMEOUT_SECONDS,
+                                    )
+                                    _verify_daemon_successor(
+                                        config, rollback_pid,
+                                        deadline=min(
+                                            deadline,
+                                            time.monotonic() + DRAIN_SUCCESSOR_VERIFICATION_BUDGET_SECONDS,
+                                        ),
+                                        sleeper=sleeper,
+                                        expected_config_identity=restored_identity,
+                                    )
+                            except BaseException as rollback_error:
+                                if (isinstance(rollback_error, subprocess.TimeoutExpired)
+                                        or (isinstance(rollback_error, RemoteCIError)
+                                            and "timeout" in str(rollback_error).casefold())):
+                                    rollback_error = RemoteCIError(timeout_detail(str(rollback_error)))
+                                rollback_failure = (restart_error, rollback_error)
+                        if rollback_failure is None:
+                            raise restart_error
+            if rollback_failure is not None:
+                restart_error, rollback_error = rollback_failure
+                _hold_drain_flag_until_deadline(
+                    flag_path, nonce, deadline, sleeper,
+                )
+                raise RemoteCIError(
+                    f"restart failed ({restart_error}); config was restored, "
+                    f"but rollback reconciliation failed ({rollback_error})"
+                ) from rollback_error
+            if not retry_wait:
+                break
     finally:
-        Path(temporary).unlink(missing_ok=True)
-    return destination
+        try:
+            if heartbeat_thread.ident is not None:
+                heartbeat_stop.set()
+                heartbeat_thread.join()
+            with _drain_file_lock(
+                config, exclusive=True,
+                deadline=time.monotonic() + DRAIN_CLEANUP_LOCK_TIMEOUT_SECONDS,
+                timeout_message=timeout_detail("drain timed out waiting to clear owned drain flag"),
+            ):
+                try:
+                    current = json.loads(flag_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, json.JSONDecodeError):
+                    current = None
+                if isinstance(current, Mapping) and current.get("nonce") == nonce:
+                    flag_path.unlink(missing_ok=True)
+        finally:
+            for signum, handler in previous_handlers.items():
+                signal.signal(signum, handler)
+
+
+def _refresh_drain_heartbeat(
+    config: DaemonConfig, nonce: str, *, deadline: float,
+    timeout_message: str = "drain timed out waiting to refresh drain flag",
+) -> None:
+    path = _drain_flag_path(config)
+    with _drain_file_lock(
+        config, exclusive=True, deadline=deadline,
+        timeout_message=timeout_message,
+    ):
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise RemoteCIError(f"drain flag became unreadable: {exc}") from exc
+        if not isinstance(value, Mapping) or value.get("nonce") != nonce:
+            raise RemoteCIError("drain flag ownership changed while waiting")
+        refreshed = dict(value)
+        refreshed["heartbeat_at"] = _utc_now()
+        _atomic_write_json(path, refreshed)
+
+
+def _drain_heartbeat_loop(
+    config: DaemonConfig, nonce: str, stop_event: threading.Event,
+) -> None:
+    # This heartbeat says the drain process is alive, not that its census is
+    # progressing; clients need to preserve queued requests while a live drain
+    # finishes slow health/list calls.
+    interval = DRAIN_CHECK_INTERVAL_SECONDS
+    if interval <= 0:
+        return
+    while not stop_event.wait(interval):
+        if stop_event.is_set():
+            return
+        try:
+            _refresh_drain_heartbeat(
+                config, nonce,
+                deadline=time.monotonic() + interval,
+                timeout_message="drain heartbeat refresh timed out",
+            )
+        except RemoteCIError as exc:
+            if "ownership changed" in str(exc):
+                return
+            if "drain heartbeat refresh timed out" in str(exc):
+                continue
+            return
+        except OSError:
+            return
+
+
+def _daemon_pid(config: DaemonConfig) -> int | None:
+    pid = _daemon_record(config).get("pid")
+    return pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
+
+
+def _daemon_record(config: DaemonConfig) -> dict[str, Any]:
+    candidates = [config.pid_file, config.state_dir / "daemon.status.json"]
+    record: dict[str, Any] = {}
+    for path in candidates:
+        if path is None:
+            continue
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if isinstance(value, Mapping):
+            record.update(value)
+    return record
+
+
+def _daemon_config_identity_mismatch(
+    config: DaemonConfig,
+) -> tuple[ConfigIdentity, Mapping[str, Any]] | None:
+    file_identity = _read_config_identity(config.path)
+    daemon_identity = _daemon_record(config).get("config_identity")
+    if (not isinstance(daemon_identity, Mapping)
+            or file_identity.__dict__ == daemon_identity):
+        return None
+    return file_identity, daemon_identity
+
+
+def _wait_for_daemon_config_identity(
+    config: DaemonConfig, *, timeout_seconds: float,
+    sleeper: Callable[[float], None] | None = None,
+    on_mismatch: Callable[[ConfigIdentity, Any], None],
+) -> bool:
+    with _client_drain_hold(config):
+        deadline = time.monotonic() + timeout_seconds
+        reported = False
+        while True:
+            mismatch = _daemon_config_identity_mismatch(config)
+            if mismatch is None:
+                return True
+            file_identity, daemon_identity = mismatch
+            if not reported:
+                on_mismatch(file_identity, daemon_identity)
+                reported = True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            (sleeper or time.sleep)(min(max(0.05, config.poll_seconds), 0.2, remaining))
 
 
 def _request_cancel_path(config: DaemonConfig, request_id: str) -> Path:
     return config.queue_dir / f".{request_id}.cancel"
+
+
+def _request_abandon_path(config: DaemonConfig, request_id: str) -> Path:
+    return config.queue_dir / f".{request_id}.abandon"
 
 
 def _mark_request_cancelled(config: DaemonConfig, request_id: str, reason: str) -> None:
@@ -5140,11 +10155,404 @@ def _mark_request_cancelled(config: DaemonConfig, request_id: str, reason: str) 
     })
 
 
+def _request_abandonment(
+    config: DaemonConfig, request_path: Path,
+    request: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if request is None:
+        try:
+            loaded = json.loads(request_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(loaded, Mapping):
+            return None
+        request = loaded
+    try:
+        marker = json.loads(
+            _request_abandon_path(config, request_path.stem).read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if (not isinstance(marker, Mapping)
+            or marker.get("request_id") != request_path.stem
+            or marker.get("status") != "ABANDONED"):
+        return None
+    request_attempt = request.get("attempt_id")
+    marker_attempt = marker.get("attempt_id")
+    if request_attempt is not None and marker_attempt is not None:
+        if request_attempt != marker_attempt:
+            return None
+    return dict(marker)
+
+
+def _request_is_abandoned(
+    config: DaemonConfig, request_path: Path,
+    request: Mapping[str, Any] | None = None,
+) -> bool:
+    return _request_abandonment(config, request_path, request) is not None
+
+
+def _mark_request_abandoned(
+    config: DaemonConfig, request_path: Path, reason: str,
+) -> None:
+    _publish_request_result(config, request_path, abandon_reason=reason)
+
+
+def _publish_request_result(
+    config: DaemonConfig, request_path: Path,
+    result: Mapping[str, Any] | None = None, *,
+    abandon_reason: str | None = None,
+    cancel_confirmed_box: str | None = None,
+    operator_risk_boxes: Sequence[str] = (),
+) -> bool:
+    """Publish request state under the lock shared with client abandonment."""
+    request_id = request_path.stem
+    with _drain_file_lock(config, exclusive=True):
+        try:
+            loaded = json.loads(request_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            loaded = None
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            if abandon_reason is not None:
+                raise RemoteCIError(f"cannot read request before abandonment: {exc}") from exc
+            return False
+        if (loaded is None
+                and _request_abandon_path(config, request_id).exists()):
+            return False
+        if (loaded is not None and isinstance(loaded, Mapping)
+                and loaded.get("request_id") != request_id):
+            if abandon_reason is not None:
+                raise RemoteCIError("cannot abandon a malformed or mismatched request")
+            if _request_abandon_path(config, request_id).exists():
+                return False
+            loaded = None
+        if loaded is not None and not isinstance(loaded, Mapping):
+            if abandon_reason is not None:
+                raise RemoteCIError("cannot abandon a malformed or mismatched request")
+            if _request_abandon_path(config, request_id).exists():
+                return False
+            loaded = None
+        request = loaded if isinstance(loaded, Mapping) else None
+        if request is not None:
+            request = _ensure_request_attempt_id(request_path, request)
+            attempt_id = request["attempt_id"]
+            abandonment = _request_abandonment(config, request_path, request)
+        else:
+            attempt_id = (
+                result.get("attempt_id")
+                if isinstance(result, Mapping)
+                and isinstance(result.get("attempt_id"), str)
+                else uuid.uuid4().hex
+            )
+            abandonment = None
+
+        first_abandonment = False
+        if abandon_reason is not None:
+            if request is None:
+                if result is None:
+                    raise RemoteCIError("cannot abandon a request that is no longer in the spool")
+                # The daemon already consumed this row, so there is nothing left
+                # to cancel. Persist the terminal result below without marking
+                # the running request abandoned.
+            else:
+                if abandonment is None:
+                    abandonment = {
+                        "schema": "goalflight.remote-ci.abandon.v1",
+                        "request_id": request_id,
+                        "status": "ABANDONED",
+                        "reason": abandon_reason,
+                        "abandoned_at": _utc_now(),
+                        "attempt_id": attempt_id,
+                    }
+                    first_abandonment = True
+                _atomic_write_json(_request_cancel_path(config, request_id), {
+                    "request_id": request_id,
+                    "attempt_id": attempt_id,
+                    "reason": abandon_reason,
+                    "cancelled_at": _utc_now(),
+                })
+                _atomic_write_json(_request_abandon_path(config, request_id), abandonment)
+
+        if operator_risk_boxes:
+            if request is None:
+                raise RemoteCIError("cannot accept unreachable-box risk without a queued request")
+            if abandonment is None:
+                abandonment = {
+                    "schema": "goalflight.remote-ci.abandon.v1",
+                    "request_id": request_id,
+                    "status": "ABANDONED",
+                    "reason": "unreachable-box-operator-acceptance",
+                    "abandoned_at": _utc_now(),
+                    "attempt_id": attempt_id,
+                }
+                first_abandonment = True
+            prior = abandonment.get("operator_risk_acceptance")
+            prior_boxes = (
+                prior.get("boxes", [])
+                if isinstance(prior, Mapping) and isinstance(prior.get("boxes"), list)
+                else []
+            )
+            abandonment["operator_risk_acceptance"] = {
+                "who": getpass.getuser(),
+                "when": _utc_now(),
+                "boxes": sorted({
+                    box for box in (*prior_boxes, *operator_risk_boxes)
+                    if isinstance(box, str) and box
+                }),
+            }
+            _atomic_write_json(_request_cancel_path(config, request_id), {
+                "request_id": request_id,
+                "attempt_id": attempt_id,
+                "reason": abandonment["reason"],
+                "cancelled_at": _utc_now(),
+            })
+            _atomic_write_json(_request_abandon_path(config, request_id), abandonment)
+
+        if cancel_confirmed_box is not None:
+            if not isinstance(abandonment, Mapping):
+                return False
+            confirmed = abandonment.get("cancel_confirmed_boxes")
+            confirmed_boxes = {
+                value for value in confirmed if isinstance(value, str)
+            } if isinstance(confirmed, list) else set()
+            confirmed_boxes.add(cancel_confirmed_box)
+            abandonment["cancel_confirmed_boxes"] = sorted(confirmed_boxes)
+            _atomic_write_json(_request_abandon_path(config, request_id), abandonment)
+
+        if result is None:
+            return False
+        if abandonment is not None and not first_abandonment:
+            if abandon_reason is None:
+                return False
+            try:
+                current = json.loads(
+                    (config.result_dir / f"{request_id}.json").read_text(encoding="utf-8")
+                )
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                current = None
+            if (isinstance(current, Mapping)
+                    and current.get("status") == "REMOTE_UNAVAILABLE"
+                    and request is not None
+                    and _request_result_matches(config, request_path, request, current)):
+                _remove_request_spool_bundles(config, request_id)
+                return True
+        published = dict(result)
+        published["request_id"] = request_id
+        published["attempt_id"] = attempt_id
+        _atomic_write_json(config.result_dir / f"{request_id}.json", published)
+        if str(published.get("status", "")).upper() in _FINAL_REQUEST_RESULT_STATUSES:
+            _remove_request_spool_bundles(config, request_id)
+        return True
+
+
+def _accept_unreachable_abandonment(
+    config: DaemonConfig, request_path: Path, boxes: Sequence[str],
+) -> None:
+    _publish_request_result(
+        config, request_path,
+        abandon_reason="unreachable-box-operator-acceptance",
+        operator_risk_boxes=boxes,
+    )
+
+
+def _request_unconfirmed_resident_boxes(
+    request: Mapping[str, Any],
+) -> set[str]:
+    resident = request.get("_resident")
+    arms = resident.get("arms") if isinstance(resident, Mapping) else None
+    if not isinstance(arms, Mapping):
+        return set()
+    boxes: set[str] = set()
+    request_box = request.get("box")
+    for arm in arms.values():
+        if (not isinstance(arm, Mapping)
+                or arm.get("phase") not in {"submitting", "accepted", "collecting"}
+                or arm.get("cancel_acknowledged") is True):
+            continue
+        box = arm.get("box") or request_box
+        if isinstance(box, str) and box:
+            boxes.add(box)
+    return boxes
+
+
+def _request_has_unconfirmed_resident_ticket(request: Mapping[str, Any]) -> bool:
+    resident = request.get("_resident")
+    arms = resident.get("arms") if isinstance(resident, Mapping) else None
+    return isinstance(arms, Mapping) and any(
+        isinstance(arm, Mapping)
+        and arm.get("phase") in {"submitting", "accepted", "collecting"}
+        and arm.get("cancel_acknowledged") is not True
+        for arm in arms.values()
+    )
+
+
+def _request_unconfirmed_abandoned_boxes(
+    request: Mapping[str, Any], abandonment: Mapping[str, Any],
+) -> set[str]:
+    confirmed = abandonment.get("cancel_confirmed_boxes")
+    confirmed_boxes = {
+        item for item in confirmed if isinstance(item, str)
+    } if isinstance(confirmed, list) else set()
+    if _request_has_resident_ticket_checkpoint(request):
+        possible = _request_unconfirmed_resident_boxes(request)
+    else:
+        box = request.get("box")
+        possible = {box} if isinstance(box, str) and box else set()
+    return possible - confirmed_boxes
+
+
+def _unreachable_abandoned_requests(
+    config: DaemonConfig, box: str, *, include_accepted: bool = False,
+) -> list[str]:
+    request_ids: list[str] = []
+    try:
+        paths = sorted(
+            path for path in config.queue_dir.iterdir()
+            if path.is_file() and path.name.endswith(".json")
+            and not path.name.endswith(".local.json") and not path.name.startswith(".")
+        )
+    except OSError:
+        return request_ids
+    for path in paths:
+        try:
+            request = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(request, Mapping):
+            continue
+        abandonment = _request_abandonment(config, path, request)
+        risk = abandonment.get("operator_risk_acceptance") if abandonment else None
+        accepted_boxes = (
+            {item for item in risk["boxes"] if isinstance(item, str)}
+            if isinstance(risk, Mapping)
+            and isinstance(risk.get("who"), str)
+            and isinstance(risk.get("boxes"), list)
+            else set()
+        )
+        possible_boxes = (
+            _request_unconfirmed_abandoned_boxes(request, abandonment)
+            if abandonment is not None else (
+                {request["box"]}
+                if isinstance(request.get("box"), str) and request.get("box")
+                else _request_unconfirmed_resident_boxes(request)
+            )
+        )
+        if (box in possible_boxes
+                and (include_accepted or box not in accepted_boxes)):
+            request_ids.append(path.stem)
+    return request_ids
+
+
+def _request_blocks_drain(
+    config: DaemonConfig, request_path: Path,
+    request: Mapping[str, Any] | None = None,
+) -> bool:
+    abandonment = _request_abandonment(config, request_path, request)
+    if abandonment is None:
+        return True
+    if request is None:
+        try:
+            loaded = json.loads(request_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return True
+        if not isinstance(loaded, Mapping):
+            return True
+        request = loaded
+    unconfirmed_boxes = _request_unconfirmed_abandoned_boxes(request, abandonment)
+    if (_request_has_unconfirmed_resident_ticket(request)
+            and not _request_unconfirmed_resident_boxes(request)):
+        return True
+    risk = abandonment.get("operator_risk_acceptance")
+    accepted_boxes = (
+        {item for item in risk["boxes"] if isinstance(item, str)}
+        if isinstance(risk, Mapping)
+        and isinstance(risk.get("who"), str)
+        and isinstance(risk.get("boxes"), list)
+        else set()
+    )
+    return bool(unconfirmed_boxes - accepted_boxes)
+
+
+def _daemon_future_marker_path(config: DaemonConfig, request_path: Path) -> Path:
+    return config.queue_dir / f".{request_path.name}.daemon-future.json"
+
+
+def _request_has_active_daemon_future(
+    config: DaemonConfig, request_path: Path,
+) -> bool:
+    marker_path = _daemon_future_marker_path(config, request_path)
+    try:
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return True
+    pid = marker.get("pid") if isinstance(marker, Mapping) else None
+    token = marker.get("start_token") if isinstance(marker, Mapping) else None
+    if (isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0
+            or not isinstance(token, str) or not token):
+        return True
+    try:
+        return goalflight_compat.process_identity_matches(pid, token) is not False
+    except Exception:
+        return True
+
+
+def _request_blocks_restart_drain(
+    config: DaemonConfig, request_path: Path,
+    request: Mapping[str, Any] | None = None,
+) -> bool:
+    # Leases are counted separately. Restart also waits for active daemon
+    # futures, resident tickets/checkpoints, and unconfirmed abandonment. A
+    # spool row with only a box pin is durable for the successor to place.
+    if _request_has_active_daemon_future(config, request_path):
+        return True
+    if request is None:
+        try:
+            request = json.loads(request_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return True
+    if not isinstance(request, Mapping):
+        return True
+    abandonment = _request_abandonment(config, request_path, request)
+    if abandonment is not None:
+        return _request_blocks_drain(config, request_path, request)
+    try:
+        if _request_abandon_path(config, request_path.stem).exists():
+            return True
+    except OSError:
+        return True
+    return _request_has_resident_ticket_checkpoint(request)
+
+
+def _clear_never_started_request_box_pins(config: DaemonConfig) -> None:
+    try:
+        paths = sorted(
+            path for path in config.queue_dir.iterdir()
+            if path.is_file() and path.name.endswith(".json")
+            and not path.name.startswith(".")
+            and not path.name.endswith(".local.json")
+        )
+    except OSError as exc:
+        raise RemoteCIError(f"cannot inspect queued requests before restart: {exc}") from exc
+    for path in paths:
+        try:
+            request = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise RemoteCIError(f"cannot inspect queued request {path.name} before restart: {exc}") from exc
+        if (isinstance(request, Mapping)
+                and isinstance(request.get("box"), str)
+                and not _request_blocks_restart_drain(config, path, request)):
+            _clear_request_box(path, str(request["box"]))
+
+
 def _request_cancelled(
     config: DaemonConfig, request_id: str,
     caller_identity: Any = None,
 ) -> bool:
-    if _request_cancel_path(config, request_id).exists():
+    request_path = config.queue_dir / f"{request_id}.json"
+    if (_request_cancel_path(config, request_id).exists()
+            or _request_is_abandoned(config, request_path)):
         return True
     if not isinstance(caller_identity, Mapping):
         return False
@@ -5166,6 +10574,41 @@ def _request_path_has_resident_checkpoint(request_path: Path) -> bool:
     if not isinstance(request, Mapping):
         return True
     return _request_has_resident_ticket_checkpoint(request)
+
+
+_FINAL_REQUEST_RESULT_STATUSES = frozenset({
+    "ERROR", "GREEN", "LOCAL_FALLBACK_REQUIRED", "PROJECT_MISMATCH",
+    "RED", "REMOTE_UNAVAILABLE", "LOCAL_FALLBACK", "LOCAL",
+})
+
+
+def _request_result_matches(
+    config: DaemonConfig, request_path: Path,
+    request: Mapping[str, Any], result: Mapping[str, Any],
+) -> bool:
+    if result.get("request_id") != request_path.stem:
+        return False
+    request_project = request.get("project_id")
+    result_project = result.get("project_id")
+    if request_project not in (None, config.repo) or result_project not in (None, config.repo):
+        return False
+    request_attempt = request.get("attempt_id")
+    result_attempt = result.get("attempt_id")
+    if request_attempt is not None and result_attempt is not None:
+        return request_attempt == result_attempt
+    return True
+
+
+def _ensure_request_attempt_id(
+    request_path: Path, request: Mapping[str, Any],
+) -> dict[str, Any]:
+    updated = dict(request)
+    attempt_id = updated.get("attempt_id")
+    if isinstance(attempt_id, str) and _ID_RE.fullmatch(attempt_id):
+        return updated
+    updated["attempt_id"] = uuid.uuid4().hex
+    _atomic_write_json(request_path, _daemon_request_for_disk(updated))
+    return updated
 
 
 def _resident_checkpoint_resolved(
@@ -5196,7 +10639,9 @@ def _resident_checkpoint_resolved(
         )
     except (OSError, json.JSONDecodeError, UnicodeError):
         result = None
-    if not isinstance(result, Mapping) or result.get("status") == "SUBMITTED":
+    if (not isinstance(result, Mapping)
+            or not _request_result_matches(config, request_path, request, result)
+            or result.get("status") == "SUBMITTED"):
         return False
     for arm, state in checkpoints.items():
         if state.get("cancel_acknowledged") is True:
@@ -5211,19 +10656,146 @@ def _resident_checkpoint_resolved(
 def _delete_request_checkpoint_files(
     config: DaemonConfig, request_path: Path,
 ) -> bool:
-    if request_path.exists():
-        try:
-            request = json.loads(request_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeError):
+    with _drain_file_lock(config, exclusive=True):
+        if request_path.exists():
+            try:
+                request = json.loads(request_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeError):
+                return False
+            if not isinstance(request, Mapping):
+                return False
+            if (_request_has_resident_ticket_checkpoint(request)
+                    and not _resident_checkpoint_resolved(config, request_path, request)):
+                return False
+            abandonment = _request_abandonment(config, request_path, request)
+            if abandonment is not None:
+                if (_request_has_unconfirmed_resident_ticket(request)
+                        or _request_unconfirmed_abandoned_boxes(
+                            request, abandonment,
+                        )):
+                    return False
+        request_path.unlink(missing_ok=True)
+        _request_cancel_path(config, request_path.stem).unlink(missing_ok=True)
+        _request_abandon_path(config, request_path.stem).unlink(missing_ok=True)
+        return True
+
+
+def _reap_orphaned_request_bundles(config: DaemonConfig) -> int:
+    """Remove stale terminal bundles and old bundles with no request record."""
+    if not config.queue_dir.is_dir():
+        return 0
+    removed = 0
+    deadline = time.monotonic() + DRAIN_CLEANUP_LOCK_TIMEOUT_SECONDS
+    try:
+        with _drain_file_lock(config, exclusive=True, deadline=deadline):
+            now = time.time()
+            terminal_cutoff = now - TERMINAL_REQUEST_BUNDLE_GRACE_SECONDS
+            orphan_cutoff = now - ORPHAN_REQUEST_BUNDLE_GRACE_SECONDS
+            for bundle_path in config.queue_dir.iterdir():
+                name = bundle_path.name
+                if name.endswith("+base.bundle"):
+                    request_id = name[:-len("+base.bundle")]
+                elif name.endswith(".bundle"):
+                    request_id = name[:-len(".bundle")]
+                else:
+                    continue
+                try:
+                    request_id = _safe_id(request_id, "request_id")
+                    bundle_stat = bundle_path.lstat()
+                except (ConfigError, OSError):
+                    continue
+                if not stat.S_ISREG(bundle_stat.st_mode):
+                    continue
+                request_path = config.queue_dir / f"{request_id}.json"
+                result_path = config.result_dir / f"{request_id}.json"
+                try:
+                    request_stat = request_path.lstat()
+                except FileNotFoundError:
+                    request_stat = None
+                except OSError:
+                    continue
+                if request_stat is not None and not stat.S_ISREG(request_stat.st_mode):
+                    continue
+
+                terminal_result_stat = None
+                terminal = False
+                try:
+                    result_stat = result_path.lstat()
+                    if stat.S_ISREG(result_stat.st_mode):
+                        result = json.loads(result_path.read_text(encoding="utf-8"))
+                        if (isinstance(result, Mapping)
+                                and result.get("status") in _FINAL_REQUEST_RESULT_STATUSES):
+                            if request_stat is not None:
+                                request = json.loads(request_path.read_text(encoding="utf-8"))
+                                terminal = (
+                                    isinstance(request, Mapping)
+                                    and _request_result_matches(
+                                        config, request_path, request, result,
+                                    )
+                                )
+                            else:
+                                terminal = (
+                                    result.get("request_id") == request_id
+                                    and result.get("project_id") in (None, config.repo)
+                                )
+                            if terminal:
+                                terminal_result_stat = result_stat
+                except (OSError, UnicodeError, json.JSONDecodeError):
+                    pass
+
+                stale_terminal = (
+                    terminal and terminal_result_stat is not None
+                    and max(bundle_stat.st_mtime, terminal_result_stat.st_mtime)
+                    <= terminal_cutoff
+                )
+                stale_orphan = (
+                    request_stat is None and bundle_stat.st_mtime <= orphan_cutoff
+                )
+                if not (stale_terminal or stale_orphan):
+                    continue
+                if _remove_request_spool_bundle(config, bundle_path):
+                    removed += 1
+    except (OSError, RemoteCIError):
+        return removed
+    return removed
+
+
+def _remove_request_spool_bundle(
+    config: DaemonConfig, bundle_path: Path,
+) -> bool:
+    """Unlink one regular bundle only when it belongs to this request spool."""
+    try:
+        if (bundle_path.resolve(strict=False).parent
+                != config.queue_dir.resolve(strict=False)):
             return False
-        if not isinstance(request, Mapping):
-            return False
-        if (_request_has_resident_ticket_checkpoint(request)
-                and not _resident_checkpoint_resolved(config, request_path, request)):
-            return False
-    request_path.unlink(missing_ok=True)
-    _request_cancel_path(config, request_path.stem).unlink(missing_ok=True)
+        bundle_stat = bundle_path.lstat()
+    except FileNotFoundError:
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if not stat.S_ISREG(bundle_stat.st_mode):
+        return False
+    try:
+        bundle_path.unlink()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
     return True
+
+
+def _remove_request_spool_bundles(
+    config: DaemonConfig, request_id: str,
+) -> None:
+    try:
+        request_id = _safe_id(request_id, "request_id")
+    except ConfigError:
+        return
+    # "+" cannot occur in a request id, so both names belong only to this id.
+    for suffix in (".bundle", "+base.bundle"):
+        _remove_request_spool_bundle(
+            config, config.queue_dir / f"{request_id}{suffix}",
+        )
 
 
 @contextlib.contextmanager
@@ -5293,7 +10865,7 @@ class GateDaemon:
 
     def _new_admission_refusal(self, request_path: Path) -> dict[str, Any] | None:
         # Only queue entries with no active future or resident ticket are
-        # refused; already admitted work continues through its existing path.
+        # deferred; already admitted work continues through its existing path.
         if _request_path_has_resident_checkpoint(request_path):
             return None
         if self.config.config_identity is None:
@@ -5314,11 +10886,19 @@ class GateDaemon:
             else:
                 if current_identity == self.config.config_identity:
                     return None
-                reason = "daemon-config-changed-restart-required"
-                error = (
-                    "daemon config changed since this process loaded it; restart "
-                    "the remote-CI daemon to load the current config"
-                )
+                try:
+                    request = json.loads(request_path.read_text(encoding="utf-8"))
+                    budget = _request_admission_wait_seconds(request, self.config)
+                except (OSError, ValueError, AttributeError):
+                    budget = self.config.runner.timeout_seconds
+                if self._queue_waited_seconds(request_path.stem) >= budget:
+                    return {
+                        "schema": RESULT_SCHEMA, "request_id": request_path.stem,
+                        "status": "ERROR",
+                        "error": "remote request timed out waiting for daemon config reload",
+                        "finished_at": _utc_now(),
+                    }
+                return {"_deferred_for_config_mismatch": True}
         return {
             "schema": RESULT_SCHEMA,
             "request_id": request_path.stem,
@@ -5328,11 +10908,67 @@ class GateDaemon:
             "finished_at": _utc_now(),
         }
 
+    def _reconcile_abandoned_request(self, request_path: Path) -> dict[str, Any]:
+        try:
+            request = json.loads(request_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return {
+                "request_id": request_path.stem,
+                "_abandoned_request": True,
+                "pending": True,
+            }
+        if not isinstance(request, Mapping) or not _request_is_abandoned(
+            self.config, request_path, request,
+        ):
+            return {"request_id": request_path.stem, "_abandoned_request": True}
+        if not _request_has_resident_ticket_checkpoint(request):
+            self._release_request_snapshots(request_path)
+            removed = _delete_request_checkpoint_files(self.config, request_path)
+            if removed:
+                self._queue_started.pop(request_path.stem, None)
+            return {
+                "request_id": request_path.stem,
+                "_abandoned_request": True,
+                "pending": not removed,
+            }
+        self._process_request(request_path)
+        try:
+            refreshed = json.loads(request_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            refreshed = None
+        resolved = (
+            isinstance(refreshed, Mapping)
+            and _resident_checkpoint_resolved(self.config, request_path, refreshed)
+        )
+        removed = False
+        if resolved:
+            self._release_request_snapshots(request_path)
+            removed = _delete_request_checkpoint_files(self.config, request_path)
+            if removed:
+                self._queue_started.pop(request_path.stem, None)
+        return {
+            "request_id": request_path.stem,
+            "_abandoned_request": True,
+            "pending": not removed,
+        }
+
     def _external_result_is_final(self, request_id: str) -> bool:
+        request_path = self.config.queue_dir / f"{request_id}.json"
         result_path = self.config.result_dir / f"{request_id}.json"
         if not result_path.exists():
             return False
-        request_path = self.config.queue_dir / f"{request_id}.json"
+        try:
+            request = json.loads(request_path.read_text(encoding="utf-8"))
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return False
+        if (not isinstance(request, Mapping) or not isinstance(result, Mapping)
+                or not _request_result_matches(self.config, request_path, request, result)
+                or result.get("status") not in {
+                    "GREEN", "RED", "PROJECT_MISMATCH",
+                    "LOCAL_FALLBACK_REQUIRED", "ERROR",
+                }):
+            return False
         if _request_path_has_resident_checkpoint(request_path):
             return _resident_checkpoint_resolved(self.config, request_path)
         return not _request_cancel_path(self.config, request_id).exists()
@@ -5347,7 +10983,8 @@ class GateDaemon:
         self.config.queue_dir.mkdir(parents=True, exist_ok=True)
         return sorted(
             (path for path in self.config.queue_dir.glob("*.json")
-             if not path.name.endswith(".local.json")),
+             if not path.name.startswith(".")
+             and not path.name.endswith(".local.json")),
             key=lambda path: path.name,
         )
 
@@ -5362,6 +10999,20 @@ class GateDaemon:
         expected_bundle = self.config.queue_dir / f"{request_id}.bundle"
         expected_ref = f"refs/goalflight/remote-ci/{request_id}"
         accepted = _resident_arm_accepted(request, "candidate")
+        is_pair = request.get("base_sha") is not None
+        base_sha = str(request["base_sha"]).lower() if is_pair else None
+        base_ref = f"refs/goalflight/remote-ci/{request_id}-base"
+        base_bundle = self.config.queue_dir / f"{request_id}+base.bundle"
+        accepted_base = is_pair and _resident_arm_accepted(request, "base")
+        base_cache_matches = (
+            is_pair
+            and request.get("base_snapshot_ref") == base_ref
+            and Path(str(request.get("base_bundle_path") or "")).resolve(strict=False)
+            == base_bundle.resolve(strict=False)
+            and str(request.get("base_snapshot_sha") or "").lower() == base_sha
+        )
+        if accepted_base and not base_cache_matches:
+            raise RemoteCIError("accepted base checkpoint is missing its snapshot identity")
         cache_matches = (
             all(value is not None for value in saved.values())
             and Path(str(saved["bundle_path"])).resolve(strict=False)
@@ -5370,27 +11021,39 @@ class GateDaemon:
         )
         if (self.config.admission_mode == "box" and cache_matches
                 and (accepted or Path(str(saved["snapshot_root"])).is_dir())):
+            root = Path(str(saved["snapshot_root"]))
             if not accepted:
                 try:
                     pinned = _git_output(
-                        Path(str(saved["snapshot_root"])),
+                        root,
                         ["rev-parse", "--verify", f"{expected_ref}^{{commit}}"],
                     ).lower()
                 except RemoteCIError as exc:
                     raise RemoteCIError("cached candidate snapshot ref is missing") from exc
                 if pinned != str(saved["snapshot_sha"]).lower():
                     raise RemoteCIError("cached candidate snapshot ref changed")
+            if is_pair and not accepted_base:
+                _pin_snapshot_commit(
+                    root, base_sha, base_ref, base_bundle,
+                    self.config.queue_dir, "base",
+                )
             request.update(
                 head_sha=str(saved["head_sha"]),
                 snapshot_sha=str(saved["snapshot_sha"]),
                 candidate_sha=str(saved["snapshot_sha"]),
-                tip_sha=str(saved["snapshot_sha"]),
+                tip_sha=(base_sha if is_pair else str(saved["snapshot_sha"])),
                 dirty=bool(saved["dirty"]),
                 bundle_path=str(expected_bundle),
                 snapshot_root=str(saved["snapshot_root"]),
                 snapshot_ref=expected_ref,
             )
-            return request, {
+            if is_pair:
+                request.update(
+                    base_snapshot_sha=base_sha,
+                    base_bundle_path=str(base_bundle),
+                    base_snapshot_ref=base_ref,
+                )
+            snapshot_info = {
                 "head_sha": saved["head_sha"],
                 "snapshot_sha": saved["snapshot_sha"],
                 "dirty": saved["dirty"],
@@ -5398,6 +11061,13 @@ class GateDaemon:
                 "root": saved["snapshot_root"],
                 "ref": expected_ref,
             }
+            if is_pair:
+                snapshot_info.update(
+                    base_snapshot_sha=base_sha,
+                    base_bundle_path=str(base_bundle),
+                    base_snapshot_ref=base_ref,
+                )
+            return request, snapshot_info
         setup_deadline = time.monotonic() + SNAPSHOT_SETUP_TIMEOUT_SECONDS
         root = Path(str(request["repo_root"])).resolve()
         actual_root = Path(_git_output(
@@ -5409,16 +11079,33 @@ class GateDaemon:
             root, str(request["request_id"]), self.config.queue_dir,
             cwd_relative=str(request.get("cwd_relative", "")),
             caller_env=request.get("caller_env", {}),
+            submitted_snapshot=(
+                str(request["head_sha"]), str(request["snapshot_sha"]),
+                bool(request["dirty"]),
+            )
+            if all(name in request for name in ("head_sha", "snapshot_sha", "dirty"))
+            else None,
             setup_deadline=setup_deadline,
+            policy_cache_dir=self.config.state_dir,
         )
         try:
             expected_head = request.get("head_sha")
             expected_tree = request.get("snapshot_sha")
             expected_dirty = request.get("dirty")
+            expected_matches_snapshot = expected_tree == snapshot["tree_sha"]
+            if expected_tree == snapshot["snapshot_sha"] and not expected_matches_snapshot:
+                try:
+                    expected_commit_tree = _git_output(
+                        root, ["rev-parse", f"{expected_tree}^{{tree}}"],
+                        deadline=setup_deadline,
+                    ).lower()
+                except RemoteCIError:
+                    expected_commit_tree = None
+                expected_matches_snapshot = expected_commit_tree == snapshot["tree_sha"]
             if (
                 isinstance(expected_head, str)
                 and (expected_head != snapshot["head_sha"]
-                     or expected_tree != snapshot["tree_sha"]
+                     or not expected_matches_snapshot
                      or expected_dirty != snapshot["dirty"])
             ):
                 raise RemoteCIError(
@@ -5426,17 +11113,32 @@ class GateDaemon:
                     f"{expected_head} snapshot {expected_tree}; current HEAD "
                     f"{snapshot['head_sha']} snapshot {snapshot['tree_sha']}"
                 )
+            if is_pair and not accepted_base:
+                _pin_snapshot_commit(
+                    Path(snapshot["root"]), base_sha, base_ref, base_bundle,
+                    self.config.queue_dir, "base", deadline=setup_deadline,
+                )
             request.update(
                 head_sha=snapshot["head_sha"],
                 snapshot_sha=snapshot["snapshot_sha"],
                 candidate_sha=snapshot["snapshot_sha"],
-                tip_sha=(str(request["base_sha"])
-                         if request.get("base_sha") else snapshot["snapshot_sha"]),
+                tip_sha=(base_sha if is_pair else snapshot["snapshot_sha"]),
                 dirty=snapshot["dirty"],
                 bundle_path=str(snapshot["bundle_path"]),
                 snapshot_root=str(snapshot["root"]),
                 snapshot_ref=str(snapshot["ref"]),
             )
+            if is_pair:
+                request.update(
+                    base_snapshot_sha=base_sha,
+                    base_bundle_path=str(base_bundle),
+                    base_snapshot_ref=base_ref,
+                )
+                snapshot.update(
+                    base_snapshot_sha=base_sha,
+                    base_bundle_path=str(base_bundle),
+                    base_snapshot_ref=base_ref,
+                )
             if self.config.admission_mode == "box":
                 _persist_daemon_request(
                     Path(str(request["_spool_path"]))
@@ -5468,27 +11170,12 @@ class GateDaemon:
         if actual_root != root:
             raise RemoteCIError("project config does not resolve to the repository root")
 
-        def pin(arm: str, sha: str, ref: str, bundle_path: Path) -> None:
-            resolved = _git_output(root, ["rev-parse", "--verify", f"{sha}^{{commit}}"])
-            if resolved.lower() != sha.lower():
-                raise RemoteCIError(f"{arm} SHA does not resolve to the requested commit")
-            try:
-                current = _git_output(root, ["rev-parse", "--verify", f"{ref}^{{commit}}"]).lower()
-            except RemoteCIError:
-                current = None
-            if current is None:
-                _git_output(root, ["update-ref", ref, sha, "0" * len(sha)])
-            elif current != sha.lower():
-                raise RemoteCIError(f"cached {arm} snapshot ref changed")
-            if bundle_path.resolve(strict=False).parent != self.config.queue_dir.resolve(strict=False):
-                raise RemoteCIError(f"{arm} bundle path is outside the request spool")
-
         candidate_sha = str(request["candidate_sha"])
         candidate_ref = f"refs/goalflight/remote-ci/{request_id}/candidate"
         candidate_bundle = self.config.queue_dir / f"{request_id}.bundle"
         base_sha = str(request["tip_sha"])
         base_ref = f"refs/goalflight/remote-ci/{request_id}/base"
-        base_bundle = self.config.queue_dir / f"{request_id}.base.bundle"
+        base_bundle = self.config.queue_dir / f"{request_id}+base.bundle"
         accepted_candidate = _resident_arm_accepted(request, "candidate")
         accepted_base = _resident_arm_accepted(request, "base")
         saved_root = request.get("snapshot_root")
@@ -5505,7 +11192,10 @@ class GateDaemon:
         if accepted_candidate and not candidate_cache_matches:
             raise RemoteCIError("accepted candidate checkpoint is missing its snapshot identity")
         if not accepted_candidate:
-            pin("candidate", candidate_sha, candidate_ref, candidate_bundle)
+            _pin_snapshot_commit(
+                root, candidate_sha, candidate_ref, candidate_bundle,
+                self.config.queue_dir, "candidate",
+            )
 
         is_pair = request.get("kind") == "gate"
         base_cache_matches = (
@@ -5518,7 +11208,10 @@ class GateDaemon:
         if is_pair and accepted_base and not base_cache_matches:
             raise RemoteCIError("accepted base checkpoint is missing its snapshot identity")
         if is_pair and not accepted_base:
-            pin("base", base_sha, base_ref, base_bundle)
+            _pin_snapshot_commit(
+                root, base_sha, base_ref, base_bundle,
+                self.config.queue_dir, "base",
+            )
 
         request.update(
             head_sha=str(request.get("head_sha") or candidate_sha),
@@ -5544,11 +11237,18 @@ class GateDaemon:
                 if request.get("_spool_path") else None,
                 request,
             )
-        return request, {
+        snapshot = {
             "head_sha": request["head_sha"], "snapshot_sha": candidate_sha,
             "dirty": False, "root": str(root), "ref": candidate_ref,
             "bundle_path": str(candidate_bundle),
         }
+        if is_pair:
+            snapshot.update(
+                base_snapshot_sha=base_sha,
+                base_bundle_path=str(base_bundle),
+                base_snapshot_ref=base_ref,
+            )
+        return request, snapshot
 
     def _release_request_snapshots(self, request_path: Path) -> None:
         try:
@@ -5576,12 +11276,14 @@ class GateDaemon:
              f"refs/goalflight/remote-ci/{request_id}"),
             (request.get("base_snapshot_ref"), request.get("base_snapshot_sha"),
              request.get("base_bundle_path"),
-             f"refs/goalflight/remote-ci/{request_id}/base"),
+             f"refs/goalflight/remote-ci/{request_id}-base"),
         )
         for ref, sha, bundle_value, expected_ref in snapshots:
             acceptable_refs = {expected_ref}
             if expected_ref == f"refs/goalflight/remote-ci/{request_id}":
                 acceptable_refs.add(f"refs/goalflight/remote-ci/{request_id}/candidate")
+            elif expected_ref == f"refs/goalflight/remote-ci/{request_id}-base":
+                acceptable_refs.add(f"refs/goalflight/remote-ci/{request_id}/base")
             if (ref not in acceptable_refs or not isinstance(sha, str)
                     or not isinstance(bundle_value, str)):
                 continue
@@ -5591,13 +11293,15 @@ class GateDaemon:
             _release_snapshot(root, str(ref), sha, bundle_path)
 
     def _publish_final_result(self, request_path: Path, result: Mapping[str, Any]) -> None:
-        request_id = str(result.get("request_id") or request_path.stem)
-        _atomic_write_json(self.config.result_dir / f"{request_id}.json", result)
-        self._release_request_snapshots(request_path)
+        if _publish_request_result(self.config, request_path, result):
+            self._release_request_snapshots(request_path)
 
-    def _process_request(
-        self, request_path: Path, *, immediate_failure_reason: str | None = None,
-    ) -> dict[str, Any]:
+    def _publish_submitted_heartbeat(
+        self, request_path: Path, result: Mapping[str, Any],
+    ) -> bool:
+        return _publish_request_result(self.config, request_path, result)
+
+    def _process_request(self, request_path: Path) -> dict[str, Any]:
         request_id = request_path.stem
         snapshot: dict[str, Any] | None = None
         request_project_id: str | None = None
@@ -5630,12 +11334,20 @@ class GateDaemon:
         try:
             waited = self._queue_waited_seconds(request_id)
             daemon_queue_waited = waited > self.config.poll_seconds
-            request_queue_deadline = (
-                time.monotonic()
-                + max(0.0, self.config.admission.max_wait_seconds - waited)
-            )
             raw = json.loads(request_path.read_text(encoding="utf-8"))
             resident_checkpointed = _request_has_resident_ticket_checkpoint(raw)
+            resident = raw.get("_resident") if isinstance(raw, Mapping) else None
+            arms = resident.get("arms") if isinstance(resident, Mapping) else None
+            saved_box = raw.get("box") if isinstance(raw, Mapping) else None
+            preparing_recovery = (
+                isinstance(raw, Mapping) and isinstance(arms, Mapping)
+                and any(
+                    isinstance(value, Mapping)
+                    and value.get("phase") == "preparing"
+                    and value.get("box") == saved_box
+                    for value in arms.values()
+                )
+            )
             raw_project_id = raw.get("project_id") if isinstance(raw, Mapping) else None
             if isinstance(raw_project_id, str):
                 request_project_id = raw_project_id
@@ -5653,14 +11365,26 @@ class GateDaemon:
                 accepted_id = _safe_id(raw.get("request_id"), "request_id")
                 if accepted_id != request_path.stem:
                     raise RemoteCIError("accepted request checkpoint id does not match its spool")
-                request = dict(raw)
+                request = _daemon_request_from_disk(raw)
                 request["request_id"] = accepted_id
             else:
-                request = validate_request(raw, self.config)
+                validation_payload = raw
+                if (preparing_recovery and isinstance(raw, Mapping)
+                        and isinstance(saved_box, str)
+                        and saved_box in self.config.deny_boxes):
+                    validation_payload = dict(raw)
+                    validation_payload.pop("box", None)
+                request = validate_request(validation_payload, self.config)
             request["_spool_path"] = str(request_path)
+            request_queue_wait = _request_admission_wait_seconds(request, self.config)
+            request_queue_deadline = (
+                time.monotonic() + max(0.0, request_queue_wait - waited)
+            )
+            request_admission_started = request_queue_deadline - request_queue_wait
             if request.get("command") is None or request.get("base_sha") is not None:
                 admission_deadline = request_queue_deadline
                 request["_admission_deadline"] = admission_deadline
+                request["_admission_started_at"] = request_admission_started
         except ProjectIsolationError as exc:
             return finish({
                 "schema": RESULT_SCHEMA, "request_id": request_id,
@@ -5687,15 +11411,8 @@ class GateDaemon:
                 and request_queue_deadline <= time.monotonic()):
             return finish({
                 "schema": RESULT_SCHEMA, "request_id": request_id,
-                "status": "LOCAL_FALLBACK_REQUIRED",
-                "fallback_reason": "queue-deadline-exceeded",
-                "finished_at": _utc_now(),
-            })
-        if immediate_failure_reason is not None and not resident_checkpointed:
-            return finish({
-                "schema": RESULT_SCHEMA, "request_id": request_id,
-                "status": "LOCAL_FALLBACK_REQUIRED",
-                "fallback_reason": immediate_failure_reason,
+                "status": "ERROR",
+                "error": "remote request timed out waiting for Studio admission",
                 "finished_at": _utc_now(),
             })
         if (self.config.admission_mode != "box" and not resident_checkpointed
@@ -5710,13 +11427,17 @@ class GateDaemon:
         try:
             try:
                 if request.get("command") is not None:
-                    if not resident_checkpointed:
+                    if not resident_checkpointed and not preparing_recovery:
                         try:
                             request, snapshot = self._snapshot_command_request(request)
-                            admission_deadline = (
-                                time.monotonic() + self.config.admission.max_wait_seconds
+                            request_queue_wait = _request_admission_wait_seconds(
+                                request, self.config,
                             )
+                            admission_deadline = request_queue_deadline
                             request["_admission_deadline"] = admission_deadline
+                            request["_admission_started_at"] = (
+                                admission_deadline - request_queue_wait
+                            )
                         except (OSError, subprocess.SubprocessError, RemoteCIError, ValueError) as exc:
                             accepted = (
                                 _request_resident_acceptance(request_path)
@@ -5739,12 +11460,25 @@ class GateDaemon:
                                 ), "error": str(exc),
                                 "finished_at": _utc_now(),
                             })
-                elif self.config.admission_mode == "box":
+                elif (self.config.admission_mode == "box"
+                      or request.get("kind") == "gate"):
                     if not resident_checkpointed:
                         try:
                             request, snapshot = self._snapshot_commit_request(request)
+                            if self.config.admission_mode != "box":
+                                admission_deadline = (
+                                    request_queue_deadline
+                                )
+                                request["_admission_deadline"] = admission_deadline
+                                request["_admission_started_at"] = (
+                                    admission_deadline
+                                    - self.config.runner.timeout_seconds
+                                )
                         except (OSError, subprocess.SubprocessError, RemoteCIError, ValueError) as exc:
-                            accepted = _request_resident_acceptance(request_path)
+                            accepted = (
+                                _request_resident_acceptance(request_path)
+                                if self.config.admission_mode == "box" else False
+                            )
                             if accepted is not False:
                                 return finish({
                                     "schema": RESULT_SCHEMA, "request_id": request_id,
@@ -5762,8 +11496,8 @@ class GateDaemon:
                         and admission_deadline <= time.monotonic()):
                     return finish({
                         "schema": RESULT_SCHEMA, "request_id": request_id,
-                        "status": "LOCAL_FALLBACK_REQUIRED",
-                        "fallback_reason": "queue-deadline-exceeded",
+                        "status": "ERROR",
+                        "error": "remote request timed out waiting for Studio admission",
                         "finished_at": _utc_now(),
                     })
                 if (self.config.admission_mode != "box" and not resident_checkpointed
@@ -5801,8 +11535,10 @@ class GateDaemon:
                 } if accepted is not False else {
                     "schema": RESULT_SCHEMA,
                     "request_id": request_id,
-                    "status": "LOCAL_FALLBACK_REQUIRED",
-                    "fallback_reason": "no-healthy-box",
+                    "status": "ERROR" if isinstance(exc, NoCapacityAvailable)
+                    else "LOCAL_FALLBACK_REQUIRED",
+                    **({} if isinstance(exc, NoCapacityAvailable)
+                       else {"fallback_reason": "no-healthy-box"}),
                     "error": str(exc),
                     "finished_at": _utc_now(),
                 })
@@ -5819,10 +11555,7 @@ class GateDaemon:
                     "schema": RESULT_SCHEMA,
                     "request_id": request_id,
                     "status": "LOCAL_FALLBACK_REQUIRED",
-                    "fallback_reason": (
-                        "health-unknown" if isinstance(exc, HealthProbeUnknown)
-                        else "remote-transport-or-setup-failed"
-                    ),
+                    "fallback_reason": "remote-transport-or-setup-failed",
                     "error": str(exc),
                     "finished_at": _utc_now(),
                 })
@@ -5848,16 +11581,59 @@ class GateDaemon:
                     "snapshot_sha": snapshot["snapshot_sha"],
                     "dirty": snapshot["dirty"],
                 }
+            if (_request_is_abandoned(self.config, request_path, request)
+                    and not _request_has_resident_ticket_checkpoint(request)):
+                def contains_ticket(value: Any) -> bool:
+                    if isinstance(value, Mapping):
+                        if (isinstance(value.get("lease"), Mapping)
+                                or isinstance(value.get("remote_run"), Mapping)
+                                or value.get("remote_ticket_accepted") is True):
+                            return True
+                        return any(contains_ticket(item) for item in value.values())
+                    if isinstance(value, list):
+                        return any(contains_ticket(item) for item in value)
+                    return False
+
+                def was_cancelled_before_ticket(value: Any) -> bool:
+                    if isinstance(value, Mapping):
+                        if (str(value.get("status", "")).casefold() == "cancelled"
+                                or value.get("fallback_reason") == "wrapper-cancelled"):
+                            return True
+                        return any(
+                            was_cancelled_before_ticket(item) for item in value.values()
+                        )
+                    if isinstance(value, list):
+                        return any(was_cancelled_before_ticket(item) for item in value)
+                    return False
+
+                pinned_box = request.get("box")
+                if (isinstance(pinned_box, str) and pinned_box
+                        and was_cancelled_before_ticket(result)
+                        and not contains_ticket(result)):
+                    _publish_request_result(
+                        self.config, request_path,
+                        cancel_confirmed_box=pinned_box,
+                    )
             return finish(result)
         finally:
             if snapshot and self.config.admission_mode != "box":
                 _release_snapshot(Path(snapshot["root"]), str(snapshot["ref"]),
                                   str(snapshot["snapshot_sha"]), Path(snapshot["bundle_path"]))
+                base_sha = snapshot.get("base_snapshot_sha")
+                base_ref = snapshot.get("base_snapshot_ref")
+                base_bundle = snapshot.get("base_bundle_path")
+                if (isinstance(base_sha, str) and isinstance(base_ref, str)
+                        and isinstance(base_bundle, str)):
+                    _release_snapshot(
+                        Path(snapshot["root"]), base_ref, base_sha, Path(base_bundle),
+                    )
 
     def poll_once(self) -> dict[str, Any] | None:
         self._reap_orphaned()
         for request_path in self.pending_paths():
             request_id = request_path.stem
+            if _request_is_abandoned(self.config, request_path):
+                return self._reconcile_abandoned_request(request_path)
             result_path = self.config.result_dir / f"{request_id}.json"
             if self._external_result_is_final(request_id):
                 try:
@@ -5871,7 +11647,13 @@ class GateDaemon:
                 return prior
             result = self._new_admission_refusal(request_path)
             if result is None:
-                result = self._process_request(request_path)
+                result = self._process_request_after_drain_check(request_path)
+                if result.get("_deferred_for_drain") is True:
+                    return None
+                if result.get("_deferred_for_disk_floor") is True:
+                    return None
+            if result.get("_deferred_for_config_mismatch") is True:
+                return None
             if result.get("status") == "SUBMITTED":
                 return result
             request_id = str(result.get("request_id") or request_id)
@@ -5883,7 +11665,53 @@ class GateDaemon:
             return result
         return None
 
+    def _process_request_after_drain_check(
+        self, request_path: Path,
+    ) -> dict[str, Any]:
+        """Admit no work after a client drain has been published.
+
+        A future that has started processing publishes a census marker while
+        holding the shared drain lock. A queued future that reaches this gate
+        after the drain flag is published is deferred with its spool row intact.
+        """
+        if _request_path_has_resident_checkpoint(request_path):
+            return self._process_request(request_path)
+        try:
+            request = json.loads(request_path.read_text(encoding="utf-8"))
+            budget = _request_admission_wait_seconds(request, self.config)
+        except (OSError, ValueError, AttributeError):
+            return self._process_request(request_path)
+        remaining = max(0.0, budget - self._queue_waited_seconds(request_path.stem))
+        if remaining <= 0:
+            return self._process_request(request_path)
+        deadline = time.monotonic() + remaining
+        marker_path = _daemon_future_marker_path(self.config, request_path)
+        try:
+            with _drain_file_lock(self.config, exclusive=False, deadline=deadline):
+                if _read_fresh_drain_flag(_drain_flag_path(self.config)) is not None:
+                    return {
+                        "request_id": request_path.stem,
+                        "_deferred_for_drain": True,
+                    }
+                identity = goalflight_compat.process_start_identity(os.getpid())
+                token = identity.get("start_token") if isinstance(identity, Mapping) else ""
+                _atomic_write_json(marker_path, {
+                    "pid": os.getpid(), "start_token": str(token or ""),
+                })
+        except RemoteCIError:
+            return {
+                "schema": RESULT_SCHEMA, "request_id": request_path.stem,
+                "status": "ERROR",
+                "error": "remote request timed out waiting for project drain admission",
+                "finished_at": _utc_now(),
+            }
+        try:
+            return self._process_request(request_path)
+        finally:
+            marker_path.unlink(missing_ok=True)
+
     def _reap_orphaned(self) -> None:
+        _reap_orphaned_request_bundles(self.config)
         reap = getattr(self.runner, "reap", None)
         if callable(reap):
             with contextlib.suppress(Exception):
@@ -5892,6 +11720,7 @@ class GateDaemon:
     def run(self, *, once: bool = False) -> None:
         self.config.state_dir.mkdir(parents=True, exist_ok=True)
         self.config.result_dir.mkdir(parents=True, exist_ok=True)
+        self.config.queue_dir.mkdir(parents=True, exist_ok=True)
         drain_path = self.config.state_dir / "drain.request"
         status_path = self.config.state_dir / "daemon.status.json"
         started_at = _utc_now()
@@ -5919,10 +11748,15 @@ class GateDaemon:
             return exists and (target_pid is None or target_pid == process_pid)
 
         def publish_status(status: str, **details: Any) -> None:
+            identity = self.config.config_identity
             _atomic_write_json(status_path, {
                 "pid": os.getpid(),
                 "started_at": started_at,
                 "status": status,
+                "config_identity": ({"sha256": identity.sha256,
+                                     "mtime_ns": identity.mtime_ns,
+                                     "size_bytes": identity.size_bytes}
+                                    if identity is not None else None),
                 **details,
             })
 
@@ -5942,6 +11776,10 @@ class GateDaemon:
 
         with DaemonLock(self.config.lock_file):
             try:
+                # Owning the daemon lock proves any markers left here belong to
+                # a previous daemon generation, whose futures cannot still run.
+                for marker in self.config.queue_dir.glob(".*.daemon-future.json"):
+                    marker.unlink(missing_ok=True)
                 drain_exists, target_pid = drain_flag_state()
                 if drain_exists and target_pid != process_pid:
                     drain_path.unlink(missing_ok=True)
@@ -5974,9 +11812,26 @@ class GateDaemon:
                                         and not _request_path_has_resident_checkpoint(path)
                                         and not future.running()):
                                     waited = self._queue_waited_seconds(request_id)
-                                    if (waited >= self.config.admission.max_wait_seconds
-                                            and future.cancel()):
-                                        result = self._process_request(path)
+                                    queue_wait = self.config.admission.max_wait_seconds
+                                    try:
+                                        queued_request = json.loads(path.read_text(encoding="utf-8"))
+                                        if isinstance(queued_request, Mapping):
+                                            queue_wait = _request_admission_wait_seconds(
+                                                queued_request, self.config,
+                                            )
+                                    except (OSError, ValueError):
+                                        pass  # Normal request validation reports malformed input.
+                                    if (waited >= queue_wait and future.cancel()):
+                                        result = self._process_request_after_drain_check(path)
+                                        if result.get("_deferred_for_drain") is True:
+                                            active.pop(request_id, None)
+                                            continue
+                                        if result.get("_deferred_for_disk_floor") is True:
+                                            active.pop(request_id, None)
+                                            poll_after[request_id] = (
+                                                time.monotonic() + self.config.poll_seconds
+                                            )
+                                            continue
                                         self._publish_final_result(path, result)
                                         if _delete_request_checkpoint_files(self.config, path):
                                             self._queue_started.pop(request_id, None)
@@ -5990,7 +11845,47 @@ class GateDaemon:
                                     "status": "ERROR", "error": str(exc),
                                     "finished_at": _utc_now(),
                                 }
+                            if result.get("_deferred_for_drain") is True:
+                                active.pop(request_id, None)
+                                continue
+                            if result.get("_deferred_for_disk_floor") is True:
+                                active.pop(request_id, None)
+                                poll_after[request_id] = (
+                                    time.monotonic() + self.config.poll_seconds
+                                )
+                                continue
+                            if result.get("_abandoned_request") is True:
+                                active.pop(request_id, None)
+                                if result.get("pending") is True:
+                                    poll_after[request_id] = (
+                                        time.monotonic() + self.config.poll_seconds
+                                    )
+                                continue
+                            if _request_is_abandoned(self.config, path):
+                                active.pop(request_id, None)
+                                reconciliation = self._reconcile_abandoned_request(path)
+                                if reconciliation.get("pending") is True:
+                                    poll_after[request_id] = (
+                                        time.monotonic() + self.config.poll_seconds
+                                    )
+                                continue
                             if result.get("status") == "SUBMITTED":
+                                lease = _remote_queue_lease(result)
+                                heartbeat_at = (
+                                    lease.get("heartbeat_at")
+                                    if isinstance(lease, Mapping) else None
+                                )
+                                heartbeat_fresh = (
+                                    isinstance(lease, Mapping)
+                                    and lease.get("state") in {"admitted", "running"}
+                                    and isinstance(heartbeat_at, (int, float))
+                                    and not isinstance(heartbeat_at, bool)
+                                    and -5.0 <= time.time() - heartbeat_at
+                                    <= _remote_heartbeat_stale_seconds(self.config)
+                                )
+                                if (_request_path_has_resident_checkpoint(path)
+                                        and heartbeat_fresh):
+                                    self._publish_submitted_heartbeat(path, result)
                                 active.pop(request_id, None)
                                 poll_after[request_id] = (
                                     time.monotonic() + self.config.poll_seconds
@@ -6005,11 +11900,19 @@ class GateDaemon:
                                 if drain_requested():
                                     begin_draining()
                                     break
+                                if _read_fresh_drain_flag(_drain_flag_path(self.config)) is not None:
+                                    break
                                 request_id = path.stem
                                 self._queue_waited_seconds(request_id)
                                 if request_id in active:
                                     continue
                                 if time.monotonic() < poll_after.get(request_id, 0.0):
+                                    continue
+                                if _request_is_abandoned(self.config, path):
+                                    active[request_id] = (
+                                        path,
+                                        pool.submit(self._reconcile_abandoned_request, path),
+                                    )
                                     continue
                                 result_path = self.config.result_dir / f"{request_id}.json"
                                 if self._external_result_is_final(request_id):
@@ -6023,27 +11926,37 @@ class GateDaemon:
                                     continue
                                 result = self._new_admission_refusal(path)
                                 if result is not None:
+                                    if result.get("_deferred_for_config_mismatch") is True:
+                                        poll_after[request_id] = (
+                                            time.monotonic() + self.config.poll_seconds
+                                        )
+                                        continue
                                     self._publish_final_result(path, result)
                                     if _delete_request_checkpoint_files(self.config, path):
                                         self._queue_started.pop(request_id, None)
                                     continue
-                                occupied_workers = sum(
-                                    not future.done() for _, future in active.values()
+                                active[request_id] = (
+                                    path,
+                                    pool.submit(self._process_request_after_drain_check, path),
                                 )
-                                if (self.config.admission_mode != "box"
-                                        and not _request_path_has_resident_checkpoint(path)
-                                        and self.config.fallback == "fail"
-                                        and occupied_workers >= worker_count):
-                                    result = self._process_request(
-                                        path, immediate_failure_reason="daemon-capacity-refused",
-                                    )
-                                    self._publish_final_result(path, result)
-                                    if _delete_request_checkpoint_files(self.config, path):
-                                        self._queue_started.pop(request_id, None)
-                                    continue
-                                active[request_id] = (path, pool.submit(self._process_request, path))
                         if draining_since is not None:
-                            if not active:
+                            for path in self.pending_paths():
+                                request_id = path.stem
+                                if (request_id in active
+                                        or time.monotonic() < poll_after.get(request_id, 0.0)
+                                        or not _request_is_abandoned(self.config, path)
+                                        or not _request_blocks_drain(self.config, path)):
+                                    continue
+                                active[request_id] = (
+                                    path,
+                                    pool.submit(self._reconcile_abandoned_request, path),
+                                )
+                            pending_abandoned = any(
+                                _request_is_abandoned(self.config, path)
+                                and _request_blocks_drain(self.config, path)
+                                for path in self.pending_paths()
+                            )
+                            if not active and not pending_abandoned:
                                 return
                             if (not drain_timeout_reported
                                     and time.monotonic() - draining_since
@@ -6140,10 +12053,6 @@ def _dispatch_waiting() -> bool:
                    ))
     except (OSError, ValueError):
         return False
-
-
-def _write_wrapper_result(result_dir: Path, request_id: str, result: Mapping[str, Any]) -> None:
-    _atomic_write_json(result_dir / f"{request_id}.json", result)
 
 
 def _git_common_dir(root: Path) -> Path | None:
@@ -6264,121 +12173,6 @@ def _resolve_wrapper_config(
     raise ConfigError(_remote_config_choice_message(detail))
 
 
-def _run_local_command(
-    command: Sequence[str], *,
-    request_id: str,
-    command_id: str,
-    candidate_sha: str,
-    route: str,
-    route_reason: str,
-    fallback_reason: str | None,
-    result_dir: Path,
-    error: str | None = None,
-    timeout: float = 7200,
-    cwd: Path | None = None,
-    head_sha: str | None = None,
-    snapshot_sha: str | None = None,
-    dirty: bool = False,
-    project_id: str | None = None,
-    policy_outcome: str = "local",
-    env: Mapping[str, str] | None = None,
-) -> tuple[int, dict[str, Any]]:
-    load_start, cores = _local_load()
-    usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    started = time.monotonic()
-    try:
-        proc = subprocess.Popen(
-            list(command), cwd=str(cwd) if cwd else None,
-            env=dict(env) if env is not None else None,
-            start_new_session=True,
-        )
-        leader_identity = goalflight_compat.process_start_identity(proc.pid)
-        try:
-            process_group = os.getpgid(proc.pid)
-        except OSError:
-            process_group = None
-        try:
-            returncode = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            if not _signal_process_group(proc, process_group, leader_identity, signal.SIGTERM):
-                with contextlib.suppress(OSError):
-                    proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                if not _signal_process_group(proc, process_group, leader_identity, signal.SIGKILL):
-                    with contextlib.suppress(OSError):
-                        proc.kill()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=REMOTE_PROCESS_REAP_TIMEOUT_SECONDS)
-            returncode = 124
-    except OSError as exc:
-        print(f"goalflight-remote-run: local command could not start: {exc}", file=sys.stderr)
-        returncode = 127
-    usage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    wall_seconds = max(0.0, time.monotonic() - started)
-    load_end, _ = _local_load()
-    receipt = {
-        "schema": RECEIPT_SCHEMA,
-        "hostname": socket.gethostname(),
-        "status": "pass" if returncode == 0 else "fail",
-        "returncode": returncode,
-        "passed": 0,
-        "failed": 0 if returncode == 0 else 1,
-        "errors": 0,
-        "failing_node_ids": [],
-        "collection_import_errors": [],
-        "first_error_lines": [],
-        "box_id": None,
-        "expected_hostname": None,
-        "measured_hostname": socket.gethostname(),
-        "tip_sha": candidate_sha,
-        "candidate_sha": candidate_sha,
-        "head_sha": head_sha or candidate_sha,
-        "snapshot_sha": snapshot_sha if snapshot_sha is not None else (
-            candidate_sha if not dirty else None
-        ),
-        "dirty": dirty,
-        "command_id": command_id,
-        "process_cpu_seconds": max(
-            0.0,
-            usage_after.ru_utime + usage_after.ru_stime
-            - usage_before.ru_utime - usage_before.ru_stime,
-        ),
-        "wall_seconds": wall_seconds,
-        "duration_seconds": wall_seconds,
-        "load_average_start": load_start,
-        "load_average_end": load_end,
-        "route": route,
-        "route_reason": route_reason,
-        "fallback_reason": fallback_reason,
-        "project_id": project_id,
-        "policy_outcome": policy_outcome,
-        "requirements_sha256": None,
-        "venv_path": None,
-        **_execution_receipt_metadata(command, (), os.environ),
-    }
-    if error:
-        receipt["error"] = error
-    try:
-        _atomic_write_json(result_dir / f"{request_id}.local.json", {
-            "schema": RESULT_SCHEMA,
-            "request_id": request_id,
-            "status": "LOCAL_FALLBACK" if fallback_reason else "LOCAL",
-            "returncode": returncode,
-            "project_id": project_id,
-            "policy_outcome": policy_outcome,
-            "receipt": receipt,
-            "finished_at": _utc_now(),
-        })
-    except OSError:
-        # The worker may have no spool write grant. The local command still
-        # has a truthful exit status and receipt on stdout.
-        pass
-    print(json.dumps(receipt, sort_keys=True), flush=True)
-    return returncode, receipt
-
-
 def _print_remote_result(result: Mapping[str, Any], *, include_result: bool = True) -> None:
     def walk(value: Any) -> None:
         if isinstance(value, Mapping):
@@ -6398,6 +12192,17 @@ def _print_remote_result(result: Mapping[str, Any], *, include_result: bool = Tr
             for child in value:
                 walk(child)
     walk(result)
+    memory_result = _find_memory_limit_result(result)
+    if memory_result is not None:
+        peak = memory_result.get("peak_footprint_bytes")
+        cap = memory_result.get("memory_cap_bytes")
+        peak_text = str(peak) if isinstance(peak, int) and not isinstance(peak, bool) else "unknown"
+        cap_text = str(cap) if isinstance(cap, int) and not isinstance(cap, bool) else "unknown"
+        print(
+            f"goalflight-remote-run: memory limit: peak={peak_text} bytes "
+            f"cap={cap_text} bytes",
+            file=sys.stderr, flush=True,
+        )
     if include_result:
         print(json.dumps(result, sort_keys=True), flush=True)
 
@@ -6413,10 +12218,47 @@ def _remote_queue_lease(value: Any) -> Mapping[str, Any] | None:
     return None
 
 
+def _print_remote_run_progress(
+    result_path: Path, request_id: str, arm_names: Sequence[str],
+    elapsed_seconds: float,
+) -> None:
+    result: Mapping[str, Any] = {}
+    try:
+        loaded = json.loads(result_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, Mapping) and loaded.get("request_id") == request_id:
+            result = loaded
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        pass
+    elapsed = f"{max(0.0, elapsed_seconds):g}s"
+    for arm_name in arm_names:
+        outcome = result.get(arm_name)
+        outcome = outcome if isinstance(outcome, Mapping) else {}
+        lease = outcome.get("lease")
+        lease = lease if isinstance(lease, Mapping) else {}
+        box = lease.get("box")
+        state = lease.get("state")
+        heartbeat_at = lease.get("heartbeat_at")
+        if not isinstance(box, str) or not box:
+            box = "unknown"
+        if not isinstance(state, str) or not state:
+            state = str(outcome.get("status") or "not-reported")
+        if (isinstance(heartbeat_at, (int, float))
+                and not isinstance(heartbeat_at, bool)):
+            heartbeat_age = f"{time.time() - heartbeat_at:g}s"
+        else:
+            heartbeat_age = "unknown"
+        print(
+            f"goalflight-remote-run: request={request_id} arm={arm_name} "
+            f"box={box} lease_state={state} heartbeat_age={heartbeat_age} "
+            f"elapsed={elapsed}",
+            file=sys.stderr, flush=True,
+        )
+
+
 def _print_queue_progress(
     config: DaemonConfig, request_path: Path, request_id: str,
     waited_seconds: float, daemon_live: bool | None,
-    result: Mapping[str, Any] | None,
+    result: Mapping[str, Any] | None, deadline: float,
 ) -> None:
     request: Mapping[str, Any] = {}
     try:
@@ -6439,7 +12281,8 @@ def _print_queue_progress(
     box_name = box if isinstance(box, str) and box in config.boxes else None
     queue = sorted(
         (path for path in config.queue_dir.glob("*.json")
-         if not path.name.endswith(".local.json")),
+         if not path.name.startswith(".")
+         and not path.name.endswith(".local.json")),
         key=lambda path: path.name,
     )
     index = next((position for position, path in enumerate(queue, 1)
@@ -6458,14 +12301,29 @@ def _print_queue_progress(
 
     def probe(name: str) -> str:
         node = runner.nodes[name]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return f"{name}:unknown"
         try:
             measured = node.call(
-                "health", _transport_timeout=REMOTE_HEALTH_PROBE_TIMEOUT_SECONDS,
+                "health", _transport_timeout=min(REMOTE_HEALTH_PROBE_TIMEOUT_SECONDS, remaining),
             )
         except RemoteCIError:
             return f"{name}:unknown"
+        if _health_is_cordoned(measured):
+            reason = measured.get("reason")
+            return (
+                f"{name}:cordoned"
+                + (f",reason={reason}" if isinstance(reason, str) and reason.strip() else "")
+            )
         if isinstance(measured, Mapping) and measured.get("status") == "unknown":
             return f"{name}:unknown"
+        if isinstance(measured, Mapping) and measured.get("status") == "unhealthy":
+            reason = measured.get("reason")
+            details = ["unhealthy"]
+            if isinstance(reason, str) and reason.strip():
+                details.append(f"reason={reason}")
+            return f"{name}:" + ",".join(details)
         load = measured.get("load") if isinstance(measured, Mapping) else None
         hostname = load.get("hostname") if isinstance(load, Mapping) else None
         expected = node.box.expected_hostname
@@ -6508,13 +12366,33 @@ def _expired_queue_without_execution(value: Any) -> bool:
         completed = lease.get("result") if isinstance(lease, Mapping) else None
         if (isinstance(completed, Mapping)
                 and completed.get("status") == "expired"
-                and completed.get("command_started") is False):
+                and completed.get("command_started") is not True):
             return True
     return False
 
 
+def _find_memory_limit_result(value: Any) -> Mapping[str, Any] | None:
+    if isinstance(value, Mapping):
+        if value.get("status") == "MEMORY_LIMIT":
+            return value
+        for child in value.values():
+            found = _find_memory_limit_result(child)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for child in value:
+            found = _find_memory_limit_result(child)
+            if found is not None:
+                return found
+    return None
+
+
 def _remote_returncode(result: Mapping[str, Any]) -> int:
     status = str(result.get("status", "")).upper()
+    if status == "MEMORY_LIMIT" or _find_memory_limit_result(result) is not None:
+        return 1
+    if result.get("fallback_reason") == "missing-output" or _result_has_missing_output(result):
+        return REMOTE_UNAVAILABLE_EXIT
     codes: list[int] = []
     red_receipt = False
     found_receipt = False
@@ -6607,10 +12485,20 @@ def _matched_pair_summary(result: Mapping[str, Any], result_path: Path) -> dict[
             for key in ("passed", "failed", "skipped")
             if isinstance(receipt.get(key, 0), int)
         }
-        arms[name] = {
+        summary = {
+            "status": arm.get("status"),
+            "returncode": arm.get("returncode"),
             "box_id": receipt.get("box_id") or lease.get("box") or lease.get("box_id"),
             "counts": counts,
         }
+        if receipt:
+            summary["receipt"] = dict(receipt)
+        missing_reason = _missing_output_reason(arm)
+        if missing_reason is not None:
+            summary["missing_output_reason"] = missing_reason
+        elif isinstance(arm.get("error"), str):
+            summary["error"] = arm["error"]
+        arms[name] = summary
     return {
         "status": result.get("status"),
         "base": arms["base"],
@@ -6622,7 +12510,22 @@ def _matched_pair_summary(result: Mapping[str, Any], result_path: Path) -> dict[
         ),
         "rechecks": result.get("rechecks", {}),
         "result_path": str(result_path),
+        **({"fallback_reason": result["fallback_reason"]}
+           if isinstance(result.get("fallback_reason"), str) else {}),
+        **({"error": result["error"]}
+           if isinstance(result.get("error"), str) else {}),
     }
+
+
+def _emit_matched_pair_result(
+    result: Mapping[str, Any], result_path: Path, *, json_output: bool,
+) -> dict[str, Any]:
+    summary = _matched_pair_summary(result, result_path)
+    if json_output:
+        print(json.dumps(summary, sort_keys=True), flush=True)
+    else:
+        _print_matched_pair_summary(summary)
+    return summary
 
 
 def _print_matched_pair_summary(summary: Mapping[str, Any]) -> None:
@@ -6632,10 +12535,16 @@ def _print_matched_pair_summary(summary: Mapping[str, Any]) -> None:
         arm = arm if isinstance(arm, Mapping) else {}
         counts = arm.get("counts", {})
         counts = counts if isinstance(counts, Mapping) else {}
-        print(
-            f"{name}: box={arm.get('box_id')} pass={counts.get('passed', 0)} "
+        detail = (
+            f"{name}: status={arm.get('status')} returncode={arm.get('returncode')} "
+            f"box={arm.get('box_id')} pass={counts.get('passed', 0)} "
             f"fail={counts.get('failed', 0)} skipped={counts.get('skipped', 0)}"
         )
+        if arm.get("missing_output_reason"):
+            detail += f" missing_output_reason={arm['missing_output_reason']}"
+        elif arm.get("error"):
+            detail += f" error={arm['error']}"
+        print(detail)
     print(f"candidate-only failures: {', '.join(summary.get('new_failure_node_ids', [])) or '(none)'}")
     print(f"fixed failures: {', '.join(summary.get('fixed_failure_node_ids', [])) or '(none)'}")
     if summary.get("absent_at_base_node_ids"):
@@ -6671,38 +12580,35 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
         parser.error("--recheck must be a non-negative integer")
     if args.recheck > 5:
         parser.error("--recheck must be at most 5")
+    requested_base = args.base
+    if args.pair and requested_base is not None:
+        if not re.fullmatch(r"[0-9a-fA-F]{4,64}", requested_base):
+            parser.error(f"--base must be a hexadecimal commit SHA, got {requested_base!r}")
+    if args.pair and re.fullmatch(r"[0-9a-fA-F]{4,39}", requested_base or ""):
+        try:
+            args.base = _git_output(
+                Path.cwd().resolve(), ["rev-parse", "--verify", f"{requested_base}^{{commit}}"],
+            ).lower()
+        except (RemoteCIError, OSError) as exc:
+            parser.error(f"cannot resolve --base {requested_base!r} to a commit: {exc}")
+        if not args.base.startswith(requested_base.lower()):
+            parser.error(f"resolved --base does not match requested prefix {requested_base!r}")
     try:
         command_id = _safe_id(args.cmd_id, "cmd-id")
     except ConfigError as exc:
         parser.error(str(exc))
     request_id = uuid.uuid4().hex
+    attempt_id = uuid.uuid4().hex
     cwd = Path.cwd().resolve()
     dirty: bool | None = None
     repo_root: Path | None = None
+    snapshot_deadline = time.monotonic() + SNAPSHOT_SETUP_TIMEOUT_SECONDS
     try:
-        repo_root = Path(_git_output(cwd, ["rev-parse", "--show-toplevel"])).resolve()
+        repo_root = Path(_git_output(
+            cwd, ["rev-parse", "--show-toplevel"], deadline=snapshot_deadline,
+        )).resolve()
         cwd_relative = cwd.relative_to(repo_root).as_posix()
-        head_sha, expected_snapshot_sha, dirty = _worktree_snapshot_identity(repo_root)
-        candidate_sha = head_sha
     except (RemoteCIError, OSError, ValueError) as exc:
-        if dirty is not True and repo_root is not None:
-            try:
-                dirty = bool(_worktree_status(repo_root)) or _worktree_index_hides_changes(
-                    repo_root,
-                )
-            except (RemoteCIError, OSError):
-                pass
-        denied_write = isinstance(exc, PermissionError) or any(
-            message in str(exc).casefold()
-            for message in ("operation not permitted", "permission denied", "read-only file system")
-        )
-        if dirty is True and denied_write:
-            print(
-                "goalflight-remote-run: read-only dispatch with uncommitted changes cannot submit; "
-                "commit or run from a writable worker",
-                file=sys.stderr,
-            )
-            return 2
         if repo_root is None and not _path_is_within(
             cwd, Path(__file__).resolve().parent.parent,
         ):
@@ -6714,6 +12620,7 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
             return 2
         print(f"goalflight-remote-run: {exc}", file=sys.stderr)
         return 2
+    snapshot_budget_remaining = max(0.0, snapshot_deadline - time.monotonic())
     try:
         config_path, caller_repo = _resolve_wrapper_config(args.config, cwd, repo_root)
     except ConfigError as exc:
@@ -6746,68 +12653,53 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
             or config.result_dir.resolve(strict=False) != result_dir.resolve(strict=False)
         ):
             raise ConfigError("invalid-spool-layout")
+        request_dir = config.queue_dir
+        result_dir = config.result_dir
     except (OSError, RemoteCIError, ValueError) as exc:
         config_error = str(exc)
 
-    def run_local(*, route: str, reason: str, fallback_reason: str | None,
-                  snapshot_info: Mapping[str, Any] | None = None,
-                  error: str | None = None) -> int:
-        timeout = config.runner.timeout_seconds if config else 7200
-        local_env = None
-        if config is not None:
-            local_env = {**os.environ, **config.runner.env}
-            for name, value in config.local_env.items():
-                if value is None:
-                    if name in os.environ:
-                        local_env[name] = os.environ[name]
-                    else:
-                        local_env.pop(name, None)
-                else:
-                    local_env[name] = value
-        try:
-            local_head, local_snapshot, local_dirty = _worktree_snapshot_identity(repo_root)
-        except (RemoteCIError, OSError) as exc:
-            return remote_unavailable(
-                "fallback-tree-changed",
-                error=f"requested HEAD {head_sha}; current worktree could not be identified: {exc}",
-                snapshot_info=snapshot_info,
-            )
-        if fallback_reason:
-            if local_head != head_sha or local_snapshot != expected_snapshot_sha:
-                return remote_unavailable(
-                    "fallback-tree-changed",
-                    error=(f"requested HEAD {head_sha} snapshot {expected_snapshot_sha}; "
-                           f"current HEAD {local_head} snapshot {local_snapshot}"),
-                    snapshot_info=snapshot_info,
-                )
-        result, _receipt = _run_local_command(
-            local_command, request_id=request_id, command_id=command_id,
-            candidate_sha=local_head, route=route,
-            route_reason=reason, fallback_reason=fallback_reason,
-            error=error,
-            result_dir=request_dir, timeout=timeout,
-            cwd=cwd, head_sha=local_head, snapshot_sha=local_snapshot,
-            dirty=local_dirty,
-            project_id=config.repo if config else None,
-            policy_outcome="fell_back" if fallback_reason else "local",
-            env=local_env,
+    snapshot_deadline = time.monotonic() + snapshot_budget_remaining
+    try:
+        head_sha, expected_snapshot_sha, dirty = _worktree_snapshot_identity(
+            repo_root, deadline=snapshot_deadline,
+            policy_cache_dir=config.state_dir if config is not None else None,
         )
-        return result
+        candidate_sha = head_sha
+    except (RemoteCIError, OSError, ValueError) as exc:
+        if dirty is not True:
+            try:
+                dirty = bool(_worktree_status(
+                    repo_root, deadline=snapshot_deadline,
+                )) or _worktree_index_hides_changes(
+                    repo_root, deadline=snapshot_deadline,
+                )
+            except (RemoteCIError, OSError):
+                pass
+        denied_write = isinstance(exc, PermissionError) or any(
+            message in str(exc).casefold()
+            for message in ("operation not permitted", "permission denied", "read-only file system")
+        )
+        if dirty is True and denied_write:
+            print(
+                "goalflight-remote-run: read-only dispatch with uncommitted changes cannot submit; "
+                "commit or run from a writable worker",
+                file=sys.stderr,
+            )
+            return 2
+        print(f"goalflight-remote-run: {exc}", file=sys.stderr)
+        return 2
 
     queued_request: Path | None = None
-
-    def cancel_queued(reason: str) -> None:
-        if queued_request is not None and queued_request.exists():
-            with contextlib.suppress(OSError):
-                _mark_request_cancelled(config, request_id, reason)
 
     def remote_unavailable(
         reason: str, *, error: str | None = None,
         snapshot_info: Mapping[str, Any] | None = None,
     ) -> int:
-        cancel_queued(reason)
         metadata = snapshot_info if isinstance(snapshot_info, Mapping) else {}
         error_text = error.strip() if isinstance(error, str) and error.strip() else reason
+        retry_guidance = "retry remotely; do not run tests locally on the laptop"
+        if retry_guidance not in error_text.casefold():
+            error_text = f"{error_text}; {retry_guidance}"
         receipt = {
             "schema": RECEIPT_SCHEMA,
             "request_id": request_id,
@@ -6831,23 +12723,6 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
             "dirty": metadata.get("dirty", dirty),
             "command_id": command_id,
         }
-        result = {
-            "schema": RESULT_SCHEMA,
-            "request_id": request_id,
-            "status": "REMOTE_UNAVAILABLE",
-            "failure_type": "RemoteUnavailable",
-            "returncode": REMOTE_UNAVAILABLE_EXIT,
-            "project_id": config.repo if config else None,
-            "policy_outcome": "failed",
-            "fallback_reason": reason,
-            "error": error_text,
-            "receipt": receipt,
-            "finished_at": _utc_now(),
-        }
-        try:
-            _write_wrapper_result(result_dir, request_id, result)
-        except OSError:
-            pass
         print(json.dumps(receipt, sort_keys=True), flush=True)
         return REMOTE_UNAVAILABLE_EXIT
 
@@ -6860,15 +12735,22 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
         if args.pair:
             return remote_unavailable(reason, error=error, snapshot_info=snapshot_info)
         if queued_request is not None:
-            if (config is not None and remote_ticket_accepted is False
-                    and _delete_request_checkpoint_files(config, queued_request)):
-                queued_request = None
-            else:
+            if (remote_ticket_accepted is True
+                    and reason in {
+                        "candidate-killed-by-deadline", "base-killed-by-deadline",
+                        "remote-result-deadline",
+                    }):
                 return remote_unavailable(
-                    "remote-ownership-unresolved",
-                    error=f"request {request_id}: {error or reason}; local execution refused after submission",
+                    reason,
+                    error=(f"request {request_id}: {error or reason}; "
+                           "the remote node had accepted ownership"),
                     snapshot_info=snapshot_info,
                 )
+            return remote_unavailable(
+                "remote-ownership-unresolved",
+                error=f"request {request_id}: {error or reason}; local execution refused after submission",
+                snapshot_info=snapshot_info,
+            )
         if (config is None and config_error
                 and config_error.startswith(f"{PROFILE_ENV_UNAVAILABLE_REASON}:")):
             return remote_unavailable(
@@ -6876,15 +12758,17 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
                 error=config_error,
                 snapshot_info=snapshot_info,
             )
-        if (config is not None and config.fallback != "local") or (
-            config is None and config_error and config_path.exists()
-        ):
-            return remote_unavailable(reason, error=error, snapshot_info=snapshot_info)
-        cancel_queued(reason)
-        return run_local(
-            route="local-fallback", reason=route_reason,
-            fallback_reason=reason, snapshot_info=snapshot_info, error=error,
-        )
+        return remote_unavailable(reason, error=error, snapshot_info=snapshot_info)
+
+    def report_validation_refusal(exc: Exception) -> int:
+        print(f"goalflight-remote-run: {exc}", file=sys.stderr)
+        if (isinstance(exc, ProfileIneligible)
+                and exc.fallback_reason == "command-outside-profile-grammar"):
+            print(
+                f"Accepted profiled command grammar: {_PROFILE_COMMAND_GRAMMAR}",
+                file=sys.stderr,
+            )
+        return 2
 
     force_local = os.environ.get("GOALFLIGHT_REMOTE_CPU_ROUTE", "").strip().lower() == "local"
     load, cores = _local_load()
@@ -6897,79 +12781,50 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
     )
     if force_local:
         route_reason = "forced-local"
-        fallback_reason = None
     elif heavy:
         route_reason = "heavy-command-allowlist"
-        fallback_reason = None
     elif pressure_reason:
         route_reason = pressure_reason
-        fallback_reason = None
     else:
         route_reason = "laptop-idle"
-        fallback_reason = None
-    policy_requires_remote = config is not None and config.fallback != "local"
-    if policy_requires_remote and force_local:
+    if force_local:
         route_reason = "policy-requires-remote"
-    remote_first = args.pair or policy_requires_remote or (
-        not force_local and (heavy or pressure_reason is not None)
-    )
     if args.pair and force_local:
         return remote_unavailable(
             "forced-local", error="matched-pair requests require a remote Studio",
         )
+    if config_error and (config is not None or config_path.exists()):
+        if config_error.startswith(f"{PROFILE_ENV_UNAVAILABLE_REASON}:"):
+            return remote_unavailable(PROFILE_ENV_UNAVAILABLE_REASON, error=config_error)
+        print(f"goalflight-remote-run: invalid remote-CI config: {config_error}", file=sys.stderr)
+        return 2
+    if config is None and config_error:
+        return remote_unavailable("configuration-unavailable", error=config_error)
     caller_pytest_reason = (
         "pytest-addopts-set" if os.environ.get("PYTEST_ADDOPTS")
         else "pytest-plugins-set" if os.environ.get("PYTEST_PLUGINS")
         else None
     )
-    if config_error and (config is not None or config_path.exists()):
-        return fallback_remote(config_error)
-    if spool_error:
-        return fallback_remote("spool-unavailable")
     if config is not None and config.profile_enabled and caller_pytest_reason:
         return fallback_remote(caller_pytest_reason)
-    if config is None and config_error:
-        if args.pair:
-            return remote_unavailable(
-                "configuration-unavailable", error=config_error,
-            )
-        return run_local(route="local-fallback", reason="configuration-unavailable",
-                         fallback_reason=config_error or "config-unavailable")
-    if not remote_first:
-        return run_local(route="local", reason=route_reason, fallback_reason=None)
     remote_command = list(local_command)
-    if config is not None and config.profile_enabled \
-            and config.runner.pytest_workers_cap is not None:
+    command_override = (
+        config.runner.command_overrides.get(command_id) if config is not None else None
+    )
+    if (config is not None and config.profile_enabled
+            and config.runner.pytest_workers_cap is not None
+            and not (command_override and command_override.whole_suite)):
         try:
             remote_command = list(_cap_profile_pytest_workers(
                 remote_command, config.runner.pytest_workers_cap,
                 label="profiled command", config=False,
             ))
         except ProfileIneligible as exc:
-            return fallback_remote(exc.fallback_reason)
-    initial_daemon_state = daemon_is_running(config)
-    if initial_daemon_state is False:
-        return fallback_remote(
-            "daemon-unavailable" if not config_error else config_error,
-        )
-    if initial_daemon_state is None:
-        reattach_deadline = time.monotonic() + DAEMON_REATTACH_WINDOW_SECONDS
-        last_daemon_state = initial_daemon_state
-        while time.monotonic() < reattach_deadline:
-            last_daemon_state = daemon_is_running(config)
-            if last_daemon_state is True:
-                break
-            time.sleep(min(config.poll_seconds, 0.2))
-        else:
-            if last_daemon_state is False:
-                return fallback_remote("daemon-unavailable")
-            return fallback_remote(
-                "daemon-liveness-unknown",
-                error="could not verify daemon liveness from the PID file or daemon lock",
-            )
+            return report_validation_refusal(exc)
     payload = {
         "schema": REQUEST_SCHEMA,
         "request_id": request_id,
+        "attempt_id": attempt_id,
         "project_id": config.repo,
         "kind": "gate",
         "command_id": command_id,
@@ -6991,17 +12846,75 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
         "snapshot_sha": expected_snapshot_sha,
         "dirty": dirty,
     }
+    try:
+        validate_request(payload, config)
+    except (OSError, RemoteCIError) as exc:
+        return report_validation_refusal(exc)
+
+    if spool_error:
+        return fallback_remote("spool-unavailable")
+
+    client_budget_started = time.monotonic()
+    executions = 2 if args.pair else 1
+    result_deadline = client_budget_started + _remote_result_budget_seconds(
+        config, executions=executions, command_id=command_id,
+    )
+    queue_deadline = min(
+        result_deadline,
+        client_budget_started + _command_queue_wait_seconds(config, command_id),
+    )
+    initial_daemon_state = daemon_is_running(config)
+    if initial_daemon_state is False:
+        return fallback_remote(
+            "daemon-unavailable" if not config_error else config_error,
+        )
+    if initial_daemon_state is None:
+        last_daemon_state = initial_daemon_state
+        while time.monotonic() < queue_deadline:
+            last_daemon_state = daemon_is_running(config)
+            if last_daemon_state is True:
+                break
+            time.sleep(min(config.poll_seconds, 0.2, max(0.0, queue_deadline - time.monotonic())))
+        else:
+            if last_daemon_state is False:
+                return remote_unavailable("daemon-unavailable")
+            return remote_unavailable(
+                "daemon-liveness-unknown",
+                error="could not verify daemon liveness from the PID file or daemon lock",
+            )
+
+    def report_config_identity_mismatch(
+        file_identity: ConfigIdentity, daemon_identity: Any,
+    ) -> None:
+        daemon_fields = daemon_identity if isinstance(daemon_identity, Mapping) else {}
+        print(
+            "goalflight-remote-run: waiting for daemon config reload; "
+            f"file sha={file_identity.sha256} mtime_ns={file_identity.mtime_ns} "
+            f"size={file_identity.size_bytes}; daemon "
+            f"sha={daemon_fields.get('sha256')} "
+            f"mtime_ns={daemon_fields.get('mtime_ns')} "
+            f"size={daemon_fields.get('size_bytes')}",
+            file=sys.stderr, flush=True,
+        )
+
+    try:
+        config_identity_ready = _wait_for_daemon_config_identity(
+            config, timeout_seconds=max(0.0, queue_deadline - time.monotonic()),
+            on_mismatch=report_config_identity_mismatch,
+        )
+    except ConfigError as exc:
+        return report_validation_refusal(exc)
+    if not config_identity_ready:
+        return remote_unavailable(
+            "daemon-config-changed-restart-required",
+            error="daemon config identity still differs from the file at the request deadline",
+        )
+
     source_name: str | None = None
     try:
-        # Refuse unsupported commands while local execution is still safe.
-        validate_request(payload, config)
-        descriptor, source_name = tempfile.mkstemp(
-            prefix=".request.", suffix=".tmp", dir=str(request_dir)
-        )
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(payload, sort_keys=True) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
+        payload["_admission_deadline"] = queue_deadline
+        source_path = _create_client_request_source(payload, config)
+        source_name = str(source_path)
         # Publication may succeed before submit_request raises (for example,
         # directory fsync can fail). Treat the entire submission as ambiguous.
         queued_request = config.queue_dir / f"{request_id}.json"
@@ -7011,31 +12924,267 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
     finally:
         if source_name:
             Path(source_name).unlink(missing_ok=True)
-    result_wait_started = time.monotonic()
+    result_wait_started = client_budget_started
     counted_rechecks = 0
-    executions = 2 if args.pair else 1
-    result_deadline = result_wait_started + _remote_result_budget_seconds(
-        config, executions=executions,
+    deadline = result_deadline
+    next_run_progress_at = (
+        result_wait_started + REMOTE_RUN_VISIBILITY_INTERVAL_SECONDS
     )
-    queue_budget_per_execution = (
-        SNAPSHOT_SETUP_TIMEOUT_SECONDS + BUNDLE_BASIS_TIMEOUT_SECONDS
-        + BUNDLE_PREPARATION_TIMEOUT_SECONDS + BUNDLE_TRANSFER_TIMEOUT_SECONDS
-        + 2 * config.admission.max_wait_seconds
-        + max(30.0, 2.0 * config.poll_seconds + 10.0)
-    )
-    queue_deadline = min(
-        result_deadline, result_wait_started + queue_budget_per_execution * executions,
-    )
-    queue_deadline_active = config.admission_mode == "box"
-    deadline = queue_deadline if queue_deadline_active else result_deadline
-    next_progress_at = (
-        result_wait_started + min(30.0, queue_budget_per_execution / 4)
-        if queue_deadline_active else float("inf")
-    )
-    daemon_down_since: float | None = None
+    next_progress_at = (result_wait_started + 30.0
+                        if config.admission_mode == "box" else float("inf"))
+    remote_ticket_accepted: bool | None = None
+    config_identity_mismatch_reported = False
+    terminal_statuses = frozenset({
+        "ERROR", "GREEN", "LOCAL_FALLBACK_REQUIRED", "PROJECT_MISMATCH",
+        "RED", "REMOTE_UNAVAILABLE",
+    })
+    last_result_issue: str | None = None
+
     with _cancel_request_on_signals(config, request_id):
         result_path = result_dir / f"{request_id}.json"
-        while time.monotonic() < deadline:
+        print(
+            f"goalflight-remote-run: spooled request={request_id} "
+            f"result={result_path}",
+            file=sys.stderr, flush=True,
+        )
+        while True:
+            now = time.monotonic()
+            if queued_request is not None:
+                try:
+                    identity_mismatch = _daemon_config_identity_mismatch(config)
+                except ConfigError as exc:
+                    return report_validation_refusal(exc)
+                if identity_mismatch is None:
+                    config_identity_mismatch_reported = False
+                else:
+                    file_identity, daemon_identity = identity_mismatch
+                    if not config_identity_mismatch_reported:
+                        report_config_identity_mismatch(file_identity, daemon_identity)
+                        config_identity_mismatch_reported = True
+            result: Mapping[str, Any] | None = None
+            if result_path.is_file():
+                try:
+                    candidate_result = json.loads(result_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    candidate_result = None
+                issue = None
+                if not isinstance(candidate_result, Mapping):
+                    issue = "result is not an object"
+                elif candidate_result.get("request_id") != request_id:
+                    issue = f"result request id {candidate_result.get('request_id')!r} does not match"
+                else:
+                    result_attempt = candidate_result.get("attempt_id")
+                    if (attempt_id is not None and result_attempt is not None
+                            and result_attempt != attempt_id):
+                        issue = "result attempt id does not match this request"
+                    if (candidate_result.get("project_id") is not None
+                            and candidate_result.get("project_id") != config.repo
+                            and issue is None):
+                        issue = f"result project {candidate_result.get('project_id')!r} does not match"
+                    for field, expected_sha in (
+                        ("base_sha", args.base if args.pair else None),
+                        ("candidate_sha", candidate_sha),
+                    ):
+                        actual_sha = candidate_result.get(field)
+                        if (issue is None and expected_sha is not None and actual_sha is not None
+                                and (not isinstance(actual_sha, str)
+                                     or actual_sha.casefold() != expected_sha.casefold())):
+                            issue = f"result {field} does not match this request"
+                    for arm_name, expected_sha in (
+                        ("base", args.base if args.pair else None),
+                        ("candidate", candidate_sha),
+                    ):
+                        arm_result = candidate_result.get(arm_name)
+                        if issue is not None or not isinstance(arm_result, Mapping):
+                            continue
+                        if arm_result.get("arm") not in (None, arm_name):
+                            issue = f"result {arm_name} arm identity does not match"
+                            continue
+                        for field, arm_sha in (
+                            ("sha", expected_sha),
+                            ("candidate_sha", candidate_sha),
+                        ):
+                            actual_sha = arm_result.get(field)
+                            if (arm_sha is not None and actual_sha is not None
+                                    and (not isinstance(actual_sha, str)
+                                         or actual_sha.casefold() != arm_sha.casefold())):
+                                issue = f"result {arm_name} {field} does not match this request"
+                                break
+                if issue is not None:
+                    if issue != last_result_issue:
+                        print(
+                            f"goalflight-remote-run: request={request_id} ignoring foreign result: {issue}",
+                            file=sys.stderr, flush=True,
+                        )
+                    last_result_issue = issue
+                else:
+                    result = candidate_result
+            if result is not None and _find_memory_limit_result(result) is not None:
+                _print_remote_result(result)
+                return 1
+            status = result.get("status") if result is not None else None
+            if isinstance(status, str) and status in terminal_statuses:
+                if status == "PROJECT_MISMATCH":
+                    if args.pair:
+                        _emit_matched_pair_result(
+                            result, result_path, json_output=args.json,
+                        )
+                        return REMOTE_UNAVAILABLE_EXIT
+                    _print_remote_result(result)
+                    return _remote_returncode(result)
+                if status == "LOCAL_FALLBACK_REQUIRED":
+                    reason = str(result.get("fallback_reason") or "remote-capacity-unavailable")
+                    error = result.get("error")
+                    if args.pair:
+                        _emit_matched_pair_result(
+                            result, result_path, json_output=args.json,
+                        )
+                        if reason == "missing-output":
+                            detail = f": {error}" if isinstance(error, str) and error else ""
+                            print(
+                                f"goalflight-remote-run: missing-output{detail}; "
+                                "retry remotely; do not run tests locally on the laptop",
+                                file=sys.stderr, flush=True,
+                            )
+                        elif isinstance(error, str) and error:
+                            print(
+                                f"goalflight-remote-run: {reason}: {error}; "
+                                "retry remotely; do not run tests locally on the laptop",
+                                file=sys.stderr, flush=True,
+                            )
+                        return REMOTE_UNAVAILABLE_EXIT
+                    _print_remote_result(result)
+                    if reason == "missing-output":
+                        detail = f": {error}" if isinstance(error, str) and error else ""
+                        print(
+                            f"goalflight-remote-run: missing-output{detail}; "
+                            "retry remotely; do not run tests locally on the laptop",
+                            file=sys.stderr, flush=True,
+                        )
+                        return REMOTE_UNAVAILABLE_EXIT
+                    remote_ticket_accepted = result.get("remote_ticket_accepted")
+                    if (reason == "candidate-timeout"
+                            and remote_ticket_accepted is False
+                            and _expired_queue_without_execution(result)):
+                        print(
+                            "goalflight-remote-run: remote ticket expired before the command started; "
+                            "retry remotely; do not run tests locally on the laptop",
+                            file=sys.stderr, flush=True,
+                        )
+                        return REMOTE_UNAVAILABLE_EXIT
+                    if reason in {
+                        "health-unknown", "studios-saturated",
+                        "token-wait-expired", "remote-admission-deadline",
+                    }:
+                        detail = f": {error}" if isinstance(error, str) and error else ""
+                        print(
+                            f"goalflight-remote-run: {reason}{detail}; retry remotely; "
+                            "do not run tests locally on the laptop",
+                            file=sys.stderr, flush=True,
+                        )
+                        return REMOTE_UNAVAILABLE_EXIT
+                    return _remote_returncode(result)
+                if status not in {"GREEN", "RED"}:
+                    error = result.get("error")
+                    if args.pair:
+                        _emit_matched_pair_result(
+                            result, result_path, json_output=args.json,
+                        )
+                        if (status == "ERROR" and isinstance(error, str)
+                                and error.startswith("no healthy Studio")):
+                            print(f"goalflight-remote-run: {error}", file=sys.stderr)
+                            return 2
+                        if isinstance(error, str) and error:
+                            print(f"goalflight-remote-run: {error}", file=sys.stderr)
+                        return REMOTE_UNAVAILABLE_EXIT
+                    if (status == "ERROR" and isinstance(error, str)
+                            and error.startswith("no healthy Studio")):
+                        _print_remote_result(result)
+                        print(f"goalflight-remote-run: {error}", file=sys.stderr)
+                        return 2
+                    _print_remote_result(result)
+                    if isinstance(error, str) and error:
+                        print(f"goalflight-remote-run: {error}", file=sys.stderr)
+                    return _remote_returncode(result)
+                if isinstance(status, str) and status in {"GREEN", "RED"}:
+                    if args.pair:
+                        missing_pair_parts: list[str] = []
+                        for name in ("base", "candidate"):
+                            arm = result.get(name)
+                            if not isinstance(arm, Mapping):
+                                missing_pair_parts.append(f"{name} arm")
+                                continue
+                            if not str(arm.get("status", "")).strip():
+                                missing_pair_parts.append(f"{name} status")
+                            if (not isinstance(arm.get("receipt"), Mapping)
+                                    and _missing_output_reason(arm) is None):
+                                missing_pair_parts.append(f"{name} receipt")
+                        if missing_pair_parts:
+                            _emit_matched_pair_result(
+                                result, result_path, json_output=args.json,
+                            )
+                            print(
+                                "goalflight-remote-run: harness failure: incomplete matched-pair result; "
+                                f"missing {', '.join(missing_pair_parts)}",
+                                file=sys.stderr,
+                            )
+                            return 1
+                        empty_arms = _zero_test_node_arms(result)
+                        if empty_arms:
+                            _emit_matched_pair_result(
+                                result, result_path, json_output=args.json,
+                            )
+                            print(_zero_test_node_failure_message(result, empty_arms), file=sys.stderr)
+                            return 1
+                        result_returncode = _remote_returncode(result)
+                        if _result_has_missing_output(result):
+                            result = {
+                                **result, "status": "LOCAL_FALLBACK_REQUIRED",
+                                "fallback_reason": "missing-output",
+                            }
+                            _emit_matched_pair_result(
+                                result, result_path, json_output=args.json,
+                            )
+                            print(
+                                "goalflight-remote-run: missing-output; retry remotely; "
+                                "do not run tests locally on the laptop",
+                                file=sys.stderr, flush=True,
+                            )
+                            return REMOTE_UNAVAILABLE_EXIT
+                        if result_returncode and status == "GREEN":
+                            result = {**result, "status": "RED"}
+                        _emit_matched_pair_result(
+                            result, result_path, json_output=args.json,
+                        )
+                        return result_returncode
+                    empty_arms = _zero_test_node_arms(result)
+                    if empty_arms:
+                        _print_remote_result(result, include_result=False)
+                        print(_zero_test_node_failure_message(result, empty_arms), file=sys.stderr)
+                        return 1
+                    result_returncode = _remote_returncode(result)
+                    if _result_has_missing_output(result):
+                        retry_result = {
+                            **result, "status": "LOCAL_FALLBACK_REQUIRED",
+                            "fallback_reason": "missing-output",
+                        }
+                        _print_remote_result(retry_result)
+                        print(
+                            "goalflight-remote-run: missing-output; retry remotely; "
+                            "do not run tests locally on the laptop",
+                            file=sys.stderr, flush=True,
+                        )
+                        return REMOTE_UNAVAILABLE_EXIT
+                    if result_returncode and status == "GREEN":
+                        _print_remote_result(result, include_result=False)
+                        print(
+                            "goalflight-remote-run: result declared GREEN but its receipt records "
+                            "a red outcome; refusing GREEN",
+                            file=sys.stderr,
+                        )
+                        return result_returncode
+                    _print_remote_result(result)
+                    return result_returncode
             if args.pair and args.recheck and queued_request.is_file():
                 try:
                     queued = json.loads(queued_request.read_text(encoding="utf-8"))
@@ -7046,170 +13195,69 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
                         and rechecked_ids > counted_rechecks):
                     counted_rechecks = rechecked_ids
                     executions = 2 + 2 * args.recheck * counted_rechecks
-                    result_deadline = result_wait_started + _remote_result_budget_seconds(
-                        config, executions=executions,
+                    result_deadline = client_budget_started + _remote_result_budget_seconds(
+                        config, executions=executions, command_id=command_id,
                     )
-                    queue_deadline = min(
-                        result_deadline,
-                        result_wait_started + queue_budget_per_execution * executions,
-                    )
-                    if queue_deadline_active:
-                        deadline = queue_deadline
-                    else:
-                        deadline = result_deadline
+                    deadline = result_deadline
             now = time.monotonic()
+            lease = _remote_queue_lease(result)
+            waiting_for_admission = (
+                lease is not None and lease.get("state") in {"queued", "uploading", "submitting"}
+            ) or (lease is None and remote_ticket_accepted is not True)
+            deadline = min(result_deadline, queue_deadline) if waiting_for_admission else result_deadline
+            if deadline - now <= 0:
+                reason = (
+                    "remote-admission-deadline"
+                    if waiting_for_admission else "remote-result-deadline"
+                )
+                print(
+                    f"goalflight-remote-run: request {request_id} {reason}: still waiting; "
+                    "retry remotely; do not run tests locally on the laptop",
+                    file=sys.stderr, flush=True,
+                )
+                return REMOTE_UNAVAILABLE_EXIT
+            if now >= next_run_progress_at:
+                _print_remote_run_progress(
+                    result_path, request_id,
+                    ("base", "candidate") if args.pair else ("candidate",),
+                    now - result_wait_started,
+                )
+                next_run_progress_at = now + REMOTE_RUN_VISIBILITY_INTERVAL_SECONDS
             if now >= next_progress_at:
-                progress_result = None
-                if result_path.is_file():
-                    try:
-                        candidate_progress = json.loads(
-                            result_path.read_text(encoding="utf-8")
-                        )
-                        if isinstance(candidate_progress, Mapping):
-                            progress_result = candidate_progress
-                    except (OSError, json.JSONDecodeError):
-                        pass
                 progress_daemon_state = daemon_is_running(config)
                 _print_queue_progress(
                     config, queued_request, request_id,
-                    now - result_wait_started, progress_daemon_state, progress_result,
+                    now - result_wait_started, progress_daemon_state, result, deadline,
                 )
-                next_progress_at = now + 30.0
-            if result_path.is_file():
-                try:
-                    result = json.loads(result_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    time.sleep(min(config.poll_seconds, 0.2))
-                    continue
-                if (not isinstance(result, Mapping)
-                        or result.get("request_id") != request_id):
-                    return fallback_remote("invalid-or-stale-daemon-result")
-                if result.get("status") == "PROJECT_MISMATCH":
-                    error = result.get("error")
-                    return fallback_remote(
-                        str(result.get("fallback_reason") or "project-mismatch"),
-                        error=error if isinstance(error, str) else None,
-                        snapshot_info=result.get("snapshot"),
-                    )
-                if result.get("status") == "LOCAL_FALLBACK_REQUIRED":
-                    _print_remote_result(result)
-                    reason = str(result.get("fallback_reason") or "remote-capacity-unavailable")
-                    error = result.get("error")
-                    remote_ticket_accepted = result.get("remote_ticket_accepted")
-                    if (not args.pair and reason == "candidate-timeout"
-                            and remote_ticket_accepted is False
-                            and _expired_queue_without_execution(result)):
-                        return fallback_remote(
-                            "remote-admission-deadline",
-                            error="remote ticket expired before the test command started",
-                            snapshot_info=result.get("snapshot"),
-                            remote_ticket_accepted=False,
-                        )
-                    if (reason == "health-unknown" and queued_request is not None
-                            and remote_ticket_accepted is None):
-                        return remote_unavailable(
-                            reason,
-                            error=(f"request {request_id}: {error or reason}; "
-                                   "local execution refused after submission"),
-                            snapshot_info=result.get("snapshot"),
-                        )
-                    return fallback_remote(
-                        reason, error=error if isinstance(error, str) else None,
-                        snapshot_info=result.get("snapshot"),
-                        remote_ticket_accepted=remote_ticket_accepted,
-                    )
-                if result.get("status") == "SUBMITTED":
-                    lease = _remote_queue_lease(result)
-                    if (isinstance(lease, Mapping)
-                            and lease.get("state") not in {"queued", "uploading"}):
-                        queue_deadline_active = False
-                        deadline = result_deadline
-                    time.sleep(min(config.poll_seconds, 0.2))
-                    continue
-                if result.get("status") not in {"GREEN", "RED"}:
-                    error = result.get("error")
-                    return fallback_remote(
-                        str(result.get("error") or "remote-run-failed"),
-                        error=error if isinstance(error, str) else None,
-                        snapshot_info=result.get("snapshot"),
-                        remote_ticket_accepted=result.get("remote_ticket_accepted"),
-                    )
-                if args.pair:
-                    missing_pair_parts: list[str] = []
-                    for name in ("base", "candidate"):
-                        arm = result.get(name)
-                        if not isinstance(arm, Mapping):
-                            missing_pair_parts.append(f"{name} arm")
-                            continue
-                        if not str(arm.get("status", "")).strip():
-                            missing_pair_parts.append(f"{name} status")
-                        if not isinstance(arm.get("receipt"), Mapping):
-                            missing_pair_parts.append(f"{name} receipt")
-                    if missing_pair_parts:
-                        print(
-                            "goalflight-remote-run: harness failure: incomplete matched-pair result; "
-                            f"missing {', '.join(missing_pair_parts)}",
-                            file=sys.stderr,
-                        )
-                        return 1
-                    empty_arms = _zero_test_node_arms(result)
-                    if empty_arms:
-                        print(_zero_test_node_failure_message(result, empty_arms), file=sys.stderr)
-                        return 1
-                    summary = _matched_pair_summary(result, result_path)
-                    result_returncode = _remote_returncode(result)
-                    if result_returncode and summary["status"] == "GREEN":
-                        summary["status"] = "RED"
-                    if args.json:
-                        print(json.dumps(summary, sort_keys=True), flush=True)
-                    else:
-                        _print_matched_pair_summary(summary)
-                    return result_returncode
-                empty_arms = _zero_test_node_arms(result)
-                if empty_arms:
-                    _print_remote_result(result, include_result=False)
-                    print(_zero_test_node_failure_message(result, empty_arms), file=sys.stderr)
-                    return 1
-                result_returncode = _remote_returncode(result)
-                if result_returncode and result.get("status") == "GREEN":
-                    _print_remote_result(result, include_result=False)
+                next_progress_at = time.monotonic() + 30.0
+                continue
+            if result is not None and status == "SUBMITTED":
+                last_result_issue = None
+                if result.get("remote_ticket_accepted") is True:
+                    remote_ticket_accepted = True
+                elif result.get("remote_ticket_accepted") is False:
+                    remote_ticket_accepted = result["remote_ticket_accepted"]
+                time.sleep(min(config.poll_seconds, 0.2, max(0.0, deadline - time.monotonic())))
+                continue
+            if result is not None:
+                issue = f"unrecognized result status {status!r}"
+                if issue != last_result_issue:
                     print(
-                        "goalflight-remote-run: result declared GREEN but its receipt records "
-                        "a red outcome; refusing GREEN",
-                        file=sys.stderr,
+                        f"goalflight-remote-run: request={request_id} {issue}; continuing to wait",
+                        file=sys.stderr, flush=True,
                     )
-                    return result_returncode
-                _print_remote_result(result)
-                return result_returncode
-            daemon_live = daemon_is_running(config)
-            if daemon_live is True:
-                daemon_down_since = None
-            else:
-                if daemon_down_since is None:
-                    daemon_down_since = time.monotonic()
-                elif time.monotonic() - daemon_down_since >= DAEMON_REATTACH_WINDOW_SECONDS:
-                    if daemon_live is False:
-                        return fallback_remote("daemon-died")
-                    return fallback_remote(
-                        "daemon-liveness-unknown",
-                        error=("could not verify daemon liveness from the PID file or daemon lock "
-                               "after submission"),
-                    )
-            time.sleep(min(config.poll_seconds, 0.2))
-        if queue_deadline_active:
-            return fallback_remote(
-                "remote-admission-deadline",
-                error=(f"request {request_id} did not reach an admitted remote command "
-                       "within the bounded queue window"),
-            )
-        return fallback_remote("remote-result-deadline")
+                last_result_issue = issue
+            time.sleep(min(config.poll_seconds, 0.2, max(0.0, deadline - time.monotonic())))
 
 
-def _resolve_commit(value: str | None, cwd: Path) -> str:
+def _resolve_commit(
+    value: str | None, cwd: Path, *, deadline: float | None = None,
+) -> str:
     if value is None:
         raise RemoteCIError("missing commit")
     sha = _git_output(
-        cwd, ["rev-parse", "--verify", f"{value}^{{commit}}"], timeout=15,
+        cwd, ["rev-parse", "--verify", f"{value}^{{commit}}"],
+        timeout=15, deadline=deadline,
     ).lower()
     if not _SHA_RE.fullmatch(sha):
         raise RemoteCIError(f"cannot resolve commit {value!r}")
@@ -7225,6 +13273,27 @@ def _snapshot_git_environment(env: Mapping[str, str] | None = None) -> dict[str,
     return values
 
 
+def _run_git_process(
+    cwd: Path, argv: Sequence[str], *, env: Mapping[str, str] | None = None,
+    timeout: float, text: bool = True,
+) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
+    command = ["git", "-C", str(cwd), *argv]
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text,
+        env=_snapshot_git_environment(env), start_new_session=True,
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        # Git bundle create waits for pack-objects, but a timeout of the Git
+        # parent alone can leave that writer holding the .lock file open.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
 def _git_output(
     cwd: Path, argv: Sequence[str], *, env: Mapping[str, str] | None = None,
     timeout: float = 120, deadline: float | None = None,
@@ -7235,14 +13304,15 @@ def _git_output(
             raise RemoteCIError("snapshot setup deadline exceeded")
         timeout = min(timeout, remaining)
     try:
-        result = subprocess.run(
-            ["git", "-C", str(cwd), *argv], capture_output=True, text=True,
-            env=_snapshot_git_environment(env), timeout=timeout,
-        )
+        result = _run_git_process(cwd, argv, env=env, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RemoteCIError("snapshot setup deadline exceeded") from exc
         raise RemoteCIError(f"git {' '.join(argv)} exceeded {timeout:g}s") from exc
     if result.returncode != 0:
-        raise RemoteCIError((result.stderr or result.stdout or "git command failed").strip())
+        raise RemoteCIError(
+            (result.stderr or result.stdout or "git command failed").strip()
+        )
     return result.stdout.rstrip("\n")
 
 
@@ -7253,6 +13323,134 @@ def _snapshot_timeout(deadline: float | None, default: float = 30) -> float:
     if remaining <= 0:
         raise RemoteCIError("snapshot setup deadline exceeded")
     return min(default, remaining)
+
+
+_SNAPSHOT_POLICY_CACHE_NAME = "snapshot-policy-cache.json"
+_SNAPSHOT_POLICY_CACHE_LIMIT = 2000
+_SNAPSHOT_POLICY_CACHE_KEY_RE = re.compile(
+    r"^([0-9a-f]{40}|[0-9a-f]{64}):[0-9a-f]{64}$"
+)
+
+
+def _compute_snapshot_policy_version() -> str:
+    policy_functions = (
+        _unsupported_snapshot_reason,
+        _git_output,
+        _snapshot_timeout,
+        _read_snapshot_policy_cache,
+        _write_snapshot_policy_cache,
+        _cat_file_batch,
+        _inspect_worktree_paths,
+        _inspect_worktree_paths_bounded,
+        _is_git_lfs_pointer,
+        _symlink_target_escapes_snapshot,
+        _snapshot_git_environment,
+    )
+    return hashlib.sha256(b"\0".join(
+        function.__qualname__.encode("utf-8") + b"\0"
+        + marshal.dumps(function.__code__)
+        for function in policy_functions
+    )).hexdigest()
+
+
+def _read_snapshot_policy_cache(path: Path) -> dict[str, str]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    values: dict[str, str] = {}
+    for key, value in raw.items():
+        if (not isinstance(key, str) or not _SNAPSHOT_POLICY_CACHE_KEY_RE.fullmatch(key)
+                or not isinstance(value, str) or not value):
+            return {}
+        values[key.lower()] = value
+    return values
+
+
+def _write_snapshot_policy_cache(path: Path, values: Mapping[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    bounded = dict(list(values.items())[-_SNAPSHOT_POLICY_CACHE_LIMIT:])
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent,
+    )
+    temporary = Path(temporary_name)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(bounded, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _cat_file_batch(
+    root: Path, object_ids: Sequence[str], *, deadline: float | None,
+) -> dict[str, bytes]:
+    if not object_ids:
+        return {}
+    object_input = ("\n".join(object_ids) + "\n").encode("ascii")
+    read_fd, write_fd = os.pipe()
+    write_errors: list[OSError] = []
+
+    def write_object_ids() -> None:
+        try:
+            with os.fdopen(write_fd, "wb") as object_list:
+                object_list.write(object_input)
+        except BrokenPipeError:
+            # Git may stop reading early when the repository is damaged.
+            pass
+        except OSError as exc:
+            write_errors.append(exc)
+
+    writer = threading.Thread(
+        target=write_object_ids, name="remote-ci-cat-file-writer", daemon=True,
+    )
+    object_list = os.fdopen(read_fd, "rb")
+    try:
+        writer.start()
+        result = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "--batch"],
+            stdin=object_list, capture_output=True,
+            env=_snapshot_git_environment(),
+            timeout=_snapshot_timeout(deadline),
+        )
+    finally:
+        object_list.close()
+        writer.join()
+    if result.returncode != 0:
+        raise RemoteCIError("could not inspect Git LFS pointers")
+    if write_errors:
+        raise RemoteCIError("could not inspect Git LFS pointers") from write_errors[0]
+    output = result.stdout
+    contents: dict[str, bytes] = {}
+    offset = 0
+    for expected in object_ids:
+        header_end = output.find(b"\n", offset)
+        if header_end < 0:
+            raise RemoteCIError("could not inspect Git LFS pointers")
+        fields = output[offset:header_end].split()
+        if len(fields) != 3 or fields[1] != b"blob":
+            raise RemoteCIError("could not inspect Git LFS pointers")
+        try:
+            object_id = fields[0].decode("ascii").lower()
+            size = int(fields[2])
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise RemoteCIError("could not inspect Git LFS pointers") from exc
+        content_start = header_end + 1
+        content_end = content_start + size
+        if (object_id != expected.lower() or content_end >= len(output)
+                or output[content_end:content_end + 1] != b"\n"):
+            raise RemoteCIError("could not inspect Git LFS pointers")
+        contents[object_id] = output[content_start:content_end]
+        offset = content_end + 1
+    if offset != len(output):
+        raise RemoteCIError("could not inspect Git LFS pointers")
+    return contents
 
 
 def _is_git_lfs_pointer(content: bytes) -> bool:
@@ -7439,7 +13637,11 @@ def _inspect_worktree_paths_bounded(
             timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
-        raise RemoteCIError("snapshot setup deadline exceeded while inspecting worktree") from exc
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RemoteCIError(
+                "snapshot setup deadline exceeded while inspecting worktree"
+            ) from exc
+        raise RemoteCIError("worktree inspection command timed out") from exc
     if inspected.returncode != 0:
         raise RemoteCIError("could not inspect worktree snapshot content")
     try:
@@ -7453,9 +13655,27 @@ def _inspect_worktree_paths_bounded(
 
 def _unsupported_snapshot_reason(
     root: Path, *, deadline: float | None = None,
+    policy_cache_dir: Path | None = None,
     excluded_nested_repositories: list[str] | None = None,
+    snapshot_tree_sha: str | None = None,
 ) -> str | None:
     git_env = _snapshot_git_environment()
+
+    def inspect_git(
+        argv: Sequence[str], *, default_timeout: float = 30,
+    ) -> subprocess.CompletedProcess[bytes]:
+        try:
+            return subprocess.run(
+                ["git", "-C", str(root), *argv], capture_output=True,
+                env=git_env, timeout=_snapshot_timeout(deadline, default_timeout),
+            )
+        except subprocess.TimeoutExpired as exc:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RemoteCIError(
+                    "snapshot setup deadline exceeded while inspecting worktree"
+                ) from exc
+            raise
+
     staged = _git_output(root, ["ls-files", "--stage", "-z"], deadline=deadline)
     tracked_paths = [
         entry.partition("\t")[2] for entry in staged.split("\0") if entry
@@ -7463,94 +13683,135 @@ def _unsupported_snapshot_reason(
     if any(entry.split(" ", 1)[0] == "160000"
            for entry in staged.split("\0") if entry):
         return "repository contains submodules"
-    for revision in ("HEAD",):
-        tree = _git_output(root, ["ls-tree", "-r", "-z", revision], deadline=deadline)
-        entries = [entry for entry in tree.split("\0") if entry]
-        symlinks: dict[str, str] = {}
-        for entry in entries:
-            _snapshot_timeout(deadline)
-            metadata, _separator, relative = entry.partition("\t")
-            mode, _kind, object_id = metadata.split(" ", 2)
-            if mode == "160000":
-                return "repository contains submodules"
-            if mode == "120000":
-                try:
-                    object_size = subprocess.run(
-                        ["git", "-C", str(root), "cat-file", "-s", object_id],
-                        capture_output=True, env=git_env,
-                        timeout=_snapshot_timeout(deadline),
-                    )
-                    if object_size.returncode != 0 or not object_size.stdout.strip().isdigit():
-                        raise RemoteCIError("could not inspect symlink targets")
-                    if int(object_size.stdout) > 4096:
-                        return "repository contains an oversized symlink target"
-                    target = subprocess.run(
-                        ["git", "-C", str(root), "cat-file", "blob", object_id],
-                        capture_output=True, env=git_env,
-                        timeout=_snapshot_timeout(deadline),
-                    )
-                except (OSError, subprocess.TimeoutExpired) as exc:
-                    raise RemoteCIError("could not inspect symlink targets") from exc
-                if target.returncode != 0:
-                    raise RemoteCIError("could not inspect symlink targets")
-                symlinks[relative] = os.fsdecode(target.stdout)
-        for relative, target in symlinks.items():
-            if _symlink_target_escapes_snapshot(relative, target, symlinks):
-                reason = ("repository contains absolute symlink targets"
-                          if target.startswith("/") else
-                          "repository contains relative symlink targets outside the snapshot")
-                return reason
-        attributes = [entry.partition("\t")[2] for entry in entries
-                      if entry.endswith(".gitattributes")]
-        for relative in attributes:
-            _snapshot_timeout(deadline)
-            found = subprocess.run(
-                ["git", "-C", str(root), "grep", "-I", "-E", "-e",
-                 r"(^|[[:space:]])filter[[:space:]]*=[[:space:]]*lfs([[:space:]]|$)",
-                 revision, "--", relative],
-                capture_output=True, env=git_env,
-                timeout=_snapshot_timeout(deadline),
-            )
-            if found.returncode == 0:
-                return "repository uses Git LFS"
-            if found.returncode not in {1}:
-                raise RemoteCIError("could not inspect Git LFS attributes")
-        pointers = subprocess.run(
-            ["git", "-C", str(root), "grep", "-I", "-l", "-z", "-E", "-e",
-             "^version https://git-lfs.github.com/spec/v1$", revision, "--"],
-            capture_output=True, env=git_env,
-            timeout=_snapshot_timeout(deadline),
+    tree_sha = (
+        snapshot_tree_sha.lower() if snapshot_tree_sha is not None else
+        _git_output(
+            root, ["rev-parse", "--verify", "HEAD^{tree}"], deadline=deadline,
+        ).lower()
+    )
+    if not _SHA_RE.fullmatch(tree_sha):
+        raise RemoteCIError("could not identify snapshot policy tree")
+    cache_path = (
+        policy_cache_dir / _SNAPSHOT_POLICY_CACHE_NAME
+        if policy_cache_dir is not None else None
+    )
+    policy_version = _snapshot_policy_version() if cache_path is not None else None
+    cache_key = f"{tree_sha}:{policy_version}" if policy_version else None
+    cached = _read_snapshot_policy_cache(cache_path) if cache_path is not None else {}
+    if cache_key is not None and cache_key in cached:
+        cached_verdict = cached[cache_key]
+        tree_reason = None if cached_verdict == "ok" else cached_verdict
+    else:
+        tree = inspect_git(
+            ["ls-tree", "-r", "-l", "-z", tree_sha], default_timeout=120,
         )
-        if pointers.returncode == 0:
-            for relative in pointers.stdout.split(b"\0"):
-                _snapshot_timeout(deadline)
-                if not relative:
-                    continue
-                prefix = os.fsencode(revision) + b":"
-                if relative.startswith(prefix):
-                    relative = relative[len(prefix):]
-                object_spec = f"{revision}:{os.fsdecode(relative)}"
-                size = subprocess.run(
-                    ["git", "-C", str(root), "cat-file", "-s", object_spec],
-                    capture_output=True, env=git_env,
-                    timeout=_snapshot_timeout(deadline),
+        if tree.returncode != 0:
+            raise RemoteCIError("could not inspect Git tree")
+        entries: list[tuple[str, str, str, int | None, bytes]] = []
+        for entry in tree.stdout.split(b"\0"):
+            if not entry:
+                continue
+            metadata, separator, relative = entry.partition(b"\t")
+            fields = metadata.split()
+            if not separator or len(fields) != 4:
+                raise RemoteCIError("could not inspect Git tree")
+            try:
+                mode, kind, object_id = (
+                    fields[0].decode("ascii"), fields[1].decode("ascii"),
+                    fields[2].decode("ascii"),
                 )
-                if size.returncode != 0:
-                    raise RemoteCIError("could not inspect Git LFS pointers")
-                if not size.stdout.strip().isdigit() or int(size.stdout) > 4096:
-                    continue
-                content = subprocess.run(
-                    ["git", "-C", str(root), "cat-file", "blob",
-                     object_spec],
-                    capture_output=True, env=git_env,
-                    timeout=_snapshot_timeout(deadline),
-                )
-                if content.returncode != 0:
-                    raise RemoteCIError("could not inspect Git LFS pointers")
-                if _is_git_lfs_pointer(content.stdout):
-                    return "repository contains Git LFS pointer files"
-        if pointers.returncode not in {0, 1}:
-            raise RemoteCIError((pointers.stderr or "could not inspect Git LFS pointers").strip())
+                size = int(fields[3]) if fields[3].isdigit() else None
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise RemoteCIError("could not inspect Git tree") from exc
+            entries.append((mode, kind, object_id, size, relative))
+
+        if any(mode == "160000" for mode, _kind, _oid, _size, _path in entries):
+            tree_reason = "repository contains submodules"
+        else:
+            symlink_entries = [
+                (object_id, size, os.fsdecode(relative))
+                for mode, _kind, object_id, size, relative in entries
+                if mode == "120000"
+            ]
+            if any(size is None for _oid, size, _path in symlink_entries):
+                raise RemoteCIError("could not inspect symlink targets")
+            if any(size is not None and size > 4096
+                   for _oid, size, _path in symlink_entries):
+                tree_reason = "repository contains an oversized symlink target"
+            else:
+                small_blob_ids = list(dict.fromkeys(
+                    object_id
+                    for _mode, kind, object_id, size, _path in entries
+                    if kind == "blob" and size is not None and size <= 4096
+                ))
+                try:
+                    small_blobs = _cat_file_batch(
+                        root, small_blob_ids, deadline=deadline,
+                    )
+                except (OSError, subprocess.TimeoutExpired, RemoteCIError) as exc:
+                    if any(size is not None and size <= 4096
+                           for _oid, size, _path in symlink_entries):
+                        raise RemoteCIError("could not inspect symlink targets") from exc
+                    raise
+
+                symlinks: dict[str, str] = {}
+                for object_id, size, relative in symlink_entries:
+                    _snapshot_timeout(deadline)
+                    if size is not None and size <= 4096:
+                        target = small_blobs.get(object_id)
+                        if target is None:
+                            raise RemoteCIError("could not inspect symlink targets")
+                    else:
+                        try:
+                            target_result = inspect_git(["cat-file", "blob", object_id])
+                        except (OSError, subprocess.TimeoutExpired) as exc:
+                            raise RemoteCIError("could not inspect symlink targets") from exc
+                        if target_result.returncode != 0:
+                            raise RemoteCIError("could not inspect symlink targets")
+                        target = target_result.stdout
+                    symlinks[relative] = os.fsdecode(target)
+                for relative, target in symlinks.items():
+                    if _symlink_target_escapes_snapshot(relative, target, symlinks):
+                        tree_reason = (
+                            "repository contains absolute symlink targets"
+                            if target.startswith("/") else
+                            "repository contains relative symlink targets outside the snapshot"
+                        )
+                        break
+                else:
+                    attributes = [
+                        os.fsdecode(relative)
+                        for _mode, _kind, _oid, _size, relative in entries
+                        if relative.endswith(b".gitattributes")
+                    ]
+                    tree_reason = None
+                    for relative in attributes:
+                        _snapshot_timeout(deadline)
+                        found = inspect_git(
+                            ["grep", "-I", "-E", "-e",
+                             r"(^|[[:space:]])filter[[:space:]]*=[[:space:]]*lfs([[:space:]]|$)",
+                             tree_sha, "--", relative],
+                        )
+                        if found.returncode == 0:
+                            tree_reason = "repository uses Git LFS"
+                            break
+                        if found.returncode != 1:
+                            raise RemoteCIError("could not inspect Git LFS attributes")
+                    if tree_reason is None:
+                        for object_id in small_blob_ids:
+                            content = small_blobs[object_id]
+                            if (b"\0" not in content
+                                    and _is_git_lfs_pointer(content)):
+                                tree_reason = "repository contains Git LFS pointer files"
+                                break
+        if cache_path is not None and cache_key is not None:
+            cached[cache_key] = tree_reason or "ok"
+            try:
+                _write_snapshot_policy_cache(cache_path, cached)
+            except OSError:
+                pass
+    if tree_reason:
+        return tree_reason
     paths = _git_output(
         root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         deadline=deadline,
@@ -7572,6 +13833,13 @@ def _unsupported_snapshot_reason(
     if worktree.get("reason"):
         return str(worktree["reason"])
     return None
+
+
+_SNAPSHOT_POLICY_VERSION = _compute_snapshot_policy_version()
+
+
+def _snapshot_policy_version() -> str:
+    return _SNAPSHOT_POLICY_VERSION
 
 
 def _snapshot_tree_sha(
@@ -7619,52 +13887,82 @@ def _worktree_index_hides_changes(root: Path, *, deadline: float | None = None) 
 
 def _worktree_snapshot_tree_sha(
     root: Path, head_sha: str, *, dirty: bool | None = None,
+    deadline: float | None = None, policy_cache_dir: Path | None = None,
 ) -> str:
     excluded_nested_repositories: list[str] = []
-    _unsupported_snapshot_reason(
-        root, excluded_nested_repositories=excluded_nested_repositories,
+    unsupported = _unsupported_snapshot_reason(
+        root, deadline=deadline, policy_cache_dir=policy_cache_dir,
+        excluded_nested_repositories=excluded_nested_repositories,
     )
+    if unsupported:
+        raise RemoteCIError(unsupported)
     if dirty is None:
-        dirty = bool(_worktree_status(root)) or _worktree_index_hides_changes(root)
+        dirty = bool(_worktree_status(root, deadline=deadline)) or _worktree_index_hides_changes(
+            root, deadline=deadline,
+        )
     elif not dirty:
-        dirty = _worktree_index_hides_changes(root)
+        dirty = _worktree_index_hides_changes(root, deadline=deadline)
     if not dirty:
-        tree_sha = _git_output(root, ["rev-parse", f"{head_sha}^{{tree}}"])
+        tree_sha = _git_output(
+            root, ["rev-parse", f"{head_sha}^{{tree}}"], deadline=deadline,
+        )
         if not _SHA_RE.fullmatch(tree_sha):
             raise RemoteCIError("cannot identify worktree snapshot tree")
         return tree_sha.lower()
-    return _snapshot_tree_sha(root, head_sha, excluded_nested_repositories)
+    return _snapshot_tree_sha(
+        root, head_sha, excluded_nested_repositories, deadline=deadline,
+    )
 
 
-def _worktree_snapshot_identity(root: Path) -> tuple[str, str, bool]:
-    head_sha = _resolve_commit("HEAD", root)
-    status = _worktree_status(root)
-    hidden_index_state = _worktree_index_hides_changes(root)
-    dirty = bool(status) or hidden_index_state
-    snapshot_sha = _worktree_snapshot_tree_sha(root, head_sha, dirty=dirty)
+def _worktree_snapshot_identity(
+    root: Path, *, deadline: float | None = None,
+    policy_cache_dir: Path | None = None,
+) -> tuple[str, str, bool]:
+    try:
+        head_sha = _resolve_commit("HEAD", root, deadline=deadline)
+        status = _worktree_status(root, deadline=deadline)
+        hidden_index_state = _worktree_index_hides_changes(root, deadline=deadline)
+        dirty = bool(status) or hidden_index_state
+        snapshot_sha = _worktree_snapshot_tree_sha(
+            root, head_sha, dirty=dirty, deadline=deadline,
+            policy_cache_dir=policy_cache_dir,
+        )
 
-    confirmed_head = _resolve_commit("HEAD", root)
-    confirmed_status = _worktree_status(root)
-    confirmed_hidden_index_state = _worktree_index_hides_changes(root)
-    if (confirmed_head != head_sha or confirmed_status != status
-            or confirmed_hidden_index_state != hidden_index_state):
-        # The worktree changed after the initial status check. Build its tree
-        # from a temporary index, then make sure that snapshot stayed stable.
-        snapshot_sha = _worktree_snapshot_tree_sha(root, confirmed_head, dirty=True)
-        final_head = _resolve_commit("HEAD", root)
-        final_status = _worktree_status(root)
-        final_hidden_index_state = _worktree_index_hides_changes(root)
-        if (final_head != confirmed_head or final_status != confirmed_status
-                or final_hidden_index_state != confirmed_hidden_index_state):
-            raise RemoteCIError("worktree changed while identifying snapshot")
-        return confirmed_head, snapshot_sha, bool(final_status) or final_hidden_index_state
-    return head_sha, snapshot_sha, dirty
+        confirmed_head = _resolve_commit("HEAD", root, deadline=deadline)
+        confirmed_status = _worktree_status(root, deadline=deadline)
+        confirmed_hidden_index_state = _worktree_index_hides_changes(root, deadline=deadline)
+        if (confirmed_head != head_sha or confirmed_status != status
+                or confirmed_hidden_index_state != hidden_index_state):
+            # The worktree changed after the initial status check. Build its tree
+            # from a temporary index, then make sure that snapshot stayed stable.
+            snapshot_sha = _worktree_snapshot_tree_sha(
+                root, confirmed_head, dirty=True, deadline=deadline,
+                policy_cache_dir=policy_cache_dir,
+            )
+            final_head = _resolve_commit("HEAD", root, deadline=deadline)
+            final_status = _worktree_status(root, deadline=deadline)
+            final_hidden_index_state = _worktree_index_hides_changes(
+                root, deadline=deadline,
+            )
+            if (final_head != confirmed_head or final_status != confirmed_status
+                    or final_hidden_index_state != confirmed_hidden_index_state):
+                raise RemoteCIError("worktree changed while identifying snapshot")
+            return confirmed_head, snapshot_sha, bool(final_status) or final_hidden_index_state
+        return head_sha, snapshot_sha, dirty
+    except RemoteCIError as exc:
+        if str(exc) == "snapshot setup deadline exceeded":
+            raise RemoteCIError(
+                "snapshot setup deadline exceeded while inspecting worktree"
+            ) from exc
+        raise
 
 
 def _snapshot_worktree(
     cwd: Path, request_id: str, bundle_dir: Path, *,
     cwd_relative: str, caller_env: Mapping[str, str],
+    submitted_snapshot: tuple[str, str, bool] | None = None,
     setup_deadline: float | None = None,
+    policy_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Create a daemon-owned snapshot ref without touching the worker's index."""
     root = Path(_git_output(
@@ -7673,29 +13971,73 @@ def _snapshot_worktree(
     relative_cwd = Path(cwd_relative)
     if relative_cwd.is_absolute() or ".." in relative_cwd.parts:
         raise RemoteCIError("cwd_relative must stay inside the repository")
-    workdir = (root / relative_cwd).resolve()
     _snapshot_timeout(setup_deadline)
-    if root not in workdir.parents and workdir != root:
-        raise RemoteCIError("cwd_relative resolves outside the repository")
-    if not workdir.is_dir():
-        raise RemoteCIError("forwarded working directory does not exist in the repository")
-    excluded_nested_repositories: list[str] = []
-    unsupported = _unsupported_snapshot_reason(
-        root, deadline=setup_deadline,
-        excluded_nested_repositories=excluded_nested_repositories,
-    )
-    if unsupported:
-        raise RemoteCIError(unsupported)
-    head_sha = _git_output(
-        root, ["rev-parse", "--verify", "HEAD^{commit}"], deadline=setup_deadline,
-    ).lower()
-    if not _SHA_RE.fullmatch(head_sha):
-        raise RemoteCIError("cannot resolve HEAD commit")
-    status = _worktree_status(root, deadline=setup_deadline)
-    dirty = bool(status) or _worktree_index_hides_changes(root, deadline=setup_deadline)
-    tree_sha = _snapshot_tree_sha(
-        root, head_sha, excluded_nested_repositories, deadline=setup_deadline,
-    )
+    if submitted_snapshot is None:
+        workdir = (root / relative_cwd).resolve()
+        if root not in workdir.parents and workdir != root:
+            raise RemoteCIError("cwd_relative resolves outside the repository")
+        if not workdir.is_dir():
+            raise RemoteCIError("forwarded working directory does not exist in the repository")
+        excluded_nested_repositories: list[str] = []
+        unsupported = _unsupported_snapshot_reason(
+            root, deadline=setup_deadline,
+            policy_cache_dir=policy_cache_dir,
+            excluded_nested_repositories=excluded_nested_repositories,
+        )
+        if unsupported:
+            raise RemoteCIError(unsupported)
+        head_sha = _git_output(
+            root, ["rev-parse", "--verify", "HEAD^{commit}"], deadline=setup_deadline,
+        ).lower()
+        if not _SHA_RE.fullmatch(head_sha):
+            raise RemoteCIError("cannot resolve HEAD commit")
+        status = _worktree_status(root, deadline=setup_deadline)
+        dirty = bool(status) or _worktree_index_hides_changes(root, deadline=setup_deadline)
+        tree_sha = _snapshot_tree_sha(
+            root, head_sha, excluded_nested_repositories, deadline=setup_deadline,
+        )
+    else:
+        submitted_head, submitted_sha, dirty = submitted_snapshot
+        head_sha = _git_output(
+            root, ["rev-parse", "--verify", f"{submitted_head}^{{commit}}"],
+            deadline=setup_deadline,
+        ).lower()
+        if head_sha != submitted_head.lower():
+            raise RemoteCIError("submitted HEAD is not a commit SHA")
+        submitted_kind = _git_output(
+            root, ["cat-file", "-t", submitted_sha], deadline=setup_deadline,
+        )
+        if submitted_kind == "tree":
+            tree_sha = submitted_sha.lower()
+        elif submitted_kind == "commit":
+            tree_sha = _git_output(
+                root, ["rev-parse", f"{submitted_sha}^{{tree}}"],
+                deadline=setup_deadline,
+            ).lower()
+        else:
+            raise RemoteCIError("submitted snapshot is not a Git tree or commit")
+        unsupported = _unsupported_snapshot_reason(
+            root, deadline=setup_deadline,
+            policy_cache_dir=policy_cache_dir,
+            snapshot_tree_sha=tree_sha,
+        )
+        if unsupported:
+            raise RemoteCIError(unsupported)
+        if not dirty:
+            head_tree = _git_output(
+                root, ["rev-parse", f"{head_sha}^{{tree}}"], deadline=setup_deadline,
+            ).lower()
+            if tree_sha != head_tree:
+                raise RemoteCIError("submitted clean snapshot does not match HEAD")
+        if relative_cwd != Path("."):
+            cwd_kind = _git_output(
+                root, ["cat-file", "-t", f"{tree_sha}:{relative_cwd.as_posix()}"],
+                deadline=setup_deadline,
+            )
+            if cwd_kind != "tree":
+                raise RemoteCIError(
+                    "forwarded working directory does not exist in the submitted snapshot"
+                )
     snapshot_sha = head_sha
     ref = f"refs/goalflight/remote-ci/{request_id}"
     if dirty:
@@ -7717,8 +14059,46 @@ def _snapshot_worktree(
             root, ["commit-tree", tree_sha, "-p", head_sha, "-m", "Remote CI worktree snapshot"],
             env=commit_env, deadline=setup_deadline,
         )
-    zero = "0" * len(head_sha)
-    _git_output(root, ["update-ref", ref, snapshot_sha, zero], deadline=setup_deadline)
+
+    def reuse_existing(candidate: str) -> str | None:
+        try:
+            existing = _git_output(
+                root, ["rev-parse", "--verify", f"{ref}^{{commit}}"],
+                deadline=setup_deadline,
+            ).lower()
+        except RemoteCIError:
+            return None
+        if existing == candidate.lower():
+            return existing
+        details = _git_output(
+            root, ["show", "-s", "--format=%T%n%P", existing], deadline=setup_deadline,
+        ).splitlines()
+        existing_tree = details[0].lower() if details else ""
+        existing_parents = details[1].lower().split() if len(details) > 1 else []
+        if (dirty and existing_tree == tree_sha.lower()
+                and existing_parents == [head_sha.lower()]):
+            return existing
+        raise RemoteCIError(f"snapshot ref already points at a different commit: {ref}")
+
+    existing_snapshot = reuse_existing(snapshot_sha)
+    if existing_snapshot is not None:
+        snapshot_sha = existing_snapshot
+    else:
+        zero = "0" * len(head_sha)
+        try:
+            _git_output(
+                root, ["update-ref", ref, snapshot_sha, zero], deadline=setup_deadline,
+            )
+        except RemoteCIError as create_error:
+            # Another admission may have created the request ref after the
+            # initial lookup. Reuse it only when it proves the same snapshot.
+            try:
+                existing_snapshot = reuse_existing(snapshot_sha)
+            except RemoteCIError:
+                raise
+            if existing_snapshot is None:
+                raise create_error
+            snapshot_sha = existing_snapshot
     bundle_path = bundle_dir / f"{request_id}.bundle"
     return {
         "root": root,
@@ -7737,48 +14117,197 @@ def _create_snapshot_bundle(
     root: Path, ref: str, bundle_path: Path, snapshot_sha: str,
     basis_commit: str | None, *, extra_refs: Sequence[str] = (),
     deadline: float | None = None,
+    basis_diagnostic: dict[str, Any] | None = None,
+    expected_snapshot_parent: str | None = None,
 ) -> Path | None:
-    """Build a full or incremental bundle only after the selected node is known."""
+    """Build a self-contained or basis-incremental bundle for the selected node."""
     _snapshot_timeout(deadline)
     basis = None
     if isinstance(basis_commit, str) and _SHA_RE.fullmatch(basis_commit.lower()):
         basis_commit = basis_commit.lower()
         try:
-            _git_output(
-                root, ["cat-file", "-e", f"{basis_commit}^{{commit}}"],
-                timeout=BUNDLE_PREPARATION_TIMEOUT_SECONDS,
-                deadline=deadline,
-            )
-            ancestry = subprocess.run(
-                ["git", "-C", str(root), "merge-base", "--is-ancestor",
-                 basis_commit, snapshot_sha],
+            local_basis = subprocess.run(
+                ["git", "-C", str(root), "cat-file", "-e",
+                 f"{basis_commit}^{{commit}}"],
                 capture_output=True, text=True,
                 env=_snapshot_git_environment(),
-                timeout=_snapshot_timeout(deadline),
+                timeout=_snapshot_timeout(
+                    deadline, BUNDLE_PREPARATION_TIMEOUT_SECONDS,
+                ),
             )
-        except (OSError, subprocess.SubprocessError, RemoteCIError):
+            if local_basis.returncode == 0:
+                ancestry = subprocess.run(
+                    ["git", "-C", str(root), "merge-base", "--is-ancestor",
+                     basis_commit, snapshot_sha],
+                    capture_output=True, text=True,
+                    env=_snapshot_git_environment(),
+                    timeout=_snapshot_timeout(deadline),
+                )
+            else:
+                ancestry = None
+                _set_bundle_basis_diagnostic(
+                    basis_diagnostic,
+                    "basis-missing-locally"
+                    if local_basis.returncode == 1
+                    else "basis-validation-error",
+                )
+        except (OSError, subprocess.SubprocessError):
             ancestry = None
-        if ancestry is not None and ancestry.returncode == 0:
-            if basis_commit == snapshot_sha and not extra_refs:
-                bundle_path.unlink(missing_ok=True)
-                return None
-            basis = basis_commit
-    temporary_bundle = bundle_path.with_name(f".{bundle_path.name}.tmp")
-    bundle_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        args = ["bundle", "create", str(temporary_bundle), ref, *extra_refs]
-        if basis is not None:
-            args.append(f"^{basis}")
-        _git_output(
-            root, args, timeout=BUNDLE_PREPARATION_TIMEOUT_SECONDS,
+            _set_bundle_basis_diagnostic(
+                basis_diagnostic, "basis-validation-error",
+            )
+        if ancestry is not None:
+            if ancestry.returncode == 0:
+                basis = basis_commit
+                _set_bundle_basis_diagnostic(basis_diagnostic, "basis-used")
+            elif ancestry.returncode == 1:
+                try:
+                    common = subprocess.run(
+                        ["git", "-C", str(root), "merge-base",
+                         basis_commit, snapshot_sha],
+                        capture_output=True, text=True,
+                        env=_snapshot_git_environment(),
+                        timeout=_snapshot_timeout(deadline),
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    common = None
+                if common is not None and common.returncode == 0:
+                    merge_base = common.stdout.strip().lower()
+                    if _SHA_RE.fullmatch(merge_base):
+                        # The node confirmed basis_commit, so its mirror has
+                        # every ancestor of that basis, including this merge
+                        # base. Without confirmation, bundle verification and
+                        # fetch on the node could fail on the missing prerequisite.
+                        basis = merge_base
+                        _set_bundle_basis_diagnostic(
+                            basis_diagnostic, "basis-merge-base-used",
+                        )
+                    else:
+                        _set_bundle_basis_diagnostic(
+                            basis_diagnostic, "basis-validation-error",
+                        )
+                elif common is not None and common.returncode == 1:
+                    parent_missing = (
+                        isinstance(expected_snapshot_parent, str)
+                        and expected_snapshot_parent.lower() == basis_commit
+                    )
+                    _set_bundle_basis_diagnostic(
+                        basis_diagnostic,
+                        (
+                            "snapshot-metadata-missing-parent"
+                            if parent_missing else "basis-not-ancestor"
+                        ),
+                    )
+                else:
+                    _set_bundle_basis_diagnostic(
+                        basis_diagnostic, "basis-validation-error",
+                    )
+            else:
+                _set_bundle_basis_diagnostic(
+                    basis_diagnostic, "basis-validation-error",
+                )
+    if basis is not None and extra_refs:
+        # A warm paired snapshot can have every advertised ref at or behind
+        # the known basis. Git refuses the resulting empty incremental bundle;
+        # a full bundle keeps the required refs available to the studio.
+        remaining = _git_output(
+            root,
+            ["rev-list", "--max-count=1", ref, *extra_refs, f"^{basis}"],
             deadline=deadline,
         )
+        if not remaining.strip():
+            basis = None
+            _set_bundle_basis_diagnostic(
+                basis_diagnostic, "extra-refs-already-covered",
+            )
+    temporary_bundle = bundle_path.with_name(f".{bundle_path.name}.tmp")
+    bundle_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_ref = None
+    temporary_ref_sha = None
+    try:
+        bundle_ref = ref
+        if basis is not None and basis == snapshot_sha.lower() and not extra_refs:
+            tree_sha = _git_output(
+                root, ["rev-parse", "--verify", f"{snapshot_sha}^{{tree}}"],
+                deadline=deadline,
+            )
+            commit_env = {
+                **_snapshot_git_environment(),
+                "GIT_AUTHOR_NAME": "Goal Flight Remote CI",
+                "GIT_AUTHOR_EMAIL": "goalflight-remote-ci@localhost",
+                "GIT_COMMITTER_NAME": "Goal Flight Remote CI",
+                "GIT_COMMITTER_EMAIL": "goalflight-remote-ci@localhost",
+            }
+            temporary_ref_sha = _git_output(
+                root,
+                ["commit-tree", tree_sha, "-p", basis,
+                 "-m", "Remote CI bundle prerequisite"],
+                env=commit_env, deadline=deadline,
+            )
+            prerequisite_ref = (
+                "refs/goalflight/remote-ci/bundle-prerequisite/"
+                + uuid.uuid4().hex
+            )
+            _git_output(
+                root,
+                ["update-ref", prerequisite_ref, temporary_ref_sha,
+                 "0" * len(snapshot_sha)],
+                deadline=deadline,
+            )
+            temporary_ref = prerequisite_ref
+            bundle_ref = prerequisite_ref
+        args = ["bundle", "create", str(temporary_bundle), bundle_ref, *extra_refs]
+        if basis is not None:
+            args.append(f"^{basis}")
+        try:
+            _git_output(
+                root, args, timeout=BUNDLE_PREPARATION_TIMEOUT_SECONDS,
+                deadline=deadline,
+            )
+        finally:
+            if temporary_ref is not None and temporary_ref_sha is not None:
+                _git_output(
+                    root,
+                    ["update-ref", "-d", temporary_ref, temporary_ref_sha],
+                    deadline=deadline,
+                )
         os.chmod(temporary_bundle, 0o600)
         os.replace(temporary_bundle, bundle_path)
     except BaseException:
         temporary_bundle.unlink(missing_ok=True)
+        Path(f"{temporary_bundle}.lock").unlink(missing_ok=True)
         raise
     return bundle_path
+
+
+def _set_bundle_basis_diagnostic(
+    diagnostic: dict[str, Any] | None, condition: str,
+) -> None:
+    if diagnostic is None:
+        return
+    diagnostic["condition"] = condition
+
+
+def _log_bundle_basis_diagnostic(
+    diagnostic: Mapping[str, Any], *,
+    request_id: str | None = None, arm: str | None = None,
+) -> None:
+    request_id = request_id or diagnostic.get("_request_id")
+    arm = arm or diagnostic.get("_arm")
+    if not isinstance(request_id, str) or not isinstance(arm, str):
+        return
+    condition = diagnostic.get("condition")
+    if not isinstance(condition, str):
+        return
+    error_type = diagnostic.get("error_type")
+    details = (
+        f" error_type={error_type}"
+        if isinstance(error_type, str) else ""
+    )
+    _LOG.warning(
+        "remote-ci bundle-basis request_id=%s arm=%s condition=%s%s",
+        request_id, arm, condition, details,
+    )
 
 
 def _release_snapshot(root: Path, ref: str, sha: str, bundle_path: Path) -> None:
@@ -7788,6 +14317,31 @@ def _release_snapshot(root: Path, ref: str, sha: str, bundle_path: Path) -> None
             capture_output=True, text=True, env=_snapshot_git_environment(), timeout=5,
         )
     bundle_path.unlink(missing_ok=True)
+
+
+def _pin_snapshot_commit(
+    root: Path, sha: str, ref: str, bundle_path: Path,
+    artifact_dir: Path, arm: str, *, deadline: float | None = None,
+) -> None:
+    if bundle_path.resolve(strict=False).parent != artifact_dir.resolve(strict=False):
+        raise RemoteCIError(f"{arm} bundle path is outside daemon storage")
+    resolved = _git_output(
+        root, ["rev-parse", "--verify", f"{sha}^{{commit}}"], deadline=deadline,
+    )
+    if resolved.lower() != sha.lower():
+        raise RemoteCIError(f"{arm} SHA does not resolve to the requested commit")
+    try:
+        current = _git_output(
+            root, ["rev-parse", "--verify", f"{ref}^{{commit}}"], deadline=deadline,
+        ).lower()
+    except RemoteCIError:
+        current = None
+    if current is None:
+        _git_output(
+            root, ["update-ref", ref, sha, "0" * len(sha)], deadline=deadline,
+        )
+    elif current != sha.lower():
+        raise RemoteCIError(f"cached {arm} snapshot ref changed")
 
 
 def health_census(config: DaemonConfig, *, executor: Any = None) -> dict[str, Any]:
@@ -7804,6 +14358,19 @@ def health_census(config: DaemonConfig, *, executor: Any = None) -> dict[str, An
     for name, node in runner.nodes.items():
         try:
             value = node.call("health")
+            if (isinstance(value, Mapping)
+                    and Path(node.box.remote_exec[0]).name == "ssh"):
+                peer_address = _health_peer_address(value)
+                if peer_address is None:
+                    if value.get("status") != "unknown":
+                        raise RemoteCIError(
+                            "health response has missing or invalid peer address"
+                        )
+                else:
+                    value = node.with_pinned_host(peer_address).call("health")
+            if _health_is_cordoned(value):
+                value = dict(value)
+                value["status"] = "cordoned"
             boxes.append({"box": name, "status": "ok", **value})
         except RemoteCIError as exc:
             boxes.append({"box": name, "status": "unknown", "error": str(exc)})
@@ -7813,14 +14380,214 @@ def health_census(config: DaemonConfig, *, executor: Any = None) -> dict[str, An
         "daemon": {
             "status": daemon_status.get("status", "unknown"),
             "drain_timeout_reported": bool(daemon_status.get("drain_timeout_reported", False)),
+            "config_identity": daemon_status.get("config_identity"),
         },
         "boxes": boxes,
     }
 
 
+def _verified_control_node(node: RemoteNode) -> RemoteNode:
+    health = node.call("health")
+    if not isinstance(health, Mapping):
+        raise RemoteCIError(f"{node.box.name} returned a malformed health response")
+    if Path(node.box.remote_exec[0]).name == "ssh":
+        peer_address = _health_peer_address(health)
+        if peer_address is None:
+            reason = health.get("reason")
+            if health.get("status") == "unknown":
+                detail = reason if isinstance(reason, str) and reason else "reason unavailable"
+                raise RemoteCIError(f"{node.box.name} health unknown ({detail})")
+            raise RemoteCIError(f"{node.box.name} health response omitted a valid peer address")
+        node = node.with_pinned_host(peer_address)
+        health = node.call("health")
+        if not isinstance(health, Mapping):
+            raise RemoteCIError(f"{node.box.name} returned a malformed pinned health response")
+        try:
+            peer = ipaddress.ip_address(health.get("peer_address")).compressed
+        except (TypeError, ValueError) as exc:
+            raise RemoteCIError(f"{node.box.name} omitted its pinned SSH peer address") from exc
+        if peer != node.pinned_host:
+            raise RemoteCIError(f"{node.box.name} health response came from a different SSH peer")
+    load = health.get("load")
+    measured = load.get("hostname") if isinstance(load, Mapping) else None
+    expected = node.box.expected_hostname
+    if (not isinstance(measured, str)
+            or RemoteRunner._normalize_hostname(measured)
+            != RemoteRunner._normalize_hostname(expected)):
+        raise RemoteCIError(
+            f"{node.box.name} hostname mismatch (expected={expected!r}, measured={measured!r})"
+        )
+    return node
+
+
+def _env_check_collection_file(config: DaemonConfig, collect: str | None) -> str:
+    root = _profile_root(config)
+    if collect is not None:
+        return _profile_file_identity(
+            collect, repo_root=root, cwd_relative="",
+            label="env-check --collect",
+        )
+    for command in (config.runner.test_command, config.runner.command):
+        try:
+            files = _profile_command_files(command, label="env-check gate profile")
+        except RemoteCIError:
+            continue
+        if len(files) == 1:
+            return _profile_file_identity(
+                files[0], repo_root=root, cwd_relative="",
+                label="env-check gate profile",
+            )
+        if files:
+            raise ConfigError(
+                "env-check gate profile must identify one test file; use --collect"
+            )
+    raise ConfigError(
+        "env-check needs one collection test file from the gate profile or --collect"
+    )
+
+
+def env_check(
+    config: DaemonConfig, *, collect: str | None = None,
+    boxes: Sequence[str] | None = None, executor: Any = None,
+) -> list[dict[str, Any]]:
+    """Build and probe the candidate profile directly on each enabled node."""
+    names = (
+        sorted(name for name, box in config.boxes.items()
+               if box.max_concurrent_seats > 0 and name not in config.deny_boxes)
+        if boxes is None else list(dict.fromkeys(boxes))
+    )
+    if not names:
+        raise RemoteCIError("env-check has no enabled boxes to check")
+    for name in names:
+        box = config.boxes.get(name)
+        if box is None:
+            raise RemoteCIError(f"unknown configured box: {name}")
+        if box.max_concurrent_seats <= 0 or name in config.deny_boxes:
+            raise RemoteCIError(f"box {name!r} is disabled by the candidate config")
+    test_file = _env_check_collection_file(config, collect)
+    root = _profile_root(config)
+    rows: list[dict[str, Any]] = []
+    try:
+        runner = RemoteRunner(config, executor=executor)
+    except Exception as exc:
+        return [{"box": name, "ok": False, "error": str(exc)} for name in names]
+    snapshot = None
+    try:
+        with tempfile.TemporaryDirectory(
+                prefix="goalflight-remote-ci-env-check-",
+                dir=os.environ.get("TMPDIR") or None) as temporary:
+            snapshot = _snapshot_worktree(
+                root, "env-check-" + uuid.uuid4().hex,
+                Path(temporary), cwd_relative="", caller_env={},
+                policy_cache_dir=config.state_dir,
+            )
+            bundle_path = _create_snapshot_bundle(
+                snapshot["root"], snapshot["ref"], snapshot["bundle_path"],
+                snapshot["snapshot_sha"], None,
+            )
+            if bundle_path is None:
+                raise RemoteCIError("could not create candidate source bundle")
+            for name in names:
+                try:
+                    node = _verified_control_node(runner.nodes[name])
+                    response = node.call(
+                        "env-check",
+                        candidate_bundle_path=str(bundle_path),
+                        candidate_sha=snapshot["snapshot_sha"],
+                        repo=config.repo,
+                        environment_recipe=_expanded_environment_recipe(config, node.box),
+                        python_interpreter=node.box.python_interpreter,
+                        test_environment=_build_command_environment(
+                            {}, config.runner.env, node.box.env,
+                            profile_enabled=config.profile_enabled,
+                        ),
+                        test_file=test_file,
+                        timeout=config.runner.timeout_seconds,
+                        checkout_basename=config.checkout_basename,
+                        base_overlays=_expanded_base_overlays(config, node.box),
+                        seat_sibling_links=_expanded_seat_sibling_links(config, node.box),
+                        box_pythonpath=(
+                            os.pathsep.join(
+                                part for part in node.box.env.get("PYTHONPATH", "").split(os.pathsep)
+                                if part
+                            )
+                            if config.admission_mode == "blocking"
+                            else node.box.env.get("PYTHONPATH", "")
+                        ),
+                        runner_pythonpath=(
+                            config.runner.env.get("PYTHONPATH", "")
+                            if config.admission_mode == "blocking" else ""
+                        ),
+                        profile_enabled=config.profile_enabled,
+                    )
+                    if not isinstance(response, Mapping) or response.get("status") != "ok":
+                        raise RemoteCIError("node returned an invalid env-check result")
+                    rows.append({"box": name, "ok": True, "error": None})
+                except Exception as exc:
+                    rows.append({"box": name, "ok": False, "error": str(exc)})
+    except Exception as exc:
+        rows = [{"box": name, "ok": False, "error": str(exc)} for name in names]
+    finally:
+        if snapshot is not None:
+            _release_snapshot(
+                snapshot["root"], snapshot["ref"], snapshot["snapshot_sha"],
+                snapshot["bundle_path"],
+            )
+    return rows
+
+
+def cordon_box(
+    config: DaemonConfig, box_name: str, reason: str, *,
+    executor: Any = None, by: str | None = None,
+) -> dict[str, Any]:
+    runner = RemoteRunner(config, executor=executor)
+    node = runner.nodes.get(box_name)
+    if node is None:
+        raise RemoteCIError(f"unknown configured box: {box_name}")
+    reason = reason.strip() if isinstance(reason, str) else ""
+    if not reason:
+        raise RemoteCIError("cordon requires a non-empty --reason")
+    node = _verified_control_node(node)
+    return {"box": box_name, **node.call(
+        "cordon", reason=reason, by=by or getpass.getuser(),
+        expected_hostname=node.box.expected_hostname,
+    )}
+
+
+def uncordon_box(
+    config: DaemonConfig, box_name: str, *, executor: Any = None,
+) -> dict[str, Any]:
+    runner = RemoteRunner(config, executor=executor)
+    node = runner.nodes.get(box_name)
+    if node is None:
+        raise RemoteCIError(f"unknown configured box: {box_name}")
+    node = _verified_control_node(node)
+    return {"box": box_name, **node.call(
+        "uncordon", expected_hostname=node.box.expected_hostname,
+    )}
+
+
+def cordon_status(
+    config: DaemonConfig, box_name: str | None = None, *, executor: Any = None,
+) -> list[dict[str, Any]]:
+    runner = RemoteRunner(config, executor=executor)
+    names = [box_name] if box_name is not None else sorted(runner.nodes)
+    reports = []
+    for name in names:
+        node = runner.nodes.get(name)
+        if node is None:
+            raise RemoteCIError(f"unknown configured box: {name}")
+        node = _verified_control_node(node)
+        status = node.call("cordon-status")
+        if not isinstance(status, Mapping):
+            raise RemoteCIError(f"{name} returned a malformed cordon-status response")
+        reports.append({"box": name, **status})
+    return reports
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="goalflight_remote_ci")
-    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--config", type=Path)
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("validate")
     submit = subparsers.add_parser("submit")
@@ -7830,14 +14597,44 @@ def _parser() -> argparse.ArgumentParser:
     run_once = subparsers.add_parser("run-once")
     del run_once
     subparsers.add_parser("health")
+    env_check_parser = subparsers.add_parser(
+        "env-check",
+        help="prepare a candidate environment and verify pytest on each enabled Studio",
+    )
+    env_check_parser.add_argument(
+        "--config", dest="config", type=Path, default=argparse.SUPPRESS,
+    )
+    env_check_parser.add_argument("--box", action="append")
+    env_check_parser.add_argument(
+        "--collect", help="one repository-relative test file to collect",
+    )
+    cordon = subparsers.add_parser("cordon", help="remove a Studio from every project pool")
+    cordon.add_argument("box")
+    cordon.add_argument("--reason", required=True)
+    uncordon = subparsers.add_parser("uncordon", help="return a Studio to the remote-CI pool")
+    uncordon.add_argument("box")
+    cordon_status_parser = subparsers.add_parser(
+        "cordon-status", help="show cordon state and all in-flight work on a Studio",
+    )
+    cordon_status_parser.add_argument("box", nargs="?")
     subparsers.add_parser("list", help="list durable remote leases")
+    in_flight = subparsers.add_parser("in-flight", help="count work preventing a daemon restart")
+    in_flight.add_argument("--json", action="store_true")
+    drain = subparsers.add_parser("drain", help="hold new submissions until the daemon is idle")
+    drain.add_argument("--restart", action="store_true")
+    drain.add_argument("--timeout", type=float, default=DAEMON_DRAIN_TIMEOUT_SECONDS)
+    drain.add_argument("--swap-config", type=Path)
+    drain.add_argument(
+        "--abandon-unreachable", action="store_true",
+        help="accept the risk and record unreachable resident requests before restart",
+    )
     subparsers.add_parser("reap")
     clear = subparsers.add_parser("clear", help="audit and release a dead holder")
     clear.add_argument("--box", required=True)
     clear.add_argument("--run-dir", required=True)
     clear.add_argument("--lease-token", required=True)
-    clear.add_argument("--pid", required=True)
-    clear.add_argument("--start-token", required=True)
+    clear.add_argument("--pid")
+    clear.add_argument("--start-token")
     gc = subparsers.add_parser("gc", help="show or delete retained run bodies")
     gc.add_argument("--apply", action="store_true")
     legacy_slots = subparsers.add_parser(
@@ -7849,9 +14646,19 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.command == "env-check" and args.config is None:
+        parser.error("env-check requires --config <candidate file>")
     try:
-        config = load_config(args.config)
+        config_path = args.config
+        if config_path is None:
+            configured_path = os.environ.get("GOALFLIGHT_REMOTE_CI_CONFIG")
+            config_path = (
+                Path(configured_path) if configured_path
+                else Path.cwd() / ".goal-flight" / "remote-ci.json"
+            )
+        config = load_config(config_path)
         if args.command == "validate":
             print(f"valid: {config.path}")
         elif args.command == "submit":
@@ -7864,33 +14671,78 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps(result, sort_keys=True))
         elif args.command == "health":
             print(json.dumps(health_census(config), indent=2, sort_keys=True))
+        elif args.command == "env-check":
+            rows = env_check(config, collect=args.collect, boxes=args.box)
+            for row in rows:
+                if row["ok"]:
+                    print(f"OK {row['box']}")
+                else:
+                    detail = " ".join(str(row.get("error") or "unknown failure").split())[-500:]
+                    print(f"FAIL {row['box']} — {detail}")
+            return 0 if all(row["ok"] for row in rows) else 1
+        elif args.command == "cordon":
+            print(json.dumps(
+                cordon_box(config, args.box, args.reason), indent=2, sort_keys=True,
+            ))
+        elif args.command == "uncordon":
+            print(json.dumps(
+                uncordon_box(config, args.box), indent=2, sort_keys=True,
+            ))
+        elif args.command == "cordon-status":
+            reports = cordon_status(config, args.box)
+            print(json.dumps(
+                reports[0] if args.box is not None else reports,
+                indent=2, sort_keys=True,
+            ))
         elif args.command == "list":
             print(json.dumps(list_remote_leases(config), indent=2, sort_keys=True))
+        elif args.command == "in-flight":
+            report = in_flight_report(config)
+            print(json.dumps(report, indent=2, sort_keys=True) if args.json else report["count"])
+        elif args.command == "drain":
+            if args.timeout <= 0:
+                raise RemoteCIError("drain timeout must be positive")
+            if args.swap_config is not None and not args.restart:
+                raise RemoteCIError("--swap-config requires --restart")
+            drain_remote_ci(config, restart=args.restart, timeout=args.timeout,
+                            swap_config=args.swap_config,
+                            abandon_unreachable=args.abandon_unreachable)
+            print(
+                "drain complete; daemon_config_identity="
+                + json.dumps(_daemon_record(config).get("config_identity"), sort_keys=True)
+            )
         elif args.command == "reap":
             print(json.dumps(RemoteRunner(config).reap(), indent=2, sort_keys=True))
         elif args.command == "clear":
+            if bool(args.pid) != bool(args.start_token):
+                raise RemoteCIError("clear requires both --pid and --start-token, or neither")
             runner = RemoteRunner(config)
             configured_node = runner.nodes[args.box]
-            leases = configured_node.call("list")
+            leases = configured_node.call(
+                "list", lease_id=Path(args.run_dir).name,
+            )
             matches = [record for record in leases
                        if record.get("run_directory") == args.run_dir
                        and record.get("lease_token") == args.lease_token]
             if len(matches) != 1:
                 raise RemoteCIError("clear requires one matching durable lease")
             lease_node = runner._node_for_lease(configured_node, matches[0])
+            identity = (
+                {"pid": args.pid, "start_token": args.start_token, "run_dir": args.run_dir}
+                if args.pid and args.start_token else None
+            )
             print(json.dumps(lease_node.call(
                 "clear",
                 run_dir=args.run_dir,
                 lease_token=args.lease_token,
-                identity={"pid": args.pid, "start_token": args.start_token, "run_dir": args.run_dir},
+                identity=identity,
                 operator=RemoteRunner._owner(),
             ), sort_keys=True))
         elif args.command == "gc":
             runner = RemoteRunner(config)
-            print(json.dumps([
-                {"box": name, "rows": node.call("gc", apply=bool(args.apply))}
-                for name, node in runner.nodes.items()
-            ], indent=2, sort_keys=True))
+            report = _gc_box_report(runner.nodes, apply=bool(args.apply))
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 2 if any("error" in box for box in report) else 0
         elif args.command == "cleanup-legacy-slots":
             runner = RemoteRunner(config)
             if args.box not in runner.nodes:
@@ -7900,7 +14752,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print(json.dumps({"box": args.box, **result}, indent=2, sort_keys=True))
         return 0
-    except (RemoteCIError, OSError) as exc:
+    except (RemoteCIError, OSError, subprocess.SubprocessError) as exc:
         print(f"goalflight-remote-ci: {exc}", file=sys.stderr)
         return 2
 

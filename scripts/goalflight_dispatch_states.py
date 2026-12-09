@@ -65,8 +65,10 @@ FAILURE_TERMINAL_RECORD_STATES = frozenset(
         "failed_worktree",
         "controller_dead",
         "orphaned",
+        "boot_orphaned",
         "superseded",
         "withdrawn",
+        "cancelled",
     }
 ) | LAUNCHER_BLOCKED_STATES | LIMIT_TERMINAL_STATES
 

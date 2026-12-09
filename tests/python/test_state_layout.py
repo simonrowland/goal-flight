@@ -533,7 +533,11 @@ def test_refresh_views_dry_run_mutates_nothing() -> None:
         assert_true("dry-run no new backup", backups_after == backups_before)
 
 
-def test_project_registry_upserted_from_scaffold_and_task_store_save() -> None:
+def test_project_registry_upserted_from_scaffold_and_task_store_save(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(goalflight_task, "volatile_project_root_match", lambda _root: None)
+    monkeypatch.setattr(goalflight_setup, "_load_goalflight_task_module", lambda: goalflight_task)
     with tempfile.TemporaryDirectory(prefix="gf-state-layout-registry-") as td:
         base = Path(td)
         repo_scaffold = base / "repo-scaffold"
@@ -556,12 +560,17 @@ def test_project_registry_upserted_from_scaffold_and_task_store_save() -> None:
         assert_true("task store meta written", store_meta["project_root"] == str(repo_store.resolve()))
 
 
-def test_refresh_views_all_reports_missing_registry_project_without_deleting() -> None:
+def test_refresh_views_all_reports_missing_registry_project_without_deleting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(goalflight_task, "volatile_project_root_match", lambda _root: None)
     with tempfile.TemporaryDirectory(prefix="gf-state-layout-registry-missing-") as td:
         base = Path(td)
         missing = base / "missing-project"
         with _task_store_base(base / "store"):
+            missing.mkdir()
             goalflight_task.upsert_project_registry(missing, skill_version="1.0.0", now="2026-07-07T00:00:00+00:00")
+            missing.rmdir()
             before = goalflight_task.read_project_registry()
             result = goalflight_setup.refresh_managed_views_all(ROOT, dry_run=True)
             after = goalflight_task.read_project_registry()
@@ -570,9 +579,13 @@ def test_refresh_views_all_reports_missing_registry_project_without_deleting() -
         assert_true("missing root not deleted from registry", before == after)
 
 
-def test_refresh_views_all_contains_hostile_registry_entries_per_entry() -> None:
+def test_refresh_views_all_contains_hostile_registry_entries_per_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # rC P1: one malformed registry row (e.g. embedded NUL) must degrade to a
     # reported error row, not abort the sweep before valid projects.
+    monkeypatch.setattr(goalflight_task, "volatile_project_root_match", lambda _root: None)
+    monkeypatch.setattr(goalflight_setup, "_load_goalflight_task_module", lambda: goalflight_task)
     with tempfile.TemporaryDirectory(prefix="gf-state-layout-registry-hostile-") as td:
         base = Path(td)
         good = base / "good-project"
@@ -592,13 +605,18 @@ def test_refresh_views_all_contains_hostile_registry_entries_per_entry() -> None
         assert_true("hostile entry not deleted from registry", before == after)
 
 
-def test_refresh_views_all_table_escapes_control_characters() -> None:
+def test_refresh_views_all_table_escapes_control_characters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # rC P3: control chars in untrusted roots must not break one-row-per-line.
+    monkeypatch.setattr(goalflight_task, "volatile_project_root_match", lambda _root: None)
     with tempfile.TemporaryDirectory(prefix="gf-state-layout-registry-newline-") as td:
         base = Path(td)
         missing = base / "line\nbreak"
         with _task_store_base(base / "store"):
+            missing.mkdir()
             goalflight_task.upsert_project_registry(missing, skill_version="1.0.0", now="2026-07-07T00:00:00+00:00")
+            missing.rmdir()
             result = goalflight_setup.refresh_managed_views_all(ROOT, dry_run=True)
         import io
         from contextlib import redirect_stdout

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 from dataclasses import dataclass
 import datetime as dt
 import errno
@@ -884,6 +885,18 @@ def iter_journal_files() -> list[Path]:
     return sorted(files)
 
 
+_JOURNAL_PATH_CACHE = contextvars.ContextVar("journal_path_cache", default=None)
+
+
+@contextlib.contextmanager
+def _cache_journal_paths():
+    token = _JOURNAL_PATH_CACHE.set({})
+    try:
+        yield
+    finally:
+        _JOURNAL_PATH_CACHE.reset(token)
+
+
 def resolve_journal_path(project_root: Path | str) -> Path:
     """Resolve the journal with the task store's exact canonical project key.
 
@@ -901,12 +914,20 @@ def resolve_journal_path(project_root: Path | str) -> Path:
 
 def _resolve_journal_path_for_resolved_root(root: Path) -> Path:
     """Resolve the journal path when the caller already has its canonical root."""
+    cache = _JOURNAL_PATH_CACHE.get()
+    key = (str(root), os.environ.get("GOALFLIGHT_JOURNAL_DIR"),
+           os.environ.get("GOALFLIGHT_TASK_STORE_DIR"), os.environ.get("XDG_STATE_HOME"))
+    if cache is not None and key in cache:
+        return cache[key]
     task_store = goalflight_task.resolve_task_store_dir(root)
     override = os.environ.get("GOALFLIGHT_JOURNAL_DIR", "").strip()
     state_base = Path(override).expanduser() if override else task_store.parents[1]
-    return (state_base / "journals" / task_store.name / JOURNAL_FILE_NAME).resolve(
+    path = (state_base / "journals" / task_store.name / JOURNAL_FILE_NAME).resolve(
         strict=False
     )
+    if cache is not None:
+        cache[key] = path
+    return path
 
 
 def journal_write_lock_path(journal_path: Path) -> Path:
@@ -3860,8 +3881,6 @@ class Journal:
                 project_root=project_root,
                 label=resolved_label,
             )
-            replacing_generation = False
-            replaced_nonce: str | None = None
             active = connection.execute(
                 """
                 SELECT * FROM controller_leases
@@ -3930,9 +3949,7 @@ class Journal:
                         ended_at=now,
                     )
                     assert expired is not None
-                    replaced_nonce = str(active["nonce"])
                     active = None
-                    replacing_generation = True
                 if not takeover:
                     if active is not None:
                         raise CASMismatch(
@@ -3940,8 +3957,6 @@ class Journal:
                             "with --takeover"
                         )
                 if active is not None:
-                    replacing_generation = True
-                    replaced_nonce = str(active["nonce"])
                     connection.execute(
                         """
                         UPDATE controller_leases
@@ -3968,13 +3983,16 @@ class Journal:
                     (project_root, resolved_label),
                 ).fetchone()[0]
             )
-            reuse_ended_capability = bool(
-                replacing_generation
-                and supplied_nonce is not None
-                and supplied_nonce == replaced_nonce
+            nonce_in_use = bool(
+                supplied_nonce is not None
+                and connection.execute(
+                    """SELECT 1 FROM controller_leases
+                       WHERE project_root = ? AND label = ? AND nonce = ?""",
+                    (project_root, resolved_label, supplied_nonce),
+                ).fetchone()
             )
             allocated_nonce = (
-                uuid.uuid4().hex if reuse_ended_capability else supplied_nonce or uuid.uuid4().hex
+                uuid.uuid4().hex if nonce_in_use else supplied_nonce or uuid.uuid4().hex
             )
             connection.execute(
                 """
@@ -6033,6 +6051,7 @@ class Journal:
         dedupe_namespace: str,
         dedupe_key: str,
         payload: Mapping[str, object],
+        recipient_label: str | None = None,
     ) -> WriteResult[dict[str, object]]:
         """Record one operator-visible system anomaly, idempotently.
 
@@ -6040,14 +6059,21 @@ class Journal:
         controller lease; the outbox projector's ``terminal_outbox_quarantined``
         item is the in-module precedent. ``dedupe_namespace``/``dedupe_key``
         pin the item id, so a repeated observation lands exactly one OPEN row
-        plus one quiet attention-stream delivery event. The delivery stays
-        quiet on purpose: a waking ``*`` broadcast would pop a sibling's live
-        slot, and operator surfaces read ``attention_items()`` rather than the
-        wake class.
+        plus one quiet attention-stream delivery event. When an owner label is
+        known, the event is addressed to that controller; ``None`` keeps the
+        existing wildcard route for anomalies with no recorded owner. The
+        delivery stays quiet on purpose: a waking ``*`` broadcast would pop a
+        sibling's live slot, and operator surfaces read ``attention_items()``
+        rather than the wake class.
         """
         item_type = self._state_token(item_type, label="attention item_type")
         reason = self._identity_token(reason, label="attention reason")
         namespace = self._identity_token(dedupe_namespace, label="dedupe_namespace")
+        recipient = (
+            "*"
+            if recipient_label in (None, "*")
+            else self._identity_token(recipient_label, label="recipient label")
+        )
         key = str(dedupe_key or "")
         if not key or len(key) > 512:
             raise ValueError("dedupe_key must be non-empty and bounded")
@@ -6080,10 +6106,10 @@ class Journal:
                     """
                     SELECT COALESCE(MAX(stream_seq), 0) + 1
                     FROM delivery_events
-                    WHERE project_root = ? AND recipient_label = '*'
+                    WHERE project_root = ? AND recipient_label = ?
                       AND stream_id = 'attention'
                     """,
-                    (str(self.project_root),),
+                    (str(self.project_root), recipient),
                 ).fetchone()[0]
             )
             delivered = connection.execute(
@@ -6092,11 +6118,12 @@ class Journal:
                     project_root, recipient_label, origin_node, event_uuid,
                     stream_id, stream_seq, carrier_path, event_type,
                     wake_class, created_at, projected_at
-                ) VALUES (?, '*', 'journal', ?, 'attention', ?, ?,
+                ) VALUES (?, ?, 'journal', ?, 'attention', ?, ?,
                           'controller_attention', 'quiet', ?, ?)
                 """,
                 (
                     str(self.project_root),
+                    recipient,
                     item_id,
                     next_seq,
                     f"journal:{namespace}:{item_id}",
@@ -6108,7 +6135,7 @@ class Journal:
                 self._invalidate_delivery_cursor_snapshots(
                     connection,
                     project_root=str(self.project_root),
-                    recipient_label="*",
+                    recipient_label=recipient,
                     updated_at=now,
                 )
             return {"item_id": item_id, "created": bool(inserted.rowcount == 1)}
@@ -6210,6 +6237,178 @@ class Journal:
             int(row["launch_epoch"]),
             str(row["lifecycle_state"]),
         )
+
+    def update_attempt_resume_metadata(
+        self, dispatch_id: str, metadata: Mapping[str, object]
+    ) -> WriteResult[bool]:
+        """Merge ledger resume fields into the attempt's existing JSON payload."""
+        dispatch = self._identity_token(dispatch_id, label="dispatch_id")
+        allowed = {
+            "agent",
+            "account",
+            "engine",
+            "effective_account",
+            "engine_session_id",
+            "codex_session_id",
+            "codex_home",
+            "codex_home_owner_dispatch_id",
+            "parent_dispatch_id",
+            "shape",
+            "worker_cwd",
+            "worktree_id",
+            "worktree_seat",
+            "worktree_path",
+            "worktree_base",
+            "worktree_head",
+            "worktree_branch",
+            "worktree_keep_ref",
+            "worktree_quarantine_ref",
+            "worktree_reclaimed_dispatch_id",
+            "worktree_ignored_archive",
+            "model",
+            "reasoning_effort",
+            "read_only",
+            "os_sandbox",
+            "dispatch_argv",
+        }
+        values = {
+            key: value
+            for key, value in metadata.items()
+            if key in allowed and value not in (None, "")
+        }
+        if not values:
+            return self._domain_write(lambda _connection: False)
+
+        def action(connection: sqlite3.Connection) -> bool:
+            row = connection.execute(
+                "SELECT worker_instance_json FROM dispatch_attempts WHERE dispatch_id = ?",
+                (dispatch,),
+            ).fetchone()
+            if row is None:
+                return False
+            raw = row["worker_instance_json"]
+            if raw is None:
+                worker: dict[str, object] = {}
+            else:
+                try:
+                    worker_value = json.loads(str(raw))
+                except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                    raise JournalIntegrityError(
+                        f"attempt {dispatch} has invalid worker metadata"
+                    ) from exc
+                if not isinstance(worker_value, dict):
+                    raise JournalIntegrityError(
+                        f"attempt {dispatch} worker metadata is not an object"
+                    )
+                worker = worker_value
+            resume = worker.get("resume_metadata")
+            if not isinstance(resume, dict):
+                resume = {}
+            resume.update(values)
+            worker["resume_metadata"] = resume
+            connection.execute(
+                "UPDATE dispatch_attempts SET worker_instance_json = ? WHERE dispatch_id = ?",
+                (self._json_object(worker, label="worker_instance"), dispatch),
+            )
+            return True
+
+        return self._domain_write(action)
+
+    @staticmethod
+    def _boot_orphan_identity_is_dead(identity: object) -> bool:
+        """Require proof that a recorded PID is gone or names another generation."""
+        if not isinstance(identity, Mapping):
+            return False
+        pid = identity.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return False
+        token = identity.get("start_token")
+        if isinstance(token, str) and token:
+            return goalflight_compat.process_identity_matches(pid, token) is False
+        if token not in (None, ""):
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        except OSError as exc:
+            return exc.errno == errno.ESRCH
+        except Exception:
+            return False
+        return False
+
+    def terminalize_boot_orphaned_attempts(
+        self,
+        dispatch_id: str | None = None,
+        *,
+        lock_identities: Mapping[str, Sequence[Mapping[str, object]]] | None = None,
+        dry_run: bool = False,
+    ) -> list[str]:
+        """Close only same-host pre-boot attempts whose recorded workers are gone."""
+        boot_time = goalflight_compat._current_boot_time()
+        if boot_time is None:
+            return []
+        query = (
+            "SELECT attempt_id, dispatch_id, state_updated_at, worker_instance_json "
+            "FROM dispatch_attempts WHERE project_root = ? AND lifecycle_state = 'RUNNING'"
+        )
+        parameters = [str(self.project_root)]
+        if dispatch_id is not None:
+            query += " AND dispatch_id = ?"
+            parameters.append(self._identity_token(dispatch_id, label="dispatch_id"))
+        rows = self.read_all(query, parameters)
+        import goalflight_ledger
+        import goalflight_capacity
+
+        terminalized: list[str] = []
+        current_host = goalflight_capacity.machine_id()
+        for row in rows:
+            started = _parse_utc(row["state_updated_at"])
+            if started is None or not goalflight_compat.timestamp_predates_current_boot(
+                started.timestamp()
+            ):
+                continue
+            dispatch = str(row["dispatch_id"])
+            if goalflight_ledger.read_record(dispatch) is not None:
+                continue
+            if row["worker_instance_json"] is None:
+                continue
+            try:
+                worker = json.loads(row["worker_instance_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(worker, dict):
+                continue
+            worker_machine_id = worker.get("machine_id")
+            if worker_machine_id is not None and worker_machine_id != current_host:
+                continue
+            if not self._boot_orphan_identity_is_dead(worker):
+                continue
+            lock_identities_for_dispatch = (lock_identities or {}).get(dispatch, ())
+            if any(
+                not self._boot_orphan_identity_is_dead(identity)
+                for identity in lock_identities_for_dispatch
+            ):
+                continue
+            if dry_run:
+                terminalized.append(dispatch)
+                continue
+            result = self.commit_terminal(
+                str(row["attempt_id"]),
+                terminal_state="boot_orphaned",
+                event_type="blocked",
+                observation={"reason": "boot_orphaned", "worker_still_alive": False},
+            )
+            if result.committed and result.value and not result.value.idempotent:
+                print(
+                    f"goalflight_journal: boot_orphaned attempt {dispatch}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                terminalized.append(dispatch)
+        return terminalized
 
     def prepare_attempt(
         self,
@@ -6542,9 +6741,26 @@ class Journal:
         token = self._identity_token(launch_token, label="launch_token")
         if launch_epoch < 1:
             raise ValueError("launch_epoch must be >= 1")
-        worker_json = self._json_object(worker_instance, label="worker_instance")
+        import goalflight_capacity
+
+        worker_value = dict(worker_instance)
+        worker_value["machine_id"] = goalflight_capacity.machine_id()
 
         def action(connection: sqlite3.Connection) -> AttemptIdentity:
+            existing_worker_row = connection.execute(
+                "SELECT worker_instance_json FROM dispatch_attempts WHERE attempt_id = ?",
+                (attempt,),
+            ).fetchone()
+            existing_worker: dict[str, object] = {}
+            if existing_worker_row is not None and existing_worker_row[0] is not None:
+                try:
+                    parsed_worker = json.loads(str(existing_worker_row[0]))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    parsed_worker = None
+                if isinstance(parsed_worker, dict):
+                    existing_worker = parsed_worker
+            merged_worker = {**existing_worker, **worker_value}
+            worker_json = self._json_object(merged_worker, label="worker_instance")
             cursor = connection.execute(
                 """
                 UPDATE dispatch_attempts

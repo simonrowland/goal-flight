@@ -27,6 +27,7 @@ _CLI_AGENT_LABELS: dict[str, set[str]] = {
     # agent/engine "kimi", so a moonshot scope must match both label sets.
     "moonshot": {"moonshot", "kimi"},
     "kimi": {"kimi"},
+    "muse": {"muse"},
     "cursor": {"cursor", "cursor-agent"},
     "cursor-agent": {"cursor", "cursor-agent"},
     "claude": {"claude", "claude-acp"},

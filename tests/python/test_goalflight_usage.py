@@ -104,6 +104,139 @@ def test_normalizes_codex_weekly_reserve_fields():
     assert row["weekly_used_percent"] == 95
 
 
+def test_codex_uses_the_most_constrained_reported_window():
+    spec = usage.ReaderSpec("codex", "codex", "codex_usage.py")
+    row = usage.normalize_payload(
+        spec,
+        [
+            {
+                "seat": "seat-a",
+                "used_percent": 26,
+                "reset_at": 2_000_000_000,
+                "usage": {
+                    "used_percent": 26,
+                    "reset_at": 2_000_000_000,
+                    "windows": [
+                        {"used_percent": 100, "reset_at": 2_000_000_100}
+                    ],
+                },
+                "ok": True,
+            }
+        ],
+    )[0]
+
+    assert row["remaining"].startswith("0%")
+    assert row["used"] == "100%"
+    assert row["reset_at"] == 2_000_000_100.0
+    assert row["flags"] == ["walled"]
+
+
+def test_load_aware_need_rebalances_burst_and_unknown_resets_follow_measured():
+    now = 1_000_000.0
+    rows = [
+        {"account": "A", "remaining_percent": 11.0, "reset_at": now + 600},
+        {"account": "B", "remaining_percent": 11.2, "reset_at": now + 600},
+    ]
+    live_counts = {}
+    selected = []
+    for _ in range(4):
+        account = usage.rank_accounts_by_reset_need(
+            rows, live_counts, now, 40.0
+        )[0]
+        selected.append(account)
+        live_counts[account] = live_counts.get(account, 0) + 1
+
+    assert selected.count("A") == 2
+    assert selected.count("B") == 2
+
+    assert usage.rank_accounts_by_reset_need(
+        [
+            {"account": "measured", "remaining": "1%", "reset_at": now + 86400},
+            {"account": "unknown", "remaining": "99%", "reset_at": None},
+        ],
+        {},
+        now,
+        0.0,
+    ) == ["measured", "unknown"]
+
+
+def test_load_aware_need_defaults_unsupplied_burn_rate_silently(capsys):
+    now = 1_000_000.0
+
+    assert usage.rank_accounts_by_reset_need(
+        [
+            {
+                "account": "soon",
+                "remaining": "15%",
+                "reset_at": now + 0.3 * 86400,
+            },
+            {
+                "account": "later",
+                "remaining": "40%",
+                "reset_at": now + 5 * 86400,
+            },
+        ],
+        {},
+        now,
+        None,
+    ) == ["soon", "later"]
+    assert capsys.readouterr().err == ""
+
+
+def test_missing_routing_state_uses_codex_default_and_load_aware_ranking(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv(
+        "GOALFLIGHT_ROUTING_STATE", str(tmp_path / "routing-state-missing.json")
+    )
+    assert usage.worker_burn_pct_per_day("codex") == 4.0
+    assert usage.worker_burn_pct_per_day("grok") == 0.0
+    assert capsys.readouterr().err == ""
+
+    now = 1_000_000.0
+    rows = [
+        {
+            "account": "loaded",
+            "remaining_percent": 12.0,
+            "reset_at": now + 0.53 * 86400,
+        },
+        {
+            "account": "fresh",
+            "remaining_percent": 100.0,
+            "reset_at": now + 7 * 86400,
+        },
+    ]
+
+    assert usage.rank_accounts_by_reset_need(
+        rows,
+        {"loaded": 35, "fresh": 3},
+        now,
+        usage.worker_burn_pct_per_day("codex"),
+    ) == ["fresh", "loaded"]
+
+
+def test_routing_state_burn_rate_override_and_rejected_value_note(
+    tmp_path, monkeypatch, capsys
+):
+    state_path = tmp_path / "routing-state.json"
+    monkeypatch.setenv("GOALFLIGHT_ROUTING_STATE", str(state_path))
+    state_path.write_text(
+        json.dumps({"worker_burn_pct_per_day": 2.5}), encoding="utf-8"
+    )
+
+    assert usage.worker_burn_pct_per_day("codex") == 2.5
+    assert usage.worker_burn_pct_per_day("grok") == 0.0
+    assert capsys.readouterr().err == ""
+
+    state_path.write_text(
+        json.dumps({"worker_burn_pct_per_day": -1}), encoding="utf-8"
+    )
+    assert usage.worker_burn_pct_per_day("codex") == 4.0
+    assert "configured worker_burn_pct_per_day is invalid" in capsys.readouterr().err
+    assert usage.worker_burn_pct_per_day("grok") == 0.0
+    assert capsys.readouterr().err == ""
+
+
 def test_normalizes_kimi_nested_usage_and_iso_reset():
     # The ext reader's payload contract (key/label/source) keeps the kimi
     # product names; the DISPLAY provider maps to the moonshot handle.
@@ -399,7 +532,7 @@ def test_remaining_column_header_names_the_direction():
         [
             {
                 "provider": "codex",
-                "account": "25ca6b",
+                "account": "000001",
                 "remaining": "2%",
                 "used": "98%",
                 "reset_at": None,
@@ -833,7 +966,7 @@ def test_probe_wall_and_newer_served_dispatch_render_as_timestamped_conflict(
     new_york_tz,
 ):
     """Reproduces the 2026-08-05 incident: the seat probe reports every Codex
-    seat walled, while ledger evidence proves cf9f50 served after probed_at.
+    seat walled, while ledger evidence proves 000002 served after probed_at.
 
     The newer source wins: served-after-probe is HEALTHY via dispatch, not a
     0% wall with a CONFLICT banner.
@@ -848,7 +981,7 @@ def test_probe_wall_and_newer_served_dispatch_render_as_timestamped_conflict(
             "probed_at": probed_at,
             "ok": True,
         }
-        for seat in ("4c9435", "d78343", "cf9f50", "25ca6b")
+        for seat in ("000004", "000003", "000002", "000001")
     ]
     _write_reader(
         tmp_path,
@@ -863,14 +996,14 @@ def test_probe_wall_and_newer_served_dispatch_render_as_timestamped_conflict(
             {
                 "dispatch_id": "served-after-probe",
                 "agent": "codex",
-                "effective_account": "cf9f50",
+                "effective_account": "000002",
                 "state": "complete",
                 "ended_at": served_at,
             },
             {
                 "dispatch_id": "wall-at-dispatch",
                 "agent": "codex",
-                "effective_account": "d78343",
+                "effective_account": "000003",
                 "state": "quota_exhausted",
                 "limit_kind": "exhausted",
                 "reset_at": "2026-08-08T17:17:00+00:00",
@@ -879,7 +1012,7 @@ def test_probe_wall_and_newer_served_dispatch_render_as_timestamped_conflict(
             {
                 "dispatch_id": "legacy-wall",
                 "agent": "codex",
-                "effective_account": "4c9435",
+                "effective_account": "000004",
                 "state": "rate_limited",
                 "ended_at": "2026-08-05T18:20:00+00:00",
             },
@@ -889,9 +1022,9 @@ def test_probe_wall_and_newer_served_dispatch_render_as_timestamped_conflict(
         rows,
         now=datetime.fromisoformat("2026-08-05T19:00:00+00:00").timestamp(),
     )
-    served = next(row for row in rows if row["account"] == "cf9f50")
-    exhausted = next(row for row in rows if row["account"] == "d78343")
-    legacy = next(row for row in rows if row["account"] == "4c9435")
+    served = next(row for row in rows if row["account"] == "000002")
+    exhausted = next(row for row in rows if row["account"] == "000003")
+    legacy = next(row for row in rows if row["account"] == "000004")
 
     assert all(tuple(row) == usage.REPORT_ROW_KEYS for row in rows)
     assert served["remaining"] == "ok"
@@ -915,7 +1048,7 @@ def test_probe_wall_and_newer_served_dispatch_render_as_timestamped_conflict(
     assert "dispatch: served" in rendered
     assert "Aug 05 14:28" in rendered
     assert "Aug 05 14:29" in rendered
-    served_line = next(line for line in rendered.splitlines() if "cf9f50" in line)
+    served_line = next(line for line in rendered.splitlines() if "000002" in line)
     assert "ok" in served_line
     assert "100%" not in served_line
 
@@ -924,7 +1057,7 @@ def test_stale_served_dispatch_shows_without_false_conflict(
     tmp_path: Path,
     new_york_tz,
 ):
-    """Live 2026-08-05 shape: seat 25ca6b served at 19:41Z, genuinely walled
+    """Sample 2026-08-05 shape: seat 000001 served at 19:41Z, genuinely walled
     afterwards, and the 20:35Z probe then measured walled. The probe is the
     freshest reading, so both are shown with NO conflict banner - time alone
     explains the difference, and a banner here teaches operators to ignore it.
@@ -932,7 +1065,7 @@ def test_stale_served_dispatch_shows_without_false_conflict(
     probed_at = "2026-08-05T20:35:11+00:00"
     records = [
         {
-            "seat": "25ca6b",
+            "seat": "000001",
             "used_percent": 100.0,
             "reset_at": None,
             "probed_at": probed_at,
@@ -952,7 +1085,7 @@ def test_stale_served_dispatch_shows_without_false_conflict(
             {
                 "dispatch_id": "served-before-probe",
                 "agent": "codex",
-                "effective_account": "25ca6b",
+                "effective_account": "000001",
                 "state": "complete",
                 "ended_at": "2026-08-05T19:41:31+00:00",
             },
@@ -1720,7 +1853,7 @@ def test_fresh_healthy_probe_outranks_stale_exhaustion_record(
         tmp_path,
         [
             {
-                "seat": "25ca6b",
+                "seat": "000001",
                 "used_percent": 0.0,
                 "reset_at": None,
                 "probed_at": "2026-08-27T18:00:00+00:00",
@@ -1736,7 +1869,7 @@ def test_fresh_healthy_probe_outranks_stale_exhaustion_record(
             {
                 "dispatch_id": "stale-wall",
                 "agent": "codex",
-                "effective_account": "25ca6b",
+                "effective_account": "000001",
                 "state": "quota_exhausted",
                 "limit_kind": "exhausted",
                 "reset_at": "2026-09-01T11:44:00+00:00",
@@ -1769,7 +1902,7 @@ def test_fresh_exhaustion_probe_outranks_stale_healthy_record(
         tmp_path,
         [
             {
-                "seat": "25ca6b",
+                "seat": "000001",
                 "used_percent": 100.0,
                 "reset_at": "2026-09-01T11:44:00+00:00",
                 "probed_at": "2026-08-27T18:00:00+00:00",
@@ -1785,7 +1918,7 @@ def test_fresh_exhaustion_probe_outranks_stale_healthy_record(
             {
                 "dispatch_id": "stale-ok",
                 "agent": "codex",
-                "effective_account": "25ca6b",
+                "effective_account": "000001",
                 "state": "complete",
                 "ended_at": "2026-08-26T00:48:00+00:00",
             }
@@ -1811,7 +1944,7 @@ def test_fresh_dispatch_exhaustion_outranks_stale_healthy_probe(
         tmp_path,
         [
             {
-                "seat": "25ca6b",
+                "seat": "000001",
                 "used_percent": 8.0,
                 "reset_at": None,
                 "probed_at": "2026-08-27T12:00:00+00:00",
@@ -1827,7 +1960,7 @@ def test_fresh_dispatch_exhaustion_outranks_stale_healthy_probe(
             {
                 "dispatch_id": "fresh-wall",
                 "agent": "codex",
-                "effective_account": "25ca6b",
+                "effective_account": "000001",
                 "state": "quota_exhausted",
                 "limit_kind": "exhausted",
                 "reset_at": "2026-09-01T11:44:00+00:00",
@@ -1843,7 +1976,7 @@ def test_fresh_dispatch_exhaustion_outranks_stale_healthy_probe(
     assert seat["evidence"]["verdict"] == "exhausted"
     assert seat["evidence"]["winner"] == "dispatch"
     assert "winner: dispatch → exhausted" in rendered
-    seat_line = next(line for line in rendered.splitlines() if "25ca6b" in line)
+    seat_line = next(line for line in rendered.splitlines() if "000001" in line)
     assert "exhausted  ⛔wall" in seat_line
     assert "8%" not in seat_line
 

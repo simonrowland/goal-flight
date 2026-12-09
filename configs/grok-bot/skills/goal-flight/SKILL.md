@@ -1,6 +1,6 @@
 ---
 name: goal-flight
-version: 1.7.6
+version: 1.7.7
 description: "Use when the user invokes /goal-flight or asks for long-running grok-bot Goal Flight orchestration: plan, dispatch, review, recover, or resume from file-backed state."
 disable-model-invocation: true
 ---
@@ -217,12 +217,14 @@ equivalent).
 Compose every judgment-bearing grok-executor Task prompt in this order:
 
 1. **Open** with `protocols/subagent-preamble.md` verbatim. Fill only the
-   two slots: repository path and north star. The repository path is the
-   Mac checkout, e.g. `/Users/simonrowland/Repos/<project>`.
+   two slots: repository path and north star. Resolve the user's home on the
+   registered computer and use its absolute `Repos/<project>` checkout path
+   (shell commands may use `$HOME/Repos/<project>`).
 2. **Grok-bot-only pin** (the only new clause), immediately after the
    preamble: executors default to the Grok Bot computer, **not** the
    user's Mac. Name `machineId` / "the user's registered computer" and
-   absolute paths under `/Users/simonrowland/Repos/...`. Every Read and
+   absolute paths under the user's `$HOME/Repos/...`. Resolve `$HOME` on that
+   computer before passing paths to tools that require an absolute path. Every Read and
    Shell in this Task — including the preamble's AGENTS.md /
    ORIENTATION.md reads — uses `machineId`. Do not clone the repo onto
    the box.

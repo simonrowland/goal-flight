@@ -356,16 +356,19 @@ Claude when it is the right tool or the Claude budget is abundant.
 - **One-shot, or controller-driven recursion** (the orchestrator re-invokes it
   each iteration) local Claude work -> a **host subagent**: it cannot self-`/loop`
   (the orchestrator drives the iterations), but its transcript is readable.
-- **Remote** Claude work -> **`claude-acp` on a non-sandboxed host**: a full
-  remote Claude session over ACP that **supports loop**. It needs a free pty on
-  the node plus a headless subscription credential: run `claude setup-token` on
-  the node and export it there as `CLAUDE_CODE_OAUTH_TOKEN` (e.g. `~/.zshenv`) so
-  non-interactive ssh and the ferried detached worker both see it (`claude auth
-  status` -> `oauth_token`/`firstParty`). Full recipe: `docs/fleet.md` "Remote
-  Claude worker (claude-acp) end-to-end". The local / sandboxed
-  `claude-acp` shim is unsupported — no pty under the host sandbox, and the macOS
-  Keychain credential is unreachable over a non-interactive ssh — and is
-  intentionally not used; the two local surfaces above cover local Claude work.
+- **Remote** Claude work -> `claude-acp` on a non-sandboxed host is disabled by
+  owner policy. An export in a shell startup file reaches every non-interactive
+  SSH shell, so any `set` or `env` there prints the credential. If a node's
+  `~/.zshenv` has the export line from the old recipe, delete it and revoke that
+  token because it may already be in logs. `~/.zprofile` and `~/.zshrc` are not
+  sourced for `ssh host cmd`, so moving the line there is not a fix for workers;
+  delete it. Re-enabling remote Claude workers needs a launcher that reads the
+  secret from a mode `0600` file at spawn time and applies it only to the
+  `claude` exec's environment, never exporting it into the worker shell; that
+  launcher is not built in this change. The local / sandboxed `claude-acp` shim
+  remains unsupported — no pty under the host sandbox, and the macOS Keychain
+  credential is unreachable over a non-interactive SSH — so the two local
+  surfaces above cover local Claude work.
 
 These Claude surfaces take no capacity lease and leave no dispatch-ledger entry,
 and they run on the orchestrator's own provider, so do not route heavy code
@@ -830,6 +833,23 @@ not an alias of the cursor lane. The handle was `kimi` before the moonshot
 rename — old ledgers and status files still carry `agent: "kimi"` and are
 read as the moonshot family; new dispatches under the retired handle fail the
 normal unknown-agent error.
+
+`--agent muse` runs Meta Muse Code CLI in headless JSONL mode. It reads the
+assembled prompt from a file, uses the leased worktree as `--workspace`, and
+passes explicit `--model` and `--reasoning-effort` values through. Muse's
+launch uses `--approval-mode never` so a tool approval cannot wait for a TTY,
+and `--trust-workspace` loads the seat's own repository rules for this run.
+Pass a catalog model id explicitly; the current Ember id is
+`muse-ember-1.0`. Model ids pass through unchanged, except ids ending in
+`-contributor` are refused. Every run passes `--contributor-mode off`, and the
+watcher checks `run.usage` after the run for contributor-model usage.
+Muse's native sandbox is disabled because its proxy-only network policy cannot
+reach Studio SSH or the linked worktree's Git metadata. Goal Flight wraps Muse
+in the generated macOS `runner:sandbox-exec` `workspace-write` profile; that is
+the enforcing boundary and it includes the seat's Git roots. Workers use the
+operator's Muse subscription login, while `META_API_KEY` is removed to prevent
+metered API billing. Headless resume uses the recorded session UUID only when
+the session log exists and its recorded workspace matches the resumed seat.
 
 ### Composer-class routing: prefer grok over cursor (operator steer 2026-06-11)
 

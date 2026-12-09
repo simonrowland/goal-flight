@@ -369,7 +369,7 @@ def test_machine_id_is_informational_but_worker_liveness_still_gates_reclaim(
     monkeypatch.setattr(cap, "_probe_pid_liveness", lambda pid: liveness[pid])
     monkeypatch.setattr(cap, "_pid_generation_matches", lambda _pid, _lease: True)
     machine_ids = {
-        "dead-old-host": "SimonMaookProM5:arm64",
+        "dead-old-host": "sample-workstation:arm64",
         "dead-short-host": "Mac:arm64",
         "dead-arbitrary-host": "another-machine:arm64",
         "live-worker": "different-machine:arm64",
@@ -389,7 +389,7 @@ def test_machine_id_is_informational_but_worker_liveness_still_gates_reclaim(
         for (lease_id, machine_id), pid in zip(machine_ids.items(), liveness)
     }
     state = {
-        "machine_id": "Simon-MacBookPro-M5.local:arm64",
+        "machine_id": "sample-workstation.local:arm64",
         "leases": leases,
         "cooldowns": {},
     }

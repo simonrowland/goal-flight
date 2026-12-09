@@ -83,6 +83,8 @@ def _mirror_stale(meta: dict[str, Any], mirror_result: mirror.MirrorReadResult |
 def _classify_dispatch_row(
     meta: dict[str, Any],
     mirror_result: mirror.MirrorReadResult | None,
+    *,
+    pid_hint: status.PidHint | None = None,
 ) -> status.DispatchClassification:
     mirror_payload = mirror_result.payload if mirror_result and mirror_result.ok else None
     ssh_value = meta.get("ssh_reachable")
@@ -91,7 +93,7 @@ def _classify_dispatch_row(
         mirror=mirror_result,
         mirror_stale=_mirror_stale(meta, mirror_result),
         lease_active=bool(meta.get("lease_active", False)),
-        pid_hint=_pid_hint(meta, mirror_payload),
+        pid_hint=pid_hint if pid_hint is not None else _pid_hint(meta, mirror_payload),
     )
 
 
@@ -155,6 +157,7 @@ def build_fleet_status(
         include_history=not live_only,
     )
     rows_by_node: dict[str, list[dict[str, Any]]] = {node_id: [] for node_id in node_ids}
+    failed_pid_probe_nodes: set[str] = set()
 
     for dispatch_id, meta in sorted(dispatch_meta.items()):
         meta = dict(meta)
@@ -162,8 +165,81 @@ def build_fleet_status(
         node_id = str(meta.get("node_id") or (node_ids[0] if len(node_ids) == 1 else "unknown"))
 
         status_path = _dispatch_register_dir(fleet_dir) / dispatch_id / "status.json"
+        meta_path = _dispatch_register_dir(fleet_dir) / dispatch_id / "meta.json"
         mirror_result = mirror.read_status_mirror(status_path)
-        classification = _classify_dispatch_row(meta, mirror_result)
+        mirror_payload = mirror_result.payload if mirror_result and mirror_result.ok else None
+        pid_hint = _pid_hint(meta, mirror_payload)
+        remote_state = status.remote_state_from_mirror(mirror_result)
+        if status.is_terminal_state(remote_state):
+            # A launch-time hint (or worker_pid in the terminal mirror) is not
+            # evidence that the process still exists. Only this fresh probe
+            # can preserve the terminal-pid quarantine.
+            pid_hint = "unknown"
+            identity = meta.get("remote_pid_identity")
+            if (
+                node_id not in failed_pid_probe_nodes
+                and meta.get("ssh_reachable") is True
+                and isinstance(identity, dict)
+                and isinstance(identity.get("pid"), (int, str))
+                and str(identity.get("pid")).isdigit()
+                and isinstance(identity.get("lstart"), str)
+                and identity.get("lstart")
+            ):
+                import goalflight_fleet_watch as fleet_watch
+
+                node_entry = (fleet_doc.get("nodes") or {}).get(node_id)
+                if not isinstance(node_entry, dict):
+                    node_entry = None
+                transport = fleet_watch.SshFleetWatchTransport(fleet_dir=fleet_dir)
+                probe = transport.check_remote_identity(
+                    node_id=node_id,
+                    node_entry=node_entry,
+                    receipt={
+                        "remote_pid": int(identity["pid"]),
+                        "remote_lstart": identity["lstart"],
+                        "remote_identity": identity,
+                    },
+                    timeout_s=8.0,
+                )
+                if not probe.ok:
+                    failed_pid_probe_nodes.add(node_id)
+                if probe.ok:
+                    if probe.alive:
+                        pid_hint = "alive"
+                    elif (
+                        isinstance(probe.identity, dict)
+                        and not probe.identity.get("identity_probe_error")
+                        and str(probe.identity.get("pid")) == str(identity["pid"])
+                        and probe.identity.get("lstart") == identity.get("lstart")
+                        and not identity.get("start_token")
+                    ):
+                        # The remote helper reports a matching legacy PID+lstart
+                        # as indeterminate because lstart has second precision.
+                        # It is still the identity evidence available in older
+                        # fleet registrations and is sufficient for status.
+                        pid_hint = "alive"
+                    elif (
+                        isinstance(probe.identity, dict)
+                        and probe.identity.get("identity_probe_error")
+                    ):
+                        pid_hint = "unknown"
+                    elif (
+                        probe.identity is not None
+                        and identity.get("start_token")
+                        and not probe.identity.get("start_token")
+                    ):
+                        pid_hint = "unknown"
+                    else:
+                        pid_hint = "dead"
+                fleet_watch._mark_meta_identity(
+                    meta_path,
+                    pid_hint=pid_hint,
+                    identity_result=probe,
+                    meta=meta,
+                )
+                pid_hint = _pid_hint(meta, mirror_payload)
+
+        classification = _classify_dispatch_row(meta, mirror_result, pid_hint=pid_hint)
 
         row = {
             "node": node_id,
@@ -175,7 +251,7 @@ def build_fleet_status(
             # Internal fast-plane selectors; the shareable console projection
             # consumes but never publishes these raw authority fields.
             "lease_active": meta.get("lease_active") is True,
-            "pid_hint": _pid_hint(meta, mirror_result.payload if mirror_result and mirror_result.ok else None),
+            "pid_hint": pid_hint,
         }
         if live_only and not _live_fast_row(meta, row):
             continue

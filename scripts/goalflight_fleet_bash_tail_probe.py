@@ -73,7 +73,9 @@ def run_adapter_probe(
             repo_root=repo_root,
             script=script_rel,
         )
-        script_argv = fleet_ssh.build_ssh_command(host, script_remote, command_class="probe_script_exists")
+        script_argv = fleet_ssh.build_ssh_command(
+            host, script_remote, command_class="probe_script_exists", repo_root=repo_root
+        )
         script_run = fleet_ssh.run_ssh(script_argv, runner=runner, dry_run=dry_run)
         checks["script_exists"] = bool(script_run.get("ok"))
     except fleet_ssh.SshAllowlistError as exc:

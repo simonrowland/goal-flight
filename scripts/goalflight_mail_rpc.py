@@ -116,7 +116,7 @@ def parse_bind(raw: str, *, allow_public: bool) -> tuple[str, int]:
     if host in _PUBLIC_BIND_HOSTS and not allow_public:
         raise MailRpcError(
             f"refusing public bind {host}; set {ALLOW_PUBLIC_BIND_ENV}=1 to opt in. "
-            f"Bind a Tailscale or loopback address instead (default {DEFAULT_BIND})"
+            f"Bind a VPN or loopback address instead (default {DEFAULT_BIND})"
         )
     return host, port
 

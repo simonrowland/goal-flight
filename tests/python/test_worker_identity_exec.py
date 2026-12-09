@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import goalflight_acp_client  # noqa: E402
+import goalflight_compat  # noqa: E402
 import goalflight_dispatch  # noqa: E402
 import goalflight_fleet_launch_detached  # noqa: E402
 import goalflight_ledger  # noqa: E402
@@ -80,6 +81,87 @@ def test_same_second_reuse_is_decisive_with_fine_start_token() -> None:
     assert goalflight_ledger.compare_process_identities(PID, expected, current) == (
         False,
         "pid_reused_start_token",
+    )
+
+
+def test_probe_error_with_different_start_token_proves_pid_reuse() -> None:
+    expected = _identity()
+    current = _identity(
+        start_token="darwin:1780262928:123999",
+        identity_probe_error=True,
+    )
+
+    assert goalflight_ledger.compare_process_identities(PID, expected, current) == (
+        False,
+        "pid_reused_start_token",
+    )
+    assert goalflight_ledger.compare_fine_process_identities(PID, expected, current) == (
+        False,
+        "pid_reused_start_token",
+    )
+
+
+def test_probe_error_with_equal_start_token_stays_indeterminate() -> None:
+    expected = _identity()
+    current = _identity(identity_probe_error=True)
+
+    assert goalflight_ledger.compare_process_identities(PID, expected, current) == (
+        True,
+        "identity_indeterminate",
+    )
+
+
+def test_probe_error_without_start_token_stays_indeterminate() -> None:
+    expected = _identity()
+    current = _identity(start_token=None, identity_probe_error=True)
+
+    assert goalflight_ledger.compare_process_identities(PID, expected, current) == (
+        True,
+        "identity_indeterminate",
+    )
+
+
+def test_pid_liveness_probe_error_keeps_available_start_token(monkeypatch) -> None:
+    monkeypatch.setattr(goalflight_compat, "pid_liveness", lambda _pid: None)
+    monkeypatch.setattr(
+        goalflight_compat,
+        "process_start_identity",
+        lambda pid: {"pid": pid, "start_token": START_TOKEN},
+    )
+
+    identity = goalflight_ledger.process_identity(PID)
+    assert identity == {
+        "pid": PID,
+        "identity_available": False,
+        "identity_probe_error": True,
+        "identity_source": "pid_probe_error",
+        "start_token": START_TOKEN,
+    }
+
+
+def test_queue_claim_reused_cross_user_pid_is_dead(monkeypatch) -> None:
+    expected = _identity()
+    current = _identity(
+        start_token="darwin:1780262928:123999",
+        identity_available=False,
+        identity_probe_error=True,
+        identity_source="pid_probe_error",
+    )
+    monkeypatch.setattr(goalflight_ledger, "process_identity", lambda _pid: current)
+
+    assert goalflight_dispatch._queue_claim_identity_status(PID, expected) == (
+        "dead",
+        "pid_reused_start_token",
+    )
+
+
+def test_queue_claim_live_same_user_pid_is_not_dead(monkeypatch) -> None:
+    current = _identity(identity_available=True)
+    monkeypatch.setattr(goalflight_ledger, "process_identity", lambda _pid: current)
+
+    assert goalflight_dispatch._queue_claim_identity_status(PID, current) == (
+        "live",
+        "live",
     )
 
 
@@ -442,6 +524,35 @@ def test_process_identity_timeout_only_becomes_unknown_with_deadline(monkeypatch
         "identity_source": "ps_probe_timeout",
         "start_token": START_TOKEN,
     }
+
+
+def test_darwin_sysctl_start_time_proves_pid_reuse_after_bsd_info_denial(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(goalflight_compat.sys, "platform", "darwin")
+    monkeypatch.setattr(goalflight_compat, "pid_alive", lambda _pid: True)
+    monkeypatch.setattr(goalflight_compat.os, "kill", lambda _pid, _sig: None)
+    monkeypatch.setattr(goalflight_compat, "_darwin_process_bsd_info", lambda _pid: None)
+    monkeypatch.setattr(
+        goalflight_compat,
+        "_darwin_process_sysctl_info",
+        lambda pid: {"pid": pid, "start_tvsec": 200, "start_tvusec": 300},
+    )
+
+    assert goalflight_compat.process_identity_matches(PID, "darwin:100:200") is False
+
+    monkeypatch.setattr(
+        goalflight_compat, "_darwin_process_sysctl_info", lambda _pid: None
+    )
+    assert goalflight_compat.process_identity_matches(PID, "darwin:100:200") is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires a live Darwin host")
+def test_darwin_pid_one_start_identity_is_readable() -> None:
+    identity = goalflight_compat.process_start_identity(1)
+
+    assert identity is not None
+    assert identity["start_token"].startswith("darwin:")
 
 
 def test_controller_snapshot_uses_shared_fine_start_probe(monkeypatch) -> None:

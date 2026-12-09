@@ -120,11 +120,7 @@ def _applied_env(env: dict[str, str]):
 
 
 def _user_need_deliveries(env: dict[str, str], project: Path) -> list[dict]:
-    """Every journaled user_need row, including later-replaced ones.
-
-    Inbox coalesce is the wrong signal for this bug: replace_if already leaves
-    one carrier envelope while each new event_uuid still lands in delivery_events.
-    """
+    """Every journaled user_need row, including appended task-store snapshots."""
     import goalflight_journal as J
 
     with _applied_env(env):
@@ -294,7 +290,6 @@ def test_worker_task_nudges_use_the_dispatch_journal_outbox() -> None:
                 },
                 messages_dir=Path(env["GOALFLIGHT_MESSAGES_DIR"]),
                 source={"node": "local", "adapter": "task-store", "transport": "next-frontier"},
-                replace_if=lambda item: (item.get("payload") or {}).get("nudge_kind") == T.NEXT_NUDGE_KIND,
             )
             old_event_uuid = previous["envelope"]["id"]
 
@@ -331,19 +326,15 @@ def test_worker_task_nudges_use_the_dispatch_journal_outbox() -> None:
                 (str(project.resolve()),),
             )
             by_event = {str(row["event_uuid"]): row for row in rows}
-            assert_true("replacement withdraws prior task nudge", by_event[old_event_uuid]["withdrawn_at"] is not None)
+            assert_true("appended task nudge keeps prior assignment live", by_event[old_event_uuid]["withdrawn_at"] is None)
             assert_eq("the three task-store nudges are projected", len(rows), 4)
             assert_true(
-                "new task nudge projections are complete",
-                all(
-                    row["projected_at"] is not None
-                    for event_id, row in by_event.items()
-                    if event_id != old_event_uuid
-                ),
+                "all task nudge projections are complete",
+                all(row["projected_at"] is not None for row in by_event.values()),
             )
 
 
-def test_replaced_worker_task_nudge_is_projected_exactly_once() -> None:
+def test_appended_worker_task_nudges_are_projected_exactly_once() -> None:
     import goalflight_journal as J
     import goalflight_watch as W
 
@@ -401,8 +392,8 @@ def test_replaced_worker_task_nudge_is_projected_exactly_once() -> None:
             T._post_next_nudge(T.TaskStore(project).next_frontier(), project)
 
         live_nudges = _task_store_nudges(env, project, T.NEXT_NUDGE_KIND)
-        assert_eq("task store retains only the replacement nudge", len(live_nudges), 1)
-        replacement = live_nudges[0]
+        assert_eq("task store retains both appended snapshots", len(live_nudges), 2)
+        replacement = live_nudges[1]
         assert_true("replacement has a new event identity", replacement["id"] != old_nudge["id"])
         with _applied_env(env):
             assert_eq(
@@ -426,16 +417,15 @@ def test_replaced_worker_task_nudge_is_projected_exactly_once() -> None:
                 W.consume_worker_journal_outbox(old_outbox, old_worker, budget_s=2.0)
                 for _ in range(4)
             )
-            assert_eq("superseded outbox event is skipped", old_projection, 0)
+            assert_eq("older outbox event remains projectable", old_projection, 1)
             authority = J.Journal(project)
             rows = authority.read_all(
                 "SELECT event_uuid, projected_at FROM delivery_events "
                 "WHERE project_root = ? ORDER BY stream_seq",
                 (str(project.resolve()),),
             )
-            assert_eq("only one nudge delivery row exists", len(rows), 1)
-            assert_eq("the replacement is the projected event", rows[0]["event_uuid"], replacement["id"])
-            assert_true("replacement delivery is projected", rows[0]["projected_at"] is not None)
+            assert_eq("both nudge delivery rows remain", len(rows), 2)
+            assert_eq("both appended nudges are projected", sum(row["projected_at"] is not None for row in rows), 2)
 
 
 def test_resume_nudge_count_drift_same_top_is_one_journal_event() -> None:

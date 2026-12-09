@@ -195,8 +195,8 @@ for ctx_file in "$wrapper" "$host_doc"; do
     || fail "$ctx_file must pointer to rag/ORIENTATION.md when present"
   grep -q 'machineId' "$ctx_file" \
     || fail "$ctx_file must name machineId for grok-executor Mac targeting"
-  grep -q '/Users/simonrowland/Repos' "$ctx_file" \
-    || fail "$ctx_file must cite Mac absolute paths under /Users/simonrowland/Repos"
+  grep -q '\$HOME/Repos' "$ctx_file" \
+    || fail "$ctx_file must resolve Mac paths from the user's home"
   grep -q -- '--prompt-file' "$ctx_file" \
     || fail "$ctx_file must keep five-layer --prompt-file for CLI and paste it for executors"
   if grep -qi 'parallel package' "$ctx_file"; then
@@ -225,8 +225,8 @@ if pkg.get("default_computer") != "Grok Bot box":
     raise SystemExit("executors default to the Grok Bot box")
 if pkg.get("work_computer") != "user registered computer via machineId":
     raise SystemExit("executor work computer must be the user Mac via machineId")
-if not str(pkg.get("mac_path_prefix") or "").startswith("/Users/simonrowland/Repos"):
-    raise SystemExit("mac_path_prefix must be /Users/simonrowland/Repos/")
+if pkg.get("mac_path_prefix") != "$HOME/Repos/":
+    raise SystemExit("mac_path_prefix must resolve from $HOME/Repos/")
 if pkg.get("no_clone_onto_box") is not True:
     raise SystemExit("must forbid cloning onto the Grok Bot box")
 if pkg.get("no_parallel_package_format") is not True:
@@ -479,8 +479,8 @@ echo "test13 pass: grok-bot helper defaults, Mac install caveat, and dispatch st
 # Do not grow a parallel grok-bot pytest suite here.
 wrapper="$REPO_ROOT/configs/grok-bot/skills/goal-flight/SKILL.md"
 head_block="$(sed -n '1,8p' "$wrapper")"
-printf '%s\n' "$head_block" | grep -q 'version: 1.7.6' \
-  || fail "wrapper frontmatter must pin version 1.7.6 when VERSION is 1.7.6"
+printf '%s\n' "$head_block" | grep -q 'version: 1.7.7' \
+  || fail "wrapper frontmatter must pin version 1.7.7 when VERSION is 1.7.7"
 printf '%s\n' "$head_block" | grep -q '/goal-flight' \
   || fail "wrapper description must name /goal-flight"
 printf '%s\n' "$head_block" | grep -qi 'long-running grok-bot' \

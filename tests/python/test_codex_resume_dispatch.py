@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import errno
 import gzip
@@ -11,6 +12,9 @@ import multiprocessing as mp
 import os
 import queue
 import shutil
+import signal
+import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -28,6 +32,7 @@ import goalflight_dispatch as D  # noqa: E402
 import goalflight_journal as J  # noqa: E402
 import goalflight_ledger as L  # noqa: E402
 import goalflight_reap_dispatch_homes as R  # noqa: E402
+import goalflight_session_status as SS  # noqa: E402
 import goalflight_wake as wake  # noqa: E402
 import goalflight_watch as W  # noqa: E402
 import goalflight_worktree_pool as WP  # noqa: E402
@@ -50,6 +55,24 @@ def _isolated_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     home.mkdir()
     state = tmp_path / "state"
     monkeypatch.setenv("HOME", str(home))
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text(
+        "[user]\n"
+        "\tname = Goal Flight Test\n"
+        "\temail = goalflight-test@example.invalid\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+    for key in (
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(state))
     monkeypatch.setenv("GOALFLIGHT_DISPATCH_DIR", str(state / "dispatch"))
     monkeypatch.setenv("GOALFLIGHT_CODEX_STATE_DIR", str(state))
@@ -139,6 +162,7 @@ def _write_parent_record(
         "transport": "dispatch",
         "project_root": str(tmp_path),
         "worker_cwd": str(tmp_path),
+        "hostname": socket.gethostname(),
         "dispatch_argv": [
             "--agent",
             "codex",
@@ -314,6 +338,7 @@ def test_watcher_harvests_session_handle_into_status_and_ledger(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
     dispatch_id = "harvest-session"
     home = _dispatch_home(tmp_path, dispatch_id)
     _write_rollout(home)
@@ -352,6 +377,7 @@ def test_watcher_harvests_session_handle_into_status_and_ledger(
     )
 
     assert W.main() != 0
+    assert signal.getsignal(signal.SIGTERM) == previous_sigterm
     status = json.loads(status_path.read_text(encoding="utf-8"))
     ledger = json.loads(L.record_path(dispatch_id).read_text(encoding="utf-8"))
     assert status["codex_session_id"] == SESSION_ID
@@ -375,7 +401,7 @@ def test_handle_harvest_never_guesses_among_multiple_rollouts(
 def test_shared_home_harvest_uses_this_dispatch_banner_not_newest_rollout(
     tmp_path: Path,
 ) -> None:
-    home = _canonical_codex_home(tmp_path, "d78343")
+    home = _canonical_codex_home(tmp_path, "000003")
     wanted = _write_measured_rollout(
         home,
         CANONICAL_SESSION_ID,
@@ -392,7 +418,7 @@ def test_shared_home_harvest_uses_this_dispatch_banner_not_newest_rollout(
     tail.write_text(
         "OpenAI Codex v0.137.0\n"
         "--------\n"
-        "workdir: /Users/simonrowland/Repos/goal-flight\n"
+        "workdir: /Users/example-user/Repos/goal-flight\n"
         "model: gpt-5.5\n"
         "provider: openai\n"
         "approval: never\n"
@@ -417,7 +443,7 @@ def test_shared_home_harvest_uses_this_dispatch_banner_not_newest_rollout(
 
 
 def test_shared_home_harvest_reads_compressed_dispatch_tail(tmp_path: Path) -> None:
-    home = _canonical_codex_home(tmp_path, "d78343")
+    home = _canonical_codex_home(tmp_path, "000003")
     _write_measured_rollout(home, CANONICAL_SESSION_ID, "2026-09-11T08-17-54")
     tail = tmp_path / "compressed-dispatch.tail"
     with gzip.open(Path(str(tail) + ".gz"), "wb") as stream:
@@ -434,7 +460,7 @@ def test_canonical_home_launch_harvests_handle_and_validates_resume(
     tmp_path: Path,
 ) -> None:
     dispatch_id = "codex-12150-1789129071"
-    account = "d78343"
+    account = "000003"
     home = _canonical_codex_home(tmp_path, account)
     home.mkdir(parents=True)
     prompt = tmp_path / "brief-b359.md"
@@ -494,7 +520,7 @@ def test_canonical_home_launch_harvests_handle_and_validates_resume(
     tail.write_text(
         "OpenAI Codex v0.137.0\n"
         "--------\n"
-        "workdir: /Users/simonrowland/Repos/goal-flight\n"
+        "workdir: /Users/example-user/Repos/goal-flight\n"
         "model: gpt-5.5\n"
         "provider: openai\n"
         "approval: never\n"
@@ -526,6 +552,183 @@ def test_canonical_home_launch_harvests_handle_and_validates_resume(
     _, accepted_home, session_id, _ = D._validate_codex_resume_source(dispatch_id)
     assert accepted_home == home.resolve()
     assert session_id == CANONICAL_SESSION_ID
+
+
+def test_resume_after_startup_boot_orphan_uses_journal_seat_and_branch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "resume-reboot-repo"
+    repo.mkdir()
+    subprocess.run(
+        ["git", "init", "-b", "main"], cwd=repo, check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "goalflight-test@example.invalid"],
+        cwd=repo,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Goal Flight Test"],
+        cwd=repo,
+        check=True,
+    )
+    (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tracked.txt"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "base"], cwd=repo, check=True,
+        capture_output=True,
+    )
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("GOALFLIGHT_WORKTREES_PER_REPO", "1")
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "1")
+    git_config = tmp_path / "resume-reboot.gitconfig"
+    git_config.write_text(
+        "[user]\n\tname = Goal Flight Test\n\temail = goalflight-test@example.invalid\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(git_config))
+    parent_id = "journal-only-resume-parent"
+    account = "resume-reboot-seat"
+    home = _canonical_codex_home(tmp_path, account)
+    home.mkdir(parents=True)
+    prompt = tmp_path / "initial.md"
+    prompt.write_text("Start the resumable work.\n", encoding="utf-8")
+    tail = tmp_path / f"{parent_id}.tail"
+    status_path = tmp_path / f"{parent_id}.status.json"
+    spawn_calls, _leases = _stub_detached_runtime(monkeypatch)
+    monkeypatch.setattr(D, "_codex_seat_api", lambda: None)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(J, "utc_now", lambda: "2000-01-01T00:00:00Z")
+        assert D.main(
+            [
+                "--agent", "codex",
+                "--account", account,
+                "--unregistered-forced",
+                "--shape", "bash",
+                "--dispatch-id", parent_id,
+                "--worktree", "HEAD",
+                "--prompt-file", str(prompt),
+                "--tail", str(tail),
+                "--status-json", str(status_path),
+                "--launch-detached",
+            ]
+        ) == 0
+
+    source_record = L.read_record(parent_id)
+    assert source_record is not None
+    seat = Path(source_record["worktree_path"])
+    branch = source_record["worktree_branch"]
+    source_home = Path(source_record["codex_home"])
+    _write_rollout(source_home, SESSION_ID)
+    source_record.update(
+        codex_session_id=SESSION_ID,
+        engine_session_id=SESSION_ID,
+    )
+    L.write_record(source_record)
+    authority = J.Journal.open_reader(repo)
+    attempt = authority.read_all(
+        "SELECT attempt_id, worker_instance_json FROM dispatch_attempts "
+        "WHERE dispatch_id = ?",
+        (parent_id,),
+    )[0]
+    worker = json.loads(attempt["worker_instance_json"])
+    resume_metadata = worker["resume_metadata"]
+    assert resume_metadata["read_only"] is False
+    assert isinstance(resume_metadata["os_sandbox"], dict)
+    assert resume_metadata["dispatch_argv"] == source_record["dispatch_argv"]
+    worker.update(pid=2147483647, start_token="dead-after-reboot")
+    worker.pop("machine_id", None)
+    with sqlite3.connect(J.resolve_journal_path(repo)) as connection:
+        connection.execute(
+            "UPDATE dispatch_attempts SET state_updated_at = ?, "
+            "worker_instance_json = ? WHERE attempt_id = ?",
+            (
+                "2000-01-01T00:00:00Z",
+                json.dumps(worker),
+                attempt["attempt_id"],
+            ),
+        )
+    L.record_path(parent_id).unlink()
+    Path(source_record["status_path"]).unlink(missing_ok=True)
+    monkeypatch.setattr(
+        J.goalflight_compat, "_current_boot_time", lambda: time.time() + 120
+    )
+    monkeypatch.setattr(
+        J.goalflight_compat,
+        "process_identity_matches",
+        lambda _pid, _token: False,
+    )
+    monkeypatch.setattr(
+        D.goalflight_worktree_pool,
+        "boot_orphaned_lock_identities",
+        lambda _root: {},
+    )
+    monkeypatch.setattr(SS, "_controller_project_root_refusal", lambda _root: None)
+    monkeypatch.setattr(SS, "resolve_controller_label", lambda *_a, **_kw: "resume-test")
+    monkeypatch.setattr(
+        SS,
+        "_resolve_optional_incarnation",
+        lambda *_a, **_kw: (
+            {"pid": os.getpid(), "process_identity": {"pid": os.getpid(), "start_token": "controller"}},
+            None,
+        ),
+    )
+    monkeypatch.setattr(SS, "_live_incumbent_label_for_principal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        SS,
+        "claim_session",
+        lambda *_a, **_kw: {"label": "resume-test", "pid": os.getpid(), "id": "startup-session"},
+    )
+    monkeypatch.setattr(SS, "live_session", lambda *_a, **_kw: {"id": "startup-session"})
+    monkeypatch.setattr(SS, "_listener_depth_after_claim", lambda *_a, **_kw: None)
+
+    startup = SS.claim_controller_startup(
+        repo, pid=os.getpid(), label="resume-test", hold_lock=True
+    )
+
+    assert startup["claimed"] is True
+    row = authority.read_all(
+        "SELECT lifecycle_state, terminal_state FROM dispatch_attempts "
+        "WHERE dispatch_id = ?",
+        (parent_id,),
+    )[0]
+    assert row["lifecycle_state"] == J.ATTEMPT_TERMINAL
+    assert row["terminal_state"] == "boot_orphaned"
+
+    resume_prompt = tmp_path / "resume.md"
+    resume_prompt.write_text("Continue the same work.\n", encoding="utf-8")
+    monkeypatch.setattr(D, "_default_dispatch_id", lambda _agent: "codex-resume-child")
+    spawn_count_before_resume = len(spawn_calls)
+    assert D.main(
+        [
+            "resume", parent_id,
+            "--prompt-file", str(resume_prompt),
+            "--unregistered-forced",
+        ]
+    ) == 0
+
+    child = L.read_record("codex-resume-child")
+    assert child is not None
+    assert child["worktree_path"] == str(seat)
+    assert child["worktree_branch"] == branch
+    assert child["read_only"] is resume_metadata["read_only"]
+    assert child["os_sandbox"] == resume_metadata["os_sandbox"]
+    assert subprocess.run(
+        ["git", "-C", str(seat), "rev-parse", "--abbrev-ref", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip() == branch
+    resumed_worker = [
+        call for call in spawn_calls[spawn_count_before_resume:]
+        if call["label"] == "worker"
+    ]
+    assert len(resumed_worker) == 1
+    assert "resume" in resumed_worker[0]["argv"]
+    assert SESSION_ID in resumed_worker[0]["argv"]
 
 
 def test_registration_check_precedes_worktree_admission(
@@ -562,14 +765,14 @@ def test_registration_check_precedes_worktree_admission(
             "--launch-detached",
         ]
     ) == 0
-    assert events == ["registration", "worktree"]
+    assert events == ["registration", "registration", "worktree"]
 
 
 def test_canonical_resume_home_is_exactly_bound_to_recorded_account(
     tmp_path: Path,
 ) -> None:
     dispatch_id = "codex-48933-1789132000"
-    account = "4c9435"
+    account = "000004"
     home = _canonical_codex_home(tmp_path, account)
     _write_measured_rollout(
         home,
@@ -590,9 +793,9 @@ def test_canonical_resume_home_is_exactly_bound_to_recorded_account(
     assert session_id == OTHER_CANONICAL_SESSION_ID
 
     rejected_homes = [
-        _canonical_codex_home(tmp_path, "d78343"),
+        _canonical_codex_home(tmp_path, "000003"),
         tmp_path / "arbitrary" / "codex",
-        home / ".." / "d78343" / "codex",
+        home / ".." / "000003" / "codex",
     ]
     for rejected in rejected_homes:
         record["codex_home"] = str(rejected)
@@ -607,7 +810,7 @@ def test_canonical_home_resume_uses_shared_source_without_rebuilding_it(
 ) -> None:
     parent_id = "codex-48933-1789132000"
     child_id = "canonical-home-resume-child"
-    account = "4c9435"
+    account = "000004"
     home = _canonical_codex_home(tmp_path, account)
     _write_measured_rollout(
         home,
@@ -954,16 +1157,16 @@ def test_cross_account_resume_copies_rollout_out_of_canonical_home(
     A canonical account home is shared state -- that account's login and every
     session it has run -- so the resume must COPY the one rollout into a fresh
     home for the new account and leave the source byte-identical. Real case:
-    codex-31568-1790103580 walled on d78343 after 21 commits and its resume on
-    cf9f50 was refused outright.
+    codex-31568-1790103580 walled on 000003 after 21 commits and its resume on
+    000002 was refused outright.
     """
     parent_id = "codex-31568-1790103580"
     child_id = "cross-account-canonical-child"
     source, rollout = _write_canonical_parent(
-        tmp_path, parent_id=parent_id, account="d78343"
+        tmp_path, parent_id=parent_id, account="000003"
     )
     assert rollout is not None
-    target_account_home = _configure_account(tmp_path, "cf9f50")
+    target_account_home = _configure_account(tmp_path, "000002")
     target_account_before = _tree_snapshot(target_account_home)
     before = _tree_snapshot(source)
     prompt = tmp_path / "resume.md"
@@ -989,13 +1192,13 @@ def test_cross_account_resume_copies_rollout_out_of_canonical_home(
             home=source,
             prompt=prompt,
             session_id=OTHER_CANONICAL_SESSION_ID,
-            account="cf9f50",
+            account="000002",
         )
     )
 
     assert rc == 0
-    # The new account's home was built for THIS dispatch, pinned to cf9f50.
-    assert resolve_calls == [("cf9f50", child_id)]
+    # The new account's home was built for THIS dispatch, pinned to 000002.
+    assert resolve_calls == [("000002", child_id)]
     # The source account's canonical home is untouched, bytes and modes alike.
     assert _tree_snapshot(source) == before
     worker = next(call for call in spawn_calls if call["label"] == "worker")
@@ -1007,7 +1210,7 @@ def test_cross_account_resume_copies_rollout_out_of_canonical_home(
     assert S.rollout_path(target, CANONICAL_SESSION_ID) is None
     child = json.loads(L.record_path(child_id).read_text(encoding="utf-8"))
     assert child["codex_home"] == str(target)
-    assert child["effective_account"] == "cf9f50"
+    assert child["effective_account"] == "000002"
     assert child["codex_session_id"] == OTHER_CANONICAL_SESSION_ID
     # The child owns its new home, so the resumed dispatch is itself resumable.
     assert child["codex_home_owner_dispatch_id"] == child_id
@@ -1219,7 +1422,7 @@ def test_same_account_canonical_resume_is_unchanged(
     parent_id = "codex-48933-1789132000"
     child_id = "same-account-canonical-child"
     source, _rollout = _write_canonical_parent(
-        tmp_path, parent_id=parent_id, account="4c9435"
+        tmp_path, parent_id=parent_id, account="000004"
     )
     before = _tree_snapshot(source)
     prompt = tmp_path / "resume.md"
@@ -1238,7 +1441,7 @@ def test_same_account_canonical_resume_is_unchanged(
             home=source,
             prompt=prompt,
             session_id=OTHER_CANONICAL_SESSION_ID,
-            account="4c9435",
+            account="000004",
         )
     )
 
@@ -1247,7 +1450,7 @@ def test_same_account_canonical_resume_is_unchanged(
     assert worker["env"]["CODEX_HOME"] == str(source)
     child = json.loads(L.record_path(child_id).read_text(encoding="utf-8"))
     assert child["codex_home"] == str(source)
-    assert child["effective_account"] == "4c9435"
+    assert child["effective_account"] == "000004"
     assert child["codex_home_owner_dispatch_id"] == parent_id
     assert _tree_snapshot(source) == before
     assert not _dispatch_home(tmp_path, child_id).exists()
@@ -1274,7 +1477,7 @@ def test_resume_command_unpinned_canonical_home_uses_effective_account(
         dispatch_id: str,
     ) -> tuple[str, str]:
         resolve_calls.append((explicit_account, dispatch_id))
-        target.mkdir(parents=True, exist_ok=True)
+        target.mkdir(parents=True, exist_ok=True, mode=0o700)
         (target / "auth.json").write_text("healthy-seat-login", encoding="utf-8")
         return str(target), "healthy-seat"
 
@@ -1313,6 +1516,123 @@ def test_resume_command_unpinned_canonical_home_uses_effective_account(
     assert S.rollout_path(source, OTHER_CANONICAL_SESSION_ID) == rollout
 
 
+def test_sigterm_during_codex_snapshot_retry_exits_after_inline_watcher(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    dispatch_id = "sigterm-snapshot-retry"
+    home = _dispatch_home(tmp_path, dispatch_id)
+    _write_rollout(home)
+    _write_parent_record(
+        tmp_path,
+        dispatch_id=dispatch_id,
+        session_id=None,
+        home=home,
+    )
+    tail = tmp_path / "worker.tail"
+    tail.write_text("", encoding="utf-8")
+    status_path = tmp_path / "worker.status.json"
+    watcher_argv = [
+        "goalflight_watch.py",
+        "--pid",
+        "99999999",
+        "--tail",
+        str(tail),
+        "--status-json",
+        str(status_path),
+        "--dispatch-id",
+        dispatch_id,
+        "--agent",
+        "codex",
+        "--codex-dispatch-home-resolved",
+        "--codex-dispatch-home",
+        str(home),
+        "--codex-home-owner-dispatch-id",
+        dispatch_id,
+        "--poll-secs",
+        "0.01",
+    ]
+    ready_path = tmp_path / "resolver-entered"
+    child_script = """
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+watcher_argv = json.loads(sys.argv[2])
+ready_path = Path(sys.argv[3])
+sys.argv = watcher_argv
+import goalflight_dispatch as D
+import goalflight_watch as W
+from types import SimpleNamespace
+
+W.main()
+def resolve_seat(_project_root, _account, _dispatch_id):
+    ready_path.write_text("ready", encoding="utf-8")
+    time.sleep(30)
+    raise ValueError("simulated snapshot failure")
+
+D._codex_seat_api = lambda: SimpleNamespace(resolve_codex_seat=resolve_seat)
+D.select_codex_account = lambda **_kwargs: ("slow-seat", [])
+D._resolve_codex_home_snapshot(Path.cwd(), None, "sigterm-snapshot-retry")
+"""
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            child_script,
+            str(ROOT / "scripts"),
+            json.dumps(watcher_argv),
+            str(ready_path),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not ready_path.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready_path.exists(), "snapshot retry did not start"
+        child.send_signal(signal.SIGTERM)
+        try:
+            returncode = child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            returncode = child.wait(timeout=2)
+        assert returncode == -signal.SIGTERM
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2)
+
+
+def test_unpinned_snapshot_stops_when_selector_repeats_failed_account(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    selections: list[set[str]] = []
+
+    def select(*, exclude_accounts=None, **_kwargs):
+        selections.append(set(exclude_accounts or set()))
+        return "broken-seat", []
+
+    def resolve_seat(_project_root, _account, _dispatch_id):
+        raise ValueError("simulated snapshot failure")
+
+    monkeypatch.setattr(D, "select_codex_account", select)
+    monkeypatch.setattr(
+        D,
+        "_codex_seat_api",
+        lambda: SimpleNamespace(resolve_codex_seat=resolve_seat),
+    )
+
+    with pytest.raises(D.DispatchUsageError, match="no other eligible account"):
+        D._resolve_codex_home_snapshot(tmp_path, None, "repeated-selector")
+
+    assert selections == [set(), {"broken-seat"}]
+
+
 def test_cross_account_canonical_resume_without_rollout_fails_loudly(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1322,9 +1642,9 @@ def test_cross_account_canonical_resume_without_rollout_fails_loudly(
     parent_id = "codex-31568-1790103580"
     child_id = "cross-account-no-rollout-child"
     source, _rollout = _write_canonical_parent(
-        tmp_path, parent_id=parent_id, account="d78343", with_rollout=False
+        tmp_path, parent_id=parent_id, account="000003", with_rollout=False
     )
-    _configure_account(tmp_path, "cf9f50")
+    _configure_account(tmp_path, "000002")
     before = _tree_snapshot(source)
     prompt = tmp_path / "resume.md"
     prompt.write_text("Continue this exact session.\n", encoding="utf-8")
@@ -1345,7 +1665,7 @@ def test_cross_account_canonical_resume_without_rollout_fails_loudly(
             home=source,
             prompt=prompt,
             session_id=OTHER_CANONICAL_SESSION_ID,
-            account="cf9f50",
+            account="000002",
         )
     )
 
@@ -1381,6 +1701,7 @@ def test_resume_explicit_host_account_uses_the_normal_codex_resolver(
     def resolve_seat(_project_root: str, account: str | None, dispatch_id: str):
         calls.append((account, dispatch_id))
         assert dispatch_id == child_id
+        target.mkdir(parents=True, exist_ok=True, mode=0o700)
         return str(target), "host-login"
 
     monkeypatch.setattr(
@@ -1492,10 +1813,298 @@ def test_resume_command_reuses_one_effective_account_preflight(
     assert S.rollout_path(target, SESSION_ID) is not None
 
 
-def test_sweep_between_resume_validation_and_publication_refuses_cleanly(
+def test_grok_resume_rechecks_final_credential_owner_before_spawn(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+) -> None:
+    parent_id = "grok-restricted-parent"
+    child_id = "grok-restricted-child"
+    home = Path(os.environ["HOME"])
+    restricted_home = home / ".goal-flight" / "accounts" / "restricted" / "grok"
+    credential_dir = restricted_home / ".grok"
+    credential_dir.mkdir(parents=True)
+    (credential_dir / "auth.json").write_text("{}\n", encoding="utf-8")
+    (credential_dir / "config.toml").write_text(
+        '[cli]\n\n[ui]\npermission_mode = "always-approve"\n',
+        encoding="utf-8",
+    )
+    private = tmp_path / "private-project"
+    private.mkdir()
+    subprocess.run(["git", "init", "-q", str(private)], check=True)
+    subprocess.run(["git", "-C", str(private), "config", "user.name", "Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(private), "config", "user.email", "test@example.com"],
+        check=True,
+    )
+    prompt = tmp_path / "grok-resume.md"
+    prompt.write_text("Continue using the final credential owner.\n", encoding="utf-8")
+    approved = tmp_path / "approved"
+    approved.mkdir()
+    subprocess.run(["git", "init", "-q", str(approved)], check=True)
+    monkeypatch.setattr(
+        D.goalflight_agent_limits,
+        "LOCAL_OVERRIDES",
+        {"account_project_allowlist": {"grok": {"restricted": [str(approved)]}}},
+    )
+    monkeypatch.setattr(D.goalflight_agent_limits, "LOCAL_OVERRIDES_LOAD_ERROR", None)
+    monkeypatch.setattr(
+        D.goalflight_agent_limits,
+        "ACCOUNT_PROJECT_ALLOWLIST_LOAD_ERROR",
+        None,
+        raising=False,
+    )
+    spawn_calls, _leases = _stub_detached_runtime(monkeypatch)
+    parent_record = {
+        "schema": L.SCHEMA,
+        "dispatch_id": parent_id,
+        "agent": "grok-code",
+        "engine": "grok",
+        "shape": "bash",
+        "account": "public",
+        "effective_account": "public",
+        "engine_session_id": SESSION_ID,
+        "worker_cwd": str(private),
+        "project_root": str(private),
+        "state": "blocked",
+        "terminal_state": "blocked",
+        "started_at": L.utc_now(),
+        "status_path": str(tmp_path / f"{parent_id}.status.json"),
+    }
+    L.write_record(parent_record)
+    session_dir = tmp_path / "source-session"
+    session_dir.mkdir()
+    monkeypatch.setattr(D, "_seat_session_dir", lambda *_args, **_kwargs: session_dir)
+    monkeypatch.setattr(D, "_revalidate_resume_claim", lambda **_kwargs: None)
+    args = D._build_launch_parser().parse_args(
+        [
+            "--agent", "grok-code",
+            "--shape", "bash",
+            "--dispatch-id", child_id,
+            "--parent-dispatch-id", parent_id,
+            "--engine-session-id", SESSION_ID,
+            "--cwd", str(private),
+            "--in-place",
+            "--worktree", "off",
+            "--prompt-file", str(prompt),
+            "--tail", str(tmp_path / f"{child_id}.tail"),
+            "--status-json", str(tmp_path / f"{child_id}.status.json"),
+            "--account", "public",
+            "--unregistered-forced",
+        ]
+    )
+    args.task_ids = []
+    args.project_root = str(private)
+    args._original_argv = []
+    args._capacity_account = "public"
+    resume_plan = {
+        "args": args,
+        "account_env": {
+            "HOME": str(restricted_home),
+            "GROK_HOME": str(credential_dir),
+        },
+        "capacity_account": "public",
+        "dispatch_id": child_id,
+        "source": {
+            "engine": "grok",
+            "agent": "grok-code",
+            "shape": "bash",
+            "session_id": SESSION_ID,
+            "record": {
+                "dispatch_id": parent_id,
+                "agent": "grok-code",
+                "engine": "grok",
+                "shape": "bash",
+                "account": "public",
+                "effective_account": "public",
+                "worker_cwd": str(private),
+                "project_root": str(private),
+            },
+        },
+    }
+
+    rc = D.main(["--agent", "grok-code", "--prompt-file", str(prompt)], resume_plan=resume_plan)
+
+    assert rc == 64
+    error = capsys.readouterr().err
+    assert "restricted to an allowlist" in error, error
+    assert spawn_calls == []
+
+
+def test_dispatch_grok_allowlist_uses_the_worker_cwd_not_declared_project_root(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    child_id = "grok-worker-cwd-allowlist-refusal"
+    home = Path(os.environ["HOME"])
+    grok_home = home / ".goal-flight" / "accounts" / "restricted" / "grok"
+    grok_credentials = grok_home / ".grok"
+    grok_credentials.mkdir(parents=True)
+    (grok_credentials / "auth.json").write_text("{}\n", encoding="utf-8")
+    (grok_credentials / "config.toml").write_text(
+        '[cli]\n\n[ui]\npermission_mode = "always-approve"\n',
+        encoding="utf-8",
+    )
+    approved = tmp_path / "approved"
+    private = tmp_path / "private"
+    approved.mkdir()
+    private.mkdir()
+    subprocess.run(["git", "init", "-q", str(approved)], check=True)
+    subprocess.run(["git", "init", "-q", str(private)], check=True)
+    prompt = tmp_path / "worker-cwd.md"
+    prompt.write_text("Run with the actual worker cwd.\n", encoding="utf-8")
+    monkeypatch.setattr(
+        D.goalflight_agent_limits,
+        "LOCAL_OVERRIDES",
+        {"account_project_allowlist": {"grok": {"restricted": [str(approved)]}}},
+    )
+    monkeypatch.setattr(D.goalflight_agent_limits, "LOCAL_OVERRIDES_LOAD_ERROR", None)
+    monkeypatch.setattr(
+        D.goalflight_capacity,
+        "ACCOUNT_CAPS",
+        {"grok": {"restricted": 10, "default": 50}},
+    )
+    build_parser = D._build_launch_parser
+
+    def parser_with_declared_project_root():
+        parser = build_parser()
+        parser.set_defaults(project_root=str(approved))
+        return parser
+
+    monkeypatch.setattr(D, "_build_launch_parser", parser_with_declared_project_root)
+    monkeypatch.chdir(private)
+    spawn_calls, _leases = _stub_detached_runtime(monkeypatch)
+
+    rc = D.main(
+        [
+            "--agent", "grok-code",
+            "--shape", "bash",
+            "--dispatch-id", child_id,
+            "--worktree", "off",
+            "--prompt-file", str(prompt),
+            "--tail", str(tmp_path / f"{child_id}.tail"),
+            "--status-json", str(tmp_path / f"{child_id}.status.json"),
+            "--account", "restricted",
+            "--launch-detached",
+            "--unregistered-forced",
+        ]
+    )
+
+    assert rc == 64
+    assert "restricted to an allowlist" in capsys.readouterr().err
+    assert spawn_calls == []
+
+
+@pytest.mark.parametrize("account", ["gmail", "./gmail", "gmail/", "GMAIL"])
+@pytest.mark.parametrize("restriction", ["account_cap", "project_allowlist"])
+def test_dispatch_launch_uses_grok_account_identity_for_cap_and_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    account: str,
+    restriction: str,
+) -> None:
+    child_id = f"account-alias-{restriction}-{account.replace('/', 'slash')}"
+    home = Path(os.environ["HOME"])
+    grok_home = home / ".goal-flight" / "accounts" / "gmail" / "grok"
+    auth = grok_home / ".grok" / "auth.json"
+    auth.parent.mkdir(parents=True, exist_ok=True)
+    auth.write_text("{}\n", encoding="utf-8")
+    (auth.parent / "config.toml").write_text(
+        '[ui]\npermission_mode = "always-approve"\n', encoding="utf-8"
+    )
+    accounts = home / ".goal-flight" / "accounts"
+    if account == "GMAIL" and not (accounts / "GMAIL").exists():
+        (accounts / "GMAIL").symlink_to(accounts / "gmail", target_is_directory=True)
+    project = tmp_path / "project"
+    project.mkdir()
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    prompt = tmp_path / f"{child_id}.md"
+    prompt.write_text("Run on the configured account.\n", encoding="utf-8")
+    monkeypatch.setattr(
+        D.goalflight_capacity,
+        "ACCOUNT_CAPS",
+        {"grok": {"gmail": 0 if restriction == "account_cap" else 10, "default": 50}},
+    )
+    expected = "cap=0"
+    if restriction == "project_allowlist":
+        monkeypatch.setattr(
+            D.goalflight_agent_limits,
+            "LOCAL_OVERRIDES",
+            {"account_project_allowlist": {"grok": {"gmail": [str(project)]}}},
+        )
+        expected = "restricted to an allowlist"
+    else:
+        monkeypatch.setattr(D.goalflight_agent_limits, "LOCAL_OVERRIDES", {})
+    monkeypatch.setattr(D.goalflight_agent_limits, "LOCAL_OVERRIDES_LOAD_ERROR", None)
+    spawn_calls, _leases = _stub_detached_runtime(monkeypatch)
+
+    rc = D.main(
+        [
+            "--agent", "grok-code",
+            "--shape", "bash",
+            "--dispatch-id", child_id,
+            "--cwd", str(project),
+            "--in-place",
+            "--prompt-file", str(prompt),
+            "--tail", str(tmp_path / f"{child_id}.tail"),
+            "--status-json", str(tmp_path / f"{child_id}.status.json"),
+            "--account", account,
+            "--launch-detached",
+            "--unregistered-forced",
+        ]
+    )
+
+    if restriction == "account_cap":
+        assert rc == 64
+        assert expected in capsys.readouterr().err
+        assert spawn_calls == []
+    else:
+        assert rc == 0
+        capsys.readouterr()
+        assert any(call["label"] == "worker" for call in spawn_calls)
+
+
+def test_reconstructed_codex_resume_checks_home_under_publication_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    parent_id = "reconstructed-resume-parent"
+    home = tmp_path / "reaped-home"
+    record = {
+        "dispatch_id": parent_id,
+        "engine": "codex",
+        "codex_session_id": SESSION_ID,
+        "codex_home": str(home),
+    }
+    monkeypatch.setattr(D, "_find_dispatch_record", lambda _dispatch_id: record)
+    lock_calls = []
+
+    @contextlib.contextmanager
+    def resume_lock(locked_home, session_id):
+        lock_calls.append((locked_home, session_id))
+        yield
+
+    monkeypatch.setattr(D, "_codex_resume_lock", resume_lock)
+    args = SimpleNamespace(
+        parent_dispatch_id=parent_id,
+        dispatch_id="reconstructed-child",
+        engine="codex",
+        resume_reconstruction=True,
+        codex_resume_home=str(home),
+        codex_session_id=SESSION_ID,
+    )
+
+    with pytest.raises(D.DispatchUsageError, match="resume home was reaped"):
+        with D._resume_publication_lock(args):
+            pytest.fail("publication yielded for a missing Codex home")
+
+    assert lock_calls == [(home, SESSION_ID)]
+
+
+def test_sweep_report_only_home_allows_resume_publication(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     parent_id = "sweep-resume-race-parent"
     child_id = "sweep-resume-race-child"
@@ -1517,12 +2126,13 @@ def test_sweep_between_resume_validation_and_publication_refuses_cleanly(
     monkeypatch.setattr(
         R,
         "_legacy_scratch_process_snapshot",
-        lambda paths, *, deadline=None: {
+        lambda paths, *, deadline=None, census_diagnostics=None: {
             os.path.abspath(path): (True, "test-clear") for path in paths
         },
     )
+    monkeypatch.setattr(R, "_scratch_process_group_alive", lambda *_args, **_kwargs: False)
 
-    def stamp_controller(args, _project_root):
+    def stamp_controller(args, _project_root, *, allow_claim=True):
         args.controller_label = "home-owner-refusal-controller"
         args.controller_session_id = "home-owner-refusal-session"
         args._controller_beacon_pid = os.getpid()
@@ -1566,7 +2176,8 @@ def test_sweep_between_resume_validation_and_publication_refuses_cleanly(
         assert process.exitcode == 0
         reports.close()
         reports.join_thread()
-        assert report["deleted_count"] >= 1
+        # Round 10 keeps whole-home deletion report-only during the resume race.
+        assert report["deleted_count"] == 0
 
     monkeypatch.setattr(D, "_CODEX_RESUME_CLAIM_VALIDATED_HOOK", sweep_validated_source)
 
@@ -1574,10 +2185,8 @@ def test_sweep_between_resume_validation_and_publication_refuses_cleanly(
         [parent_id, "--prompt-file", str(prompt), "--unregistered-forced"]
     )
 
-    assert result == 64
-    assert "resume source no longer exists" in capsys.readouterr().err
-    assert not home.exists()
-    _assert_prelaunch_failed(child_id)
+    assert result == 0
+    assert home.is_dir()
     child = L.read_record(child_id)
     assert child is not None
     assert child["controller_label"] == "home-owner-refusal-controller"
@@ -1617,7 +2226,7 @@ def test_resume_account_refusal_rolls_back_auto_id_and_stamps_controller(
         lambda: SimpleNamespace(resolve_codex_seat=resolve_seat),
     )
     monkeypatch.setenv("GOALFLIGHT_DISPATCH_ID_SEED", child_id)
-    def stamp_controller(args, _project_root):
+    def stamp_controller(args, _project_root, *, allow_claim=True):
         args.controller_label = "resume-refusal-controller"
         args.controller_session_id = "resume-refusal-session"
         args._controller_beacon_pid = os.getpid()
@@ -1848,7 +2457,7 @@ def test_unpinned_resume_resolves_account_before_seat_then_reuses_cwd(
         if account is None:
             return None, None
         target = _dispatch_home(tmp_path, dispatch_id)
-        target.mkdir(parents=True, exist_ok=True)
+        target.mkdir(parents=True, exist_ok=True, mode=0o700)
         (target / "auth.json").write_text("test account", encoding="utf-8")
         return str(target), account
 
@@ -2826,7 +3435,13 @@ def test_live_occupancy_holder_still_blocks_resume(
 
 @pytest.mark.parametrize(
     "census_mode",
-    ("mount_warning_rc0", "process_warning_rc1", "other_stderr_rc0", "empty_rc0"),
+    (
+        "mount_warning_rc0",
+        "process_warning_rc1",
+        "other_stderr_rc0",
+        "empty_rc0",
+        "transient_then_clear",
+    ),
 )
 def test_completed_writer_resume_uses_its_recorded_seat_census(
     monkeypatch: pytest.MonkeyPatch,
@@ -2949,7 +3564,19 @@ def test_completed_writer_resume_uses_its_recorded_seat_census(
             return original_census_runner(args, **kwargs)
         census_calls.append(dict(kwargs))
         time.sleep(0.05)
-        stdout = "" if census_mode == "empty_rc0" else (
+        retry_recovers = (
+            census_mode == "transient_then_clear" and len(census_calls) > 1
+        )
+        effective_mode = (
+            "mount_warning_rc0"
+            if retry_recovers
+            else (
+                "process_warning_rc1"
+                if census_mode == "transient_then_clear"
+                else census_mode
+            )
+        )
+        stdout = "" if effective_mode == "empty_rc0" else (
             f"p{os.getpid()}\nfcwd\nn{repo}\n"
         )
         stderr = {
@@ -2963,10 +3590,10 @@ def test_completed_writer_resume_uses_its_recorded_seat_census(
             ),
             "other_stderr_rc0": "lsof: unexpected diagnostic\n",
             "empty_rc0": "",
-        }[census_mode]
+        }[effective_mode]
         return subprocess.CompletedProcess(
             args,
-            1 if census_mode == "process_warning_rc1" else 0,
+            1 if effective_mode == "process_warning_rc1" else 0,
             stdout,
             stderr,
         )
@@ -2999,9 +3626,16 @@ def test_completed_writer_resume_uses_its_recorded_seat_census(
         "resume-seat",
         "--unregistered-forced",
     ]
-    if census_mode != "mount_warning_rc0":
+    if census_mode not in {"mount_warning_rc0", "transient_then_clear"}:
         assert D._cmd_resume(resume_argv) != 0
-        assert "pool_reason=worker_cwd_unknown" in capsys.readouterr().err
+        error = capsys.readouterr().err
+        assert "pool_reason=worker_cwd_unknown" in error
+        expected_failure = {
+            "process_warning_rc1": "census_rc",
+            "other_stderr_rc0": "census_stderr",
+            "empty_rc0": "census_parse",
+        }[census_mode]
+        assert expected_failure in error
         assert not any(call["label"] == "worker" for call in spawn_calls)
     else:
         assert D._cmd_resume(resume_argv) == 0
@@ -3013,7 +3647,7 @@ def test_completed_writer_resume_uses_its_recorded_seat_census(
         assert child["state"] == "running"
         assert Path(child["worker_cwd"]).resolve() == seat.resolve()
         assert child["parent_dispatch_id"] == parent_id
-    assert len(census_calls) == 1
+    assert len(census_calls) == (1 if census_mode == "mount_warning_rc0" else 2)
     assert census_calls[0]["timeout"] == WP.PROCESS_CWD_SNAPSHOT_TIMEOUT_S == 30.0
     assert census_calls[0]["deadline"] is None
 
@@ -3093,7 +3727,7 @@ def test_capacity_refused_resume_does_not_bind_recorded_seat(
         raise SystemExit(2)
 
     monkeypatch.setattr(D, "_acquire_capacity", deny_capacity)
-    def stamp_controller(args, _project_root):
+    def stamp_controller(args, _project_root, *, allow_claim=True):
         args.controller_label = "capacity-refusal-controller"
         args.controller_session_id = "capacity-refusal-session"
         args._controller_beacon_pid = os.getpid()
@@ -3242,6 +3876,86 @@ def test_resume_fails_honestly_without_fresh_dispatch(
     assert capsys.readouterr().err == expected
 
 
+def test_resume_after_reclaimed_home_fails_clearly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parent_id = "reclaimed-parent"
+    home = _dispatch_home(tmp_path, parent_id)
+    home.mkdir(parents=True, mode=0o700)
+    home.chmod(0o700)
+    home.parent.chmod(0o700)
+    home.parent.parent.chmod(0o700)
+    # This source has no rollout, so it is reclaimable. Retention's resumable
+    # home protection has a separate regression.
+    project_file = tmp_path / "project.txt"
+    project_file.write_text("test project", encoding="utf-8")
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "project.txt"], check=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "commit", "--quiet", "-m", "test project"],
+        check=True,
+    )
+    record = _write_parent_record(tmp_path, dispatch_id=parent_id, home=home)
+    now = dt.datetime.now(dt.timezone.utc)
+    ended_at = now - dt.timedelta(days=2)
+    record["state"] = "complete"
+    record["terminal_state"] = "complete"
+    record["ended_at"] = ended_at.isoformat().replace("+00:00", "Z")
+    record["worker_pid"] = 2**30
+    record["worker_identity"] = {
+        "pid": 2**30,
+        "start_token": "expired-test-worker",
+    }
+    L.write_record(record)
+    old_mtime = ended_at.timestamp()
+    for path in sorted(home.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+        os.utime(path, (old_mtime, old_mtime))
+    os.utime(home, (old_mtime, old_mtime))
+    monkeypatch.setattr(
+        R,
+        "_legacy_scratch_process_snapshot",
+        lambda paths, *, deadline=None, census_diagnostics=None, **_kwargs: {
+            os.path.abspath(path): (True, "test-clear") for path in paths
+        },
+    )
+    monkeypatch.setattr(R, "_scratch_process_group_alive", lambda *_args, **_kwargs: False)
+    inventory = R._complete_record_inventory(L.runs_dir(create=True))
+    assert inventory is not None
+    records, by_id, _children, _mtime_ns = inventory
+    report = R._run_codex_home_maintenance(
+        homes_dir=home.parent,
+        ledger_dir=L.runs_dir(create=True),
+        records=records,
+        by_id=by_id,
+        records_complete=True,
+        now=now,
+        identity_probe=lambda _row, **_kwargs: (False, "dead"),
+        delete=True,
+    )
+
+    assert not home.exists(), report
+    assert report["deleted_count"] == 1
+    prompt = tmp_path / "reclaimed.md"
+    prompt.write_text("Resume this source.", encoding="utf-8")
+    monkeypatch.setattr(D, "_admit_dispatch_disk_floor", lambda: True)
+    monkeypatch.setattr(
+        D,
+        "_reserve_resume_dispatch_id",
+        lambda *_args, **_kwargs: pytest.fail(
+            "reclaimed source must not allocate a fresh dispatch"
+        ),
+    )
+
+    rc = D.main(["resume", parent_id, "--prompt-file", str(prompt)])
+
+    assert rc == 64
+    assert capsys.readouterr().err == (
+        f"goalflight_dispatch: dispatch home missing for {parent_id}: {home}\n"
+    )
+
+
 def test_resume_refuses_worker_dead_source_whose_pid_is_live(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -3288,7 +4002,10 @@ def test_resume_refuses_worker_dead_source_whose_pid_is_live(
     assert rc == 64
     assert capsys.readouterr().err == (
         "goalflight_dispatch: dispatch dead-but-live is still live; "
-        "wait for terminal before resume\n"
+        "wait for terminal before resume; use `resume dead-but-live "
+        "--replace-wedged` only when the worker has been idle for at least "
+        "3600s and has no live child processes (idle_seconds=unknown, "
+        "child_count=unknown, cpu_delta_seconds=unknown)\n"
     )
 
 
@@ -3298,12 +4015,16 @@ def test_resume_refuses_worker_dead_source_whose_pid_is_live(
         (
             (True, "live"),
             "goalflight_dispatch: dispatch live-parent is still live; "
-            "wait for terminal before resume\n",
+            "wait for terminal before resume; use `resume live-parent "
+            "--replace-wedged` only when the worker has been idle for at least "
+            "3600s and has no live child processes (idle_seconds=unknown, "
+            "child_count=unknown, cpu_delta_seconds=unknown)\n",
         ),
         (
             (True, "identity_indeterminate"),
             "goalflight_dispatch: dispatch live-parent liveness is indeterminate; "
-            "refusing resume\n",
+            "refusing resume (identity_indeterminate; idle_seconds=unknown, "
+            "child_count=unknown, cpu_delta_seconds=unknown)\n",
         ),
     ],
 )
@@ -3792,46 +4513,101 @@ def test_resume_reuses_worktree_and_does_not_mint_a_new_seat(
     assert (worktree / "partial.txt").read_text(encoding="utf-8") == "keep me\n"
 
 
-def test_bind_dispatch_worktree_reacquires_recorded_seat_without_reset(
+@pytest.mark.parametrize("lock_owner", ("parent-dispatch", "foreign-dispatch"))
+def test_bind_dispatch_worktree_recovers_missing_recorded_seat_without_pin(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    lock_owner: str,
 ) -> None:
-    seat = tmp_path / "worktrees" / "controller" / "s-1"
-    lease = SimpleNamespace(path=seat, seat_name=seat.name)
-    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    parent_id = "parent-dispatch"
+    child_id = "child-dispatch"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for git_args in (
+        ("init", "-q", "-b", "main"),
+        ("config", "user.email", "goalflight-test@example.invalid"),
+        ("config", "user.name", "Goal Flight Test"),
+    ):
+        subprocess.run(["git", *git_args], cwd=repo, check=True)
+    (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tracked.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "1")
+    parent_lease = WP.acquire_worktree_seat(repo, parent_id)
+    seat = parent_lease.path
+    branch = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=seat, text=True,
+        stdout=subprocess.PIPE, check=True,
+    ).stdout.strip()
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=seat, text=True,
+        stdout=subprocess.PIPE, check=True,
+    ).stdout.strip()
+    parent_lease.release()
 
-    def acquire(*args, **kwargs):
-        calls.append((args, kwargs))
-        return lease
-
-    monkeypatch.setattr(
-        WP,
-        "acquire_worktree_seat",
-        acquire,
+    record = _write_parent_record(tmp_path, dispatch_id=parent_id)
+    record.update(
+        project_root=str(repo), worker_cwd=str(seat), worktree_id=seat.name,
+        worktree_path=str(seat), worktree_branch=branch, worktree_head=head,
+        state="complete", terminal_state="complete", worker_pid=2147483647,
+        worker_identity={"pid": 2147483647, "start_token": "exited-test-worker"},
     )
-    monkeypatch.setattr(D, "_project_root", lambda _args: tmp_path)
+    L.write_record(record)
+    lock_path = WP.worktree_seat_lock_path(repo, seat.name)
+    with lock_path.open("r+", encoding="utf-8") as lock_file:
+        metadata = WP._lock_metadata(lock_file)
+        metadata.update(
+            dispatch_id=lock_owner, pid=2147483647,
+            start_token="exited-test-worker",
+        )
+        lock_file.seek(0)
+        lock_file.truncate()
+        json.dump(metadata, lock_file)
+        lock_file.write("\n")
+    occupancy_fd = WP._release_registered_occupancy_for_removal(
+        WP.worktree_path_lock_path(seat),
+        registry_root=WP._git_common_dir(repo),
+    )
+    if occupancy_fd is not None:
+        os.close(occupancy_fd)
+    subprocess.run(
+        ["git", "worktree", "remove", "--force", str(seat)],
+        cwd=repo, check=True,
+    )
+    assert not seat.exists()
+    monkeypatch.setattr(D, "_project_root", lambda _args: repo)
     monkeypatch.setattr(D, "_controller_ring_label", lambda *_args: "controller")
-    monkeypatch.setattr(WP, "classify_dispatch_cwd", lambda *_args, **_kwargs: "ring-seat")
-    monkeypatch.setattr(WP, "_git", lambda *_args, **_kwargs: "a" * 40)
+    monkeypatch.setattr(WP, "_process_cwd_snapshot", lambda **_kwargs: [])
+    monkeypatch.setattr(WP.goalflight_compat, "process_identity_matches", lambda *_args: False)
     args = SimpleNamespace(
-        worktree="HEAD",
-        parent_dispatch_id="parent-dispatch",
-        dispatch_id="child-dispatch",
-        cwd=str(seat),
-        skip_seat_reset=True,
-        in_place=False,
-        _worktree_seat=None,
+        worktree="HEAD", parent_dispatch_id=parent_id, dispatch_id=child_id,
+        cwd=str(seat), skip_seat_reset=True, in_place=False, _worktree_seat=None,
     )
-    assert D._bind_dispatch_worktree(args) is lease
-    assert len(calls) == 1
-    call_args, call_kwargs = calls[0]
-    assert call_args == (tmp_path, "child-dispatch")
-    assert call_kwargs["controller_label"] == "controller"
-    assert call_kwargs["reset"] is False
-    assert call_kwargs["occupy_path"] == seat.resolve()
-    assert call_kwargs["expected_prior_dispatch_id"] == "parent-dispatch"
-    assert args.cwd == str(seat)
-    assert args._worktree_base_commit == "a" * 40
+    if lock_owner == "foreign-dispatch":
+        with pytest.raises(WP.WorktreeSeatUnavailable, match="state_not_terminal"):
+            D._bind_dispatch_worktree(args)
+        assert not seat.exists()
+        return
+
+    resumed = D._bind_dispatch_worktree(args)
+    try:
+        assert resumed.path.is_dir()
+        assert subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=resumed.path,
+            text=True,
+            stdout=subprocess.PIPE,
+            check=True,
+        ).stdout.strip() == branch
+        assert subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=resumed.path,
+            text=True,
+            stdout=subprocess.PIPE,
+            check=True,
+        ).stdout.strip() == head
+    finally:
+        resumed.release()
 
 
 def test_resume_of_quota_exhausted_dispatch_honors_account(
@@ -3844,14 +4620,14 @@ def test_resume_of_quota_exhausted_dispatch_honors_account(
     parent_id = "quota-parent"
     home = _dispatch_home(tmp_path, parent_id)
     _write_rollout(home)
-    _configure_account(tmp_path, "25ca6b")
+    _configure_account(tmp_path, "000001")
     record = _write_parent_record(tmp_path, dispatch_id=parent_id, home=home)
     record.update(
         {
             "state": "quota_exhausted",
             "terminal_state": "quota_exhausted",
-            "effective_account": "cf9f50",
-            "account": "cf9f50",
+            "effective_account": "000002",
+            "account": "000002",
             "reason": {
                 "limit_state": "quota_exhausted",
                 "reset_at": "2033-09-07T02:18:00+00:00",
@@ -3865,9 +4641,9 @@ def test_resume_of_quota_exhausted_dispatch_honors_account(
     target = _dispatch_home(tmp_path, "quota-resume-child")
 
     def resolve_seat(_project_root: str, account: str, dispatch_id: str):
-        assert account == "25ca6b"
+        assert account == "000001"
         assert dispatch_id == "quota-resume-child"
-        target.mkdir(parents=True, exist_ok=True)
+        target.mkdir(parents=True, exist_ok=True, mode=0o700)
         return str(target), account
 
     monkeypatch.setattr(
@@ -3894,13 +4670,13 @@ def test_resume_of_quota_exhausted_dispatch_honors_account(
                 str(prompt),
                 "--unregistered-forced",
                 "--account",
-                "25ca6b",
+                "000001",
             ]
         )
         == 0
     )
     launch = captured[0]
-    assert _option_value(launch, "--account") == "25ca6b"
+    assert _option_value(launch, "--account") == "000001"
     assert launch[launch.index("--parent-dispatch-id") + 1] == parent_id
     assert Path(_option_value(launch, "--cwd") or "").resolve() == tmp_path.resolve()
 
@@ -4004,12 +4780,12 @@ def test_unpinned_codex_selection_skips_recently_exhausted_seat(
                 "version": 1,
                 "updated_at": time.time(),
                 "seats": {
-                    "4c9435": {
+                    "000004": {
                         "healthy": True,
                         "worst_used": 100,
                         "cooldown_until": "2033-09-07T02:18:00+00:00",
                     },
-                    "25ca6b": {"healthy": True, "worst_used": 20},
+                    "000001": {"healthy": True, "worst_used": 20},
                 },
             }
         )
@@ -4017,7 +4793,7 @@ def test_unpinned_codex_selection_skips_recently_exhausted_seat(
         encoding="utf-8",
     )
     accounts = tmp_path / "home" / ".goal-flight" / "accounts"
-    for name in ("4c9435", "25ca6b"):
+    for name in ("000004", "000001"):
         (accounts / name / "codex").mkdir(parents=True)
     L.write_record(
         {
@@ -4025,7 +4801,7 @@ def test_unpinned_codex_selection_skips_recently_exhausted_seat(
             "dispatch_id": "dead-seat-row",
             "agent": "codex",
             "engine": "codex",
-            "effective_account": "4c9435",
+            "effective_account": "000004",
             "state": "quota_exhausted",
             "terminal_state": "quota_exhausted",
             "reset_at": "2033-09-07T02:18:00+00:00",
@@ -4037,7 +4813,7 @@ def test_unpinned_codex_selection_skips_recently_exhausted_seat(
     def resolve_seat(_project_root, explicit_account, _dispatch_id):
         seen.append(explicit_account)
         if explicit_account is None:
-            return str(tmp_path / "home-4c9435"), "4c9435"
+            return str(tmp_path / "home-000004"), "000004"
         return str(tmp_path / f"home-{explicit_account}"), explicit_account
 
     monkeypatch.setattr(
@@ -4048,7 +4824,7 @@ def test_unpinned_codex_selection_skips_recently_exhausted_seat(
     monkeypatch.setattr(
         D,
         "_codex_usage_probe_says_usable",
-        lambda account, **kwargs: account == "25ca6b",
+        lambda account, **kwargs: account == "000001",
     )
     monkeypatch.setattr(
         D,
@@ -4067,14 +4843,14 @@ def test_unpinned_codex_selection_skips_recently_exhausted_seat(
                     }
                 },
             }
-            for account in ("4c9435", "25ca6b")
+            for account in ("000004", "000001")
         ],
     )
 
     home, account = D.resolve_codex_home(tmp_path, None, "fresh-dispatch")
-    assert seen == ["25ca6b"]
-    assert account == "25ca6b"
-    assert home.endswith("home-25ca6b")
+    assert seen == ["000001"]
+    assert account == "000001"
+    assert home.endswith("home-000001")
 
 
 def test_explicit_account_is_honored_even_when_not_first(
@@ -4088,17 +4864,17 @@ def test_explicit_account_is_honored_even_when_not_first(
 
     def resolve_seat(_project_root, explicit_account, _dispatch_id):
         seen.append(explicit_account)
-        return str(tmp_path / "home-d78343"), explicit_account
+        return str(tmp_path / "home-000003"), explicit_account
 
     monkeypatch.setattr(
         D,
         "_codex_seat_api",
         lambda: SimpleNamespace(resolve_codex_seat=resolve_seat),
     )
-    home, account = D.resolve_codex_home(tmp_path, "d78343", "pinned-dispatch")
-    assert seen == ["d78343"]
-    assert account == "d78343"
-    assert home.endswith("home-d78343")
+    home, account = D.resolve_codex_home(tmp_path, "000003", "pinned-dispatch")
+    assert seen == ["000003"]
+    assert account == "000003"
+    assert home.endswith("home-000003")
 
 
 def test_account_quota_blocked_holds_until_reset(tmp_path: Path) -> None:
@@ -4108,12 +4884,12 @@ def test_account_quota_blocked_holds_until_reset(tmp_path: Path) -> None:
             "dispatch_id": "exhausted-row",
             "agent": "codex",
             "engine": "codex",
-            "effective_account": "86e5d2",
+            "effective_account": "000005",
             "state": "quota_exhausted",
             "terminal_state": "quota_exhausted",
             "reset_at": "2033-09-07T02:18:00+00:00",
             "started_at": L.utc_now(),
         }
     )
-    assert D._account_quota_blocked("86e5d2", engine="codex") is True
-    assert D._account_quota_blocked("25ca6b", engine="codex") is False
+    assert D._account_quota_blocked("000005", engine="codex") is True
+    assert D._account_quota_blocked("000001", engine="codex") is False

@@ -207,16 +207,19 @@ def case_cursor_read_only_argv_wraps_sandbox_exec_on_darwin() -> None:
             ("cursor", "kimi-k3-high"),
             ("cursor-agent", "kimi-k3-high"),
         ):
+            args = _args(
+                agent=agent,
+                os_sandbox="read-only",
+                cwd=str(REPO_ROOT),
+                model=model,
+            )
             argv, stdin_path = d.build_worker(
-                _args(
-                    agent=agent,
-                    os_sandbox="read-only",
-                    cwd=str(REPO_ROOT),
-                    model=model,
-                ),
+                args,
                 "/tmp/p.md",
                 [],
             )
+            assert Path(argv[0]).name == "cursor-agent", (agent, model, argv)
+            argv = d._wrap_worker_os_sandbox_after_isolation(argv, args)
             assert Path(argv[0]).name == "sandbox-exec", (agent, model, argv)
             assert argv[1] == "-p", (agent, model, argv)
             tail = _cursor_agent_tail(argv)
@@ -231,11 +234,14 @@ def case_cursor_read_only_argv_wraps_sandbox_exec_on_darwin() -> None:
                 assert tail[tail.index("--model") + 1] == model, (agent, model, tail)
             assert stdin_path == "/tmp/p.md", stdin_path
 
+        workspace_args = _args(agent="cursor", os_sandbox="workspace-write", cwd=str(REPO_ROOT))
         workspace_argv, _ = d.build_worker(
-            _args(agent="cursor", os_sandbox="workspace-write", cwd=str(REPO_ROOT)),
+            workspace_args,
             "/tmp/p.md",
             [],
         )
+        assert Path(workspace_argv[0]).name == "cursor-agent", workspace_argv
+        workspace_argv = d._wrap_worker_os_sandbox_after_isolation(workspace_argv, workspace_args)
         assert Path(workspace_argv[0]).name == "sandbox-exec", workspace_argv
         assert "--sandbox" not in _cursor_agent_tail(workspace_argv), workspace_argv
 
@@ -247,15 +253,31 @@ def case_cursor_read_only_argv_wraps_sandbox_exec_on_darwin() -> None:
         assert off_argv[0] == "cursor-agent", off_argv
         assert "sandbox-exec" not in off_argv[0], off_argv
 
+        read_only_alias_args = _args(
+            agent="cursor", read_only=True, os_sandbox=None, cwd=str(REPO_ROOT)
+        )
         read_only_alias, _ = d.build_worker(
-            _args(agent="cursor", read_only=True, os_sandbox=None, cwd=str(REPO_ROOT)),
+            read_only_alias_args,
             "/tmp/p.md",
             [],
         )
+        assert Path(read_only_alias[0]).name == "cursor-agent", read_only_alias
+        read_only_alias = d._wrap_worker_os_sandbox_after_isolation(read_only_alias, read_only_alias_args)
         assert Path(read_only_alias[0]).name == "sandbox-exec", read_only_alias
         read_only_tail = _cursor_agent_tail(read_only_alias)
         assert read_only_tail[read_only_tail.index("--mode") + 1] == "ask", read_only_alias
         assert read_only_tail[read_only_tail.index("--sandbox") + 1] == "enabled", read_only_alias
+
+        raw_args = _args(
+            agent="cursor", read_only=False, os_sandbox="workspace-write", cwd=str(REPO_ROOT)
+        )
+        raw_argv, _ = d.build_worker(
+            raw_args, None, ["cursor-agent", "-p", "Inspect this workspace"]
+        )
+        assert raw_argv == ["cursor-agent", "-p", "Inspect this workspace"], raw_argv
+        raw_argv = d._wrap_worker_os_sandbox_after_isolation(raw_argv, raw_args)
+        assert Path(raw_argv[0]).name == "sandbox-exec", raw_argv
+        assert _cursor_agent_tail(raw_argv)[1:] == ["-p", "Inspect this workspace"], raw_argv
 
         d._validate_agent_os_sandbox(
             _args(agent="cursor", shape="bash", os_sandbox="read-only", cwd=str(REPO_ROOT))
@@ -439,6 +461,86 @@ def case_remote_ci_seatbelt_grants_requests() -> None:
     assert requests in {Path(root).resolve() for root in roots}
 
 
+def case_codex_read_only_remote_ci_uses_minimal_seatbelt() -> None:
+    with tempfile.TemporaryDirectory(prefix="gf-codex-seatbelt-") as raw:
+        root = Path(raw)
+        checkout = root / "checkout"
+        checkout.mkdir()
+        codex_home = root / "codex-home"
+        codex_home.mkdir()
+        spool = root / "spool"
+        (spool / "requests").mkdir(parents=True)
+        (spool / "results").mkdir()
+        scratch = root / "worker-tmp"
+        scratch.mkdir()
+        outbox = root / "questions"
+        outbox.mkdir()
+        environment = {
+            "CODEX_HOME": str(codex_home),
+            "TMPDIR": str(scratch),
+            "GOALFLIGHT_REMOTE_CI_SPOOL_DIR": str(spool),
+            "GOALFLIGHT_QUESTION_OUTBOX_DIR": str(outbox),
+        }
+        args = _args(agent="codex", read_only=True, cwd=str(checkout))
+        args._account_env = environment
+        args._worktree_read_only = True
+
+        with _force_darwin_sandbox_exec():
+            argv, _stdin_path = d.build_worker(args, "/tmp/prompt.md", [])
+            assert argv[argv.index("--sandbox") + 1] == "read-only", argv
+            wrapped = d._wrap_worker_os_sandbox_after_isolation(
+                argv, args, environment=environment,
+            )
+
+    assert Path(wrapped[0]).name == "sandbox-exec", wrapped
+    assert wrapped[1] == "-p", wrapped
+    codex_argv = wrapped[3:]
+    assert codex_argv[0] == "codex", codex_argv
+    assert "--dangerously-bypass-approvals-and-sandbox" in codex_argv, codex_argv
+    assert "--sandbox" not in codex_argv, codex_argv
+    assert "--add-dir" not in codex_argv, codex_argv
+    assert codex_argv[codex_argv.index("-C") + 1] == str(checkout.resolve()), codex_argv
+
+
+def case_codex_read_only_remote_ci_resume_keeps_cd_before_resume() -> None:
+    # `codex exec resume` rejects -C after the subcommand; the wrapper must keep it on `exec`.
+    with tempfile.TemporaryDirectory(prefix="gf-codex-seatbelt-resume-") as raw:
+        root = Path(raw)
+        checkout = root / "checkout"
+        checkout.mkdir()
+        codex_home = root / "codex-home"
+        codex_home.mkdir()
+        spool = root / "spool"
+        (spool / "requests").mkdir(parents=True)
+        (spool / "results").mkdir()
+        scratch = root / "worker-tmp"
+        scratch.mkdir()
+        environment = {
+            "CODEX_HOME": str(codex_home),
+            "TMPDIR": str(scratch),
+            "GOALFLIGHT_REMOTE_CI_SPOOL_DIR": str(spool),
+        }
+        args = _args(agent="codex", read_only=True, cwd=str(checkout))
+        args._account_env = environment
+        args._worktree_read_only = True
+        resume_argv = [
+            "codex", "exec", "--sandbox", "read-only", "-C", str(checkout),
+            "resume", "01a1de3d-0000-7000-8000-000000000001", "-",
+        ]
+
+        with _force_darwin_sandbox_exec():
+            wrapped = d._wrap_worker_os_sandbox_after_isolation(
+                resume_argv, args, environment=environment,
+            )
+
+    codex_argv = wrapped[3:]
+    assert codex_argv[:4] == ["codex", "exec", "-C", str(checkout.resolve())], codex_argv
+    assert codex_argv.count("-C") == 1, codex_argv
+    assert codex_argv.index("-C") < codex_argv.index("resume"), codex_argv
+    assert codex_argv[-3:] == ["resume", "01a1de3d-0000-7000-8000-000000000001", "-"], codex_argv
+    assert "--sandbox" not in codex_argv, codex_argv
+
+
 def case_grok_read_only_resume_and_worktree_provision_private_tmpdir() -> None:
     from types import SimpleNamespace
 
@@ -535,6 +637,8 @@ def main() -> None:
     case_moonshot_argv_stays_unwrapped_on_darwin()
     case_boundary_rejected_early_names_the_real_cause()
     case_remote_ci_seatbelt_grants_requests()
+    case_codex_read_only_remote_ci_uses_minimal_seatbelt()
+    case_codex_read_only_remote_ci_resume_keeps_cd_before_resume()
     case_grok_read_only_resume_and_worktree_provision_private_tmpdir()
     print("test_dispatch_os_sandbox: all cases passed")
 

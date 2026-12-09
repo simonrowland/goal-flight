@@ -44,6 +44,7 @@ from goalflight_watch import (
     BLOCKING_TERMINAL_MARKERS,
     SUCCESS_TERMINAL_MARKERS,
     _final_terminal_marker,
+    _finish_existing_ledger,
     _terminal_marker_matches_dispatch,
 )
 
@@ -141,10 +142,7 @@ def worker_process_identity_liveness(record: dict | None) -> bool | None:
     candidate = dict(record)
     candidate["worker_pid"] = pid
     candidate["worker_identity"] = identity
-    try:
-        matched, reason = goalflight_ledger.identity_matches(candidate)
-    except (OSError, TypeError, ValueError):
-        return None
+    liveness, reason = goalflight_ledger.worker_identity_liveness(candidate)
     if reason == "identity_indeterminate" and _is_legacy_lstart_identity(candidate):
         _, legacy_reason = _legacy_lstart_liveness(candidate)
         if legacy_reason == "pid_reused_lstart":
@@ -153,7 +151,7 @@ def worker_process_identity_liveness(record: dict | None) -> bool | None:
         return None
     if reason == "identity_indeterminate":
         return None
-    return bool(matched)
+    return liveness == "live"
 
 
 def _status_json_worker_record(record: dict) -> dict | None:
@@ -307,7 +305,9 @@ def _rechecked_worker_alive(record: dict) -> bool | None:
             return False
     identity_record = _identity_record_for_liveness_recheck(record)
     if identity_record is not None:
-        ok, reason = goalflight_ledger.identity_matches(identity_record)
+        liveness, reason = goalflight_ledger.worker_identity_liveness(
+            identity_record
+        )
         if reason == "identity_indeterminate" and _is_legacy_lstart_identity(identity_record):
             legacy_match, legacy_reason = _legacy_lstart_liveness(identity_record)
             if legacy_reason == "pid_reused_lstart":
@@ -315,7 +315,11 @@ def _rechecked_worker_alive(record: dict) -> bool | None:
             # Matching lstart keeps a legacy dispatch on the running path, but
             # this is not ownership evidence for destructive consumers.
             return True if legacy_match is True else None
-        return ok if reason != "identity_indeterminate" else None
+        if liveness == "live":
+            return True
+        if liveness == "dead":
+            return False
+        return None
     return _record_pid_alive(record)
 
 
@@ -381,7 +385,8 @@ def _output_tail_reconcile_gate(record: dict, *, tail_mtime: float | None) -> tu
     identity_record = _identity_record_for_output_tail_reconcile(record)
     if identity_record is None:
         return False, "liveness_indeterminate"
-    ok, reason = goalflight_ledger.identity_matches(identity_record)
+    liveness, reason = goalflight_ledger.worker_identity_liveness(identity_record)
+    ok = liveness == "live"
     if reason == "identity_indeterminate" and _is_legacy_lstart_identity(identity_record):
         legacy_match, legacy_reason = _legacy_lstart_liveness(identity_record)
         if legacy_reason == "pid_reused_lstart":
@@ -673,7 +678,7 @@ def _reconcile_output_tail_record(record: dict) -> dict:
     tail = _tail_path_from_record(record)
     if tail is None:
         return _reconcile_draft_artifact_record(record, tail=None, tail_mtime=None)
-    if tail.suffix == ".gz":
+    if tail.suffix == ".gz" and record.get("agent") != "muse":
         out = dict(record)
         out["tail_path"] = str(tail)
         out["tail_compressed"] = True
@@ -685,6 +690,118 @@ def _reconcile_output_tail_record(record: dict) -> dict:
         }
         return out
     plausible, mtime = _tail_mtime_plausible(tail, record)
+    if record.get("agent") == "muse":
+        should_promote, gate_reason = _output_tail_reconcile_gate(
+            record, tail_mtime=mtime
+        )
+        out = dict(record)
+        if not should_promote:
+            out.update(
+                tail_path=str(tail),
+                tail_mtime=mtime,
+                output_tail_reconciliation={
+                    "candidate": True,
+                    "promoted": False,
+                    "reason": gate_reason,
+                    "idle_threshold_s": _OUTPUT_TAIL_IDLE_RECONCILE_S,
+                },
+            )
+            return out
+        marker = None
+        if tail.suffix != ".gz" and plausible:
+            expected_dispatch_id = str(record.get("dispatch_id") or "").strip()
+            ignore_prefix_lines = _ignore_prefix_lines(record.get("prompt_path"))
+            if expected_dispatch_id and ignore_prefix_lines is not None:
+                marker = _final_terminal_marker(
+                    tail,
+                    ignore_prefix_lines=ignore_prefix_lines,
+                    kimi_output=False,
+                    expected_dispatch_id=expected_dispatch_id,
+                    muse_output=True,
+                )
+        marker_kind = marker.get("kind") if isinstance(marker, dict) else None
+        proposed_state = (
+            "complete"
+            if marker_kind in _OUTPUT_TAIL_SUCCESS_MARKERS
+            else "blocked"
+            if marker_kind in _OUTPUT_TAIL_BLOCKING_MARKERS
+            else str(record.get("state") or "worker_dead")
+        )
+        proposed_reason = (
+            f"marker:{marker_kind}:output_tail_reconciliation"
+            if marker_kind
+            else record.get("reason") or "muse_output_tail_reconciliation"
+        )
+        commit_error = _finish_existing_ledger(
+            str(record.get("dispatch_id") or ""),
+            proposed_state,
+            proposed_reason,
+            worker_still_alive=False,
+            agent="muse",
+            dispatch_record={**record, "stdout_path": str(tail)},
+        )
+        if commit_error:
+            out.pop("terminal_marker", None)
+            out.pop("last_marker", None)
+            out.pop("attention_marker", None)
+            out.update(
+                tail_path=str(tail),
+                tail_mtime=mtime,
+                output_tail_reconciliation={
+                    "candidate": True,
+                    "promoted": False,
+                    "reason": "terminal_persistence_unverified",
+                    "commit_error": commit_error,
+                    "idle_threshold_s": _OUTPUT_TAIL_IDLE_RECONCILE_S,
+                },
+            )
+            return out
+        rows = goalflight_journal.Journal.open_reader(
+            record.get("project_root") or Path.cwd()
+        ).read_all(
+            "SELECT terminal_state, terminal_outcome_json FROM dispatch_attempts "
+            "WHERE dispatch_id = ?",
+            (str(record.get("dispatch_id") or ""),),
+        )
+        if rows:
+            observation = json.loads(str(rows[0]["terminal_outcome_json"]))
+            outcome = observation.get("outcome") if isinstance(observation, dict) else {}
+            committed_state = str(
+                observation.get("state") or rows[0]["terminal_state"]
+            )
+            committed_reason = (
+                outcome.get("reason") or outcome.get("error")
+                if isinstance(outcome, dict)
+                else None
+            )
+            out.update(
+                classification=committed_state,
+                state=committed_state,
+                terminal_state=str(rows[0]["terminal_state"]),
+                reason=committed_reason or proposed_reason,
+            )
+            policy_override = observation.get("muse_policy_override")
+            failure = (
+                policy_override.get("failure")
+                if isinstance(policy_override, dict)
+                else None
+            )
+            if isinstance(failure, dict):
+                for key in ("muse_policy_violation", "muse_terminal"):
+                    if key in failure:
+                        out[key] = failure[key]
+            if committed_state != "complete":
+                for key in ("terminal_marker", "last_marker", "attention_marker"):
+                    out.pop(key, None)
+        out["tail_path"] = str(tail)
+        out["tail_mtime"] = mtime
+        out["output_tail_reconciliation"] = {
+            "candidate": True,
+            "promoted": True,
+            "reason": gate_reason,
+            "idle_threshold_s": _OUTPUT_TAIL_IDLE_RECONCILE_S,
+        }
+        return out
     if not plausible:
         return _reconcile_draft_artifact_record(record, tail=tail, tail_mtime=mtime)
     # Reconciliation runs on the worker-dead path, after no more output can
@@ -712,6 +829,7 @@ def _reconcile_output_tail_record(record: dict) -> dict:
             ignore_prefix_lines=ignore_prefix_lines,
             kimi_output=moonshot_family(record.get("agent")),
             expected_dispatch_id=expected_dispatch_id,
+            muse_output=record.get("agent") == "muse",
         )
         if expected_dispatch_id
         else None
@@ -1193,6 +1311,14 @@ def _dashboard_status_row(record: dict) -> dict:
         record.get("state"),
         record.get("reason") or record.get("error"),
     )
+    if goalflight_ledger.live_timeout_outcome(
+        record,
+        state=record.get("terminal_state") or record.get("state"),
+        identity_record=record,
+    ):
+        terminal_state = "unknown"
+    elif classification in {"unknown_no_pid", "identity_indeterminate"}:
+        terminal_state = "unknown"
     if goalflight_ledger._is_detached_controller_dead_record(record):  # noqa: SLF001
         if classification == "expected_live" or classification in {
             "unknown_no_pid",
@@ -1213,8 +1339,12 @@ def _dashboard_status_row(record: dict) -> dict:
         "liveness_state": record.get("liveness_state"),
         "worker_pid": record.get("worker_pid"),
         "worker_identity": record.get("worker_identity"),
+        "worker_still_alive": record.get("worker_still_alive"),
         "project_root": record.get("project_root"),
         "prompt_path": record.get("prompt_path"),
+        "engine_session_id": record.get("engine_session_id"),
+        "codex_session_id": record.get("codex_session_id"),
+        "worktree_path": record.get("worktree_path"),
         "stdout_path": record.get("stdout_path"),
         "stderr_path": record.get("stderr_path"),
         "status_path": record.get("status_path"),
@@ -1232,7 +1362,8 @@ def _dashboard_status_row(record: dict) -> dict:
 
 def _dashboard_status_records(project_root: str | None) -> list[dict]:
     records = goalflight_ledger.read_records(
-        recent_window_days=goalflight_ledger.STATUS_RECENT_WINDOW_DAYS
+        recent_window_days=goalflight_ledger.STATUS_RECENT_WINDOW_DAYS,
+        vanished="absent",
     )
     if project_root is not None:
         records = [record for record in records if record.get("project_root") == project_root]
@@ -1580,6 +1711,16 @@ def done_code(record: dict, *, worker_alive: bool | None = None) -> int:
     if record.get("_wait_journal_terminal") or record.get(
         "_wait_file_snapshots_corroborated"
     ):
+        liveness_record = _wait_liveness_record(record)
+        if (
+            liveness_record is not None
+            and goalflight_ledger.live_timeout_outcome(
+                record,
+                state=record.get("terminal_state") or record.get("state"),
+                identity_record=liveness_record,
+            )
+        ):
+            return 1
         return 0
     # A final attention marker is a reason for --wait to wake even though
     # BLOCKED remains nonterminal until the worker is proven dead or committed.
@@ -1626,6 +1767,16 @@ def _terminal_done_code(record: dict, *, worker_alive: bool | None = None) -> in
     if record.get("_wait_journal_terminal") or record.get(
         "_wait_file_snapshots_corroborated"
     ):
+        liveness_record = _wait_liveness_record(record)
+        if (
+            liveness_record is not None
+            and goalflight_ledger.live_timeout_outcome(
+                record,
+                state=record.get("terminal_state") or record.get("state"),
+                identity_record=liveness_record,
+            )
+        ):
+            return 1
         return 0
     marker_code = terminal_marker_done_code(record, worker_alive=worker_alive)
     if marker_code is not None:
@@ -2089,6 +2240,9 @@ def _dispatch_cells(record: dict) -> str:
             f" sandbox requested={requested} supported={supported} "
             f"enforced={enforced}"
         )
+        implementation = posture.get("implementation")
+        if implementation:
+            cells += f" implementation={implementation}"
     hold = record.get("sidecar_hold")
     if hold in {"live", "unknown"}:
         hold_reason = record.get("sidecar_hold_reason")
@@ -2230,8 +2384,9 @@ def _wait_worker_liveness_detail(record: dict | None) -> tuple[str, str]:
     if source is not None:
         record = source
     if _has_recorded_worker_identity(record):
-        ok, reason = goalflight_ledger.identity_matches(record)
-        if reason == "identity_indeterminate" and _is_legacy_lstart_identity(record) and ok:
+        liveness, reason = goalflight_ledger.worker_identity_liveness(record)
+        ok = liveness == "live"
+        if liveness == "unknown" and _is_legacy_lstart_identity(record):
             legacy_match, legacy_reason = _legacy_lstart_liveness(record)
             if legacy_reason == "pid_reused_lstart":
                 return _WAIT_LIVENESS_CONFIRMED_DEAD, legacy_reason
@@ -2240,7 +2395,7 @@ def _wait_worker_liveness_detail(record: dict | None) -> tuple[str, str]:
                 # from declaring a worker done, but never enough for
                 # destructive callers to treat the process as owned.
                 return _WAIT_LIVENESS_ALIVE_PROBABLE, "lstart_match"
-        if reason == "identity_indeterminate":
+        if liveness == "unknown":
             return _WAIT_LIVENESS_INDETERMINATE, str(reason)
         return (
             (_WAIT_LIVENESS_CONFIRMED_ALIVE if ok else _WAIT_LIVENESS_CONFIRMED_DEAD),
@@ -3360,6 +3515,7 @@ def verify_artifacts(dispatch_id: str, *, project_root: str | None) -> dict:
                     ignore_prefix_lines=ignore_prefix_lines,
                     kimi_output=moonshot_family(record.get("agent")),
                     expected_dispatch_id=dispatch_id,
+                    muse_output=record.get("agent") == "muse",
                 )
     # Only a SUCCESS marker (READY/COMPLETE/RESULT) declares deliverables — a FAILED:/
     # BLOCKED: marker that happens to name a path must NOT report it as a present artifact.
@@ -3592,23 +3748,29 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return 0 if result.get("all_present") is True else 1
 
-    payload = scope_payload(status_payload(), project_root)
-
-    if args.done is not None:
-        record = find_record_or_read(payload, args.done, project_root)
-        return 2 if record is None else _terminal_done_code(record)
-
-    if args.dispatch is not None:
-        record = find_record_or_read(payload, args.dispatch, project_root)
+    if args.done is None and args.dispatch is not None:
+        # --dispatch is an id-bound lookup. The aggregate payload scans the
+        # complete ledger, so use the canonical row path (with read_record's
+        # archive fallback) and reconcile just this row.
+        record = find_record_or_read(
+            {"dispatch": {"records": []}}, args.dispatch, project_root
+        )
         if record is None:
             print(f"{args.dispatch}  unknown (no record for this scope; try --all-projects)")
             return 2
+        record = reconcile_fast_plane_record(record)
         wedge_line = record.get("wedge_status_line")
         if isinstance(wedge_line, str) and wedge_line.strip():
             print(wedge_line)
         else:
             print(f"{args.dispatch}  {_dispatch_cells(record)}  {record.get('status_path') or '-'}")
         return 0
+
+    payload = scope_payload(status_payload(), project_root)
+
+    if args.done is not None:
+        record = find_record_or_read(payload, args.done, project_root)
+        return 2 if record is None else _terminal_done_code(record)
 
     payload["milestone"] = _milestone_payload(project_root)
     _owned = {

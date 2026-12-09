@@ -90,6 +90,14 @@ Rules:
   current. Terminal dispatches skip GC by default; set
   `GOALFLIGHT_WORKTREE_GC_ON_TERMINAL=dry-run` or `apply` to launch the same
   report in the background with a bounded deadline.
+- For seats retained only because their owner is unknown, an operator who has
+  confirmed ownership may run
+  `python3 scripts/goalflight_worktree_gc.py <repo> --adopt-for LABEL` to
+  preview, or add `--apply` to remove eligible seats. The label must be the
+  project's sole active controller. GC still requires a takeable pool lock,
+  a lock PID proven dead, no live owner, and a one-day idle seat; it pins HEAD
+  and quarantines dirty content before the same final removal recheck. Each
+  adopted seat is recorded in the dispatch retention audit log.
 - Disjoint write ownership belongs in the prompt. Acquire capacity before
   spawn. Ledger every worker PID/session. Continue independent chunks when one
   blocks. Merge completed chunks through normal review.

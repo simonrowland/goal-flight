@@ -185,9 +185,23 @@ def _parse_iso_datetime(value: Any) -> datetime | None:
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
-    tmp.replace(path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(json.dumps(data, indent=2) + "\n")
+            handle.flush()
+        tmp_path.replace(path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def local_mirror_last_seq(fleet_dir: Path, dispatch_id: str) -> int | None:
@@ -275,10 +289,13 @@ def _mark_meta_ingested(
     seq: int,
     epoch: object = mirror.LEGACY_EPOCH,
     lineage_identity: dict[str, Any] | None = None,
+    worktree_path: str | None = None,
 ) -> None:
     meta = _read_json_object(meta_path)
     meta["last_mirror_seq"] = seq
     meta["last_mirror_epoch"] = epoch
+    if worktree_path:
+        meta["worktree_path"] = worktree_path
     if lineage_identity is None:
         meta.pop("last_mirror_lineage_identity", None)
     else:
@@ -296,17 +313,25 @@ def _mark_meta_identity(
     *,
     pid_hint: str,
     identity_result: RemoteIdentityResult,
-) -> None:
-    meta = _read_json_object(meta_path)
-    meta["pid_hint"] = pid_hint
-    meta["last_identity_check_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    in_memory_meta = meta
+    refreshed = dict(meta or {})
+    refreshed.update(_read_json_object(meta_path))
+    refreshed["pid_hint"] = pid_hint
+    refreshed["last_identity_check_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     if identity_result.identity is not None:
-        meta["remote_pid_last_identity"] = identity_result.identity
+        refreshed["remote_pid_last_identity"] = identity_result.identity
     if identity_result.error:
-        meta["remote_pid_identity_error"] = identity_result.error
+        refreshed["remote_pid_identity_error"] = identity_result.error
     else:
-        meta.pop("remote_pid_identity_error", None)
-    _atomic_write_json(meta_path, meta)
+        refreshed.pop("remote_pid_identity_error", None)
+    _atomic_write_json(meta_path, refreshed)
+    if in_memory_meta is not None:
+        in_memory_meta.clear()
+        in_memory_meta.update(refreshed)
+        return in_memory_meta
+    return refreshed
 
 
 def _mark_meta_pid_hint(meta_path: Path, *, pid_hint: str) -> None:
@@ -455,6 +480,9 @@ def _mark_launch_recovered(
     meta["remote_pid_lstart"] = remote_lstart
     meta["remote_pid_identity"] = identity
     meta["remote_status_path"] = receipt.get("remote_status_path") or meta.get("remote_status_path")
+    worktree_path = receipt.get("worktree_path")
+    if isinstance(worktree_path, str) and worktree_path.strip():
+        meta["worktree_path"] = worktree_path.strip()
     if seq is not None:
         meta["last_mirror_seq"] = seq
     _atomic_write_json(meta_path, meta)
@@ -772,11 +800,17 @@ def ingest_dispatch_mirror(
     if not validated.ok and validated.error == mirror.ERROR_SEQ_REGRESSION:
         if validated.last_seq == last_seq and validated.epoch == last_epoch:
             if stopped_after_regression:
+                worktree_path = validated.payload.get("worktree_path")
+                if isinstance(worktree_path, str) and worktree_path.strip():
+                    meta["worktree_path"] = worktree_path.strip()
+                else:
+                    worktree_path = None
                 _mark_meta_ingested(
                     meta_path,
                     seq=int(validated.last_seq or 0),
                     epoch=validated.epoch,
                     lineage_identity=validated.lineage_identity,
+                    worktree_path=worktree_path,
                 )
             return DispatchWatchResult(
                 dispatch_id,
@@ -812,6 +846,12 @@ def ingest_dispatch_mirror(
             attempt_meta["remote_attempt_id"] = remote_attempt_id.strip()
     attempt_id = _remote_attempt_identity(dispatch_id, attempt_meta)
     validated.payload["remote_attempt_id"] = attempt_id
+    worktree_path = validated.payload.get("worktree_path")
+    if isinstance(worktree_path, str) and worktree_path.strip():
+        worktree_path = worktree_path.strip()
+        meta["worktree_path"] = worktree_path
+    else:
+        worktree_path = None
     superseded = _record_superseded_duplicate_attempt(dispatch_id, attempt_meta)
     if superseded is not None:
         note, controller_status_path = superseded
@@ -826,6 +866,7 @@ def ingest_dispatch_mirror(
         seq=int(validated.last_seq or validated.payload["seq"]),
         epoch=validated.epoch,
         lineage_identity=validated.lineage_identity,
+        worktree_path=worktree_path,
     )
     if meta.get("launch_unconfirmed") is True:
         receipt = _receipt_from_status_payload(
@@ -922,7 +963,9 @@ class SshFleetWatchTransport:
                 state_dir=str(node_entry.get("state_dir") or "~/.goal-flight"),
                 status_path=remote_status_path,
             )
-            ssh_argv = fleet_ssh.build_ssh_command(host, remote, command_class="read_status_file")
+            ssh_argv = fleet_ssh.build_ssh_command(
+                host, remote, command_class="read_status_file", repo_root=repo_root
+            )
             with fleet_ssh.node_ssh_lock(node_id, fleet_dir=self._fleet_dir):
                 run = fleet_ssh.run_ssh(ssh_argv, runner=self._runner, dry_run=self._dry_run)
         except fleet_ssh.SshAllowlistError as exc:
@@ -945,6 +988,7 @@ class SshFleetWatchTransport:
         node_id: str,
         node_entry: dict[str, Any] | None,
         receipt: dict[str, Any],
+        timeout_s: float | None = None,
     ) -> RemoteIdentityResult:
         import goalflight_fleet_ssh as fleet_ssh
 
@@ -971,9 +1015,20 @@ class SshFleetWatchTransport:
                     expected_identity if isinstance(expected_identity, dict) else None
                 ),
             )
-            ssh_argv = fleet_ssh.build_ssh_command(host, remote, command_class="pid_identity")
+            ssh_argv = fleet_ssh.build_ssh_command(
+                host,
+                remote,
+                command_class="pid_identity",
+                timeout_s=timeout_s,
+                repo_root=str(node_entry.get("repo_root") or ""),
+            )
             with fleet_ssh.node_ssh_lock(node_id, fleet_dir=self._fleet_dir):
-                run = fleet_ssh.run_ssh(ssh_argv, runner=self._runner, dry_run=self._dry_run)
+                run = fleet_ssh.run_ssh(
+                    ssh_argv,
+                    runner=self._runner,
+                    dry_run=self._dry_run,
+                    timeout_s=timeout_s,
+                )
         except fleet_ssh.SshAllowlistError as exc:
             return RemoteIdentityResult(ok=False, error=str(exc))
 
@@ -992,11 +1047,18 @@ class SshFleetWatchTransport:
                         expected_lstart=expected_lstart,
                     )
                     ssh_argv = fleet_ssh.build_ssh_command(
-                        host, remote, command_class="pid_identity"
+                        host,
+                        remote,
+                        command_class="pid_identity",
+                        timeout_s=timeout_s,
+                        repo_root=str(node_entry.get("repo_root") or ""),
                     )
                     with fleet_ssh.node_ssh_lock(node_id, fleet_dir=self._fleet_dir):
                         run = fleet_ssh.run_ssh(
-                            ssh_argv, runner=self._runner, dry_run=self._dry_run
+                            ssh_argv,
+                            runner=self._runner,
+                            dry_run=self._dry_run,
+                            timeout_s=timeout_s,
                         )
                 except fleet_ssh.SshAllowlistError as exc:
                     return RemoteIdentityResult(ok=False, error=str(exc))
@@ -1068,7 +1130,9 @@ class SshFleetWatchTransport:
                 worktree_path=worktree_path,
                 allowed_roots=allowed_roots,
             )
-            ssh_argv = fleet_ssh.build_ssh_command(host, remote, command_class="git_status_porcelain")
+            ssh_argv = fleet_ssh.build_ssh_command(
+                host, remote, command_class="git_status_porcelain", repo_root=repo_root
+            )
             with fleet_ssh.node_ssh_lock(node_id, fleet_dir=self._fleet_dir):
                 run = fleet_ssh.run_ssh(ssh_argv, runner=self._runner, dry_run=self._dry_run)
         except fleet_ssh.SshAllowlistError as exc:

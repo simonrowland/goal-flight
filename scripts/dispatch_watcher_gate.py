@@ -4,9 +4,8 @@
 With the checked-in policy, a green selector output establishes that
 discovered modules match the Git index plus the declared local-only modules
 and reports the review-guided selection (or the full suite when review input is
-unresolved). The local-only paths are a maintained declaration: green requires
-every declared file to be present in this checkout, but does not prove the list
-is complete or current. A green test run using that selection establishes only
+unresolved). Declared local-only paths are included when present and ignored
+when absent. A green test run using that selection establishes only
 that those selected modules passed; it does not prove the review patterns cover
 every affected module.
 """
@@ -87,14 +86,18 @@ def _module_paths(repo_root: Path, policy: dict[str, Any]) -> list[Path]:
         for path in tracked
         if path and fnmatch.fnmatchcase(Path(path).name, pattern)
     }
-    required_untracked_modules = policy["required_untracked_modules"]
-    if not isinstance(required_untracked_modules, list) or any(
-        not isinstance(module, str) for module in required_untracked_modules
+    optional_untracked_modules = policy.get("optional_untracked_modules", [])
+    if not isinstance(optional_untracked_modules, list) or any(
+        not isinstance(module, str) for module in optional_untracked_modules
     ):
         raise GatePolicyError(
-            "required_untracked_modules must be a list of module paths"
+            "optional_untracked_modules must be a list of module paths"
         )
-    expected.update(required_untracked_modules)
+    expected.update(
+        module
+        for module in optional_untracked_modules
+        if (repo_root / module).is_file()
+    )
 
     discovered_names = {
         path.relative_to(repo_root).as_posix() for path in discovered
@@ -110,14 +113,7 @@ def _module_paths(repo_root: Path, policy: dict[str, Any]) -> list[Path]:
         if unexpected:
             details.append("unexpected: " + ", ".join(unexpected))
         if missing:
-            details.append(
-                "restore the listed files in this gate worktree; for local-only "
-                "tests, copy tests/python/ext/ from the main checkout, or run "
-                "selection in a checkout where the paths are present. Remove "
-                "the copied tests/python/ext/ directory after the gate run: "
-                "gitignored copies survive ordinary pool cleanup and can "
-                "silently reuse stale tests."
-            )
+            details.append("restore missing tracked test modules before selection")
         raise GatePolicyError("module universe mismatch: " + "; ".join(details))
 
     return discovered

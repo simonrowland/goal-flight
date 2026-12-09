@@ -827,6 +827,11 @@ def _record_acp_ledger_state(
                     worktree_path=recorded_worktree_path,
                     worktree_base=recorded_worktree_base,
                     lock_holder=payload.get("lock_holder"),
+                    engine_pid=(
+                        payload.get("engine_pid")
+                        if payload.get("engine_pid") == worker_pid
+                        else None
+                    ),
                     controller_pid=controller_pid,
                     controller_session_id=controller_session_id,
                     controller_label=controller_label,
@@ -2304,6 +2309,7 @@ async def spawn_and_handshake_with_retry(
     permission_user_timeout_s: float | None = None,
     permission_policy: Callable[[Any, list[Any], str | None], str] | None = None,
     os_sandbox: str = OS_SANDBOX_OFF,
+    cursor_data_dir: str | None = None,
     session_model: str | None = None,
     env: dict[str, str] | None = None,
     stderr_capture: AgentStderrCapture | None = None,
@@ -2353,6 +2359,7 @@ async def spawn_and_handshake_with_retry(
                 permission_user_timeout_s=permission_user_timeout_s,
                 permission_policy=permission_policy,
                 os_sandbox=os_sandbox,
+                cursor_data_dir=cursor_data_dir,
                 env=env,
                 pass_fds=pass_fds,
             )
@@ -4517,6 +4524,9 @@ async def _run_acp_dispatch_impl(
         nonlocal proc, worker_spawn_attempted
         proc = p  # publish to heartbeat/note_event/on_idle closures + finally
         worker_spawn_attempted = True
+        dispatch_args = getattr(cfg, "_dispatch_args", None)
+        if dispatch_args is not None:
+            dispatch_args._worker_spawn_attempted = True
         pgid = process_group_id(p.pid) or p.pid
         # Capacity attachment is the admission truth and must precede RUNNING.
         # Any failure propagates to spawn_and_handshake_with_retry, whose
@@ -4734,7 +4744,7 @@ async def _run_acp_dispatch_impl(
                 error=f"{type(e).__name__}: {e}",
             )
             return payload
-        goalflight_cursor.isolate_context_mode(
+        cursor_owned_data_dir = goalflight_cursor.isolate_context_mode(
             cfg.agent, spawn_env, cwd=worker_cwd, dispatch_id=dispatch_id,
         )
         try:
@@ -4746,6 +4756,7 @@ async def _run_acp_dispatch_impl(
                     os_sandbox=os_sandbox_profile,
                     agent=cfg.agent,
                     environment=spawn_env,
+                    cursor_data_dir=cursor_owned_data_dir,
                 )
         except OsSandboxError as e:
             await update_status(state="blocked_os_sandbox", error=str(e))
@@ -4944,6 +4955,7 @@ async def _run_acp_dispatch_impl(
                     permission_user_timeout_s=getattr(cfg, "permission_user_timeout_s", None),
                     permission_policy=permission_policy,
                     os_sandbox=spawn_os_sandbox_profile,
+                    cursor_data_dir=cursor_owned_data_dir,
                     session_model=getattr(cfg, "model", None),
                     env=spawn_env,
                     stderr_capture=agent_stderr_capture,
@@ -5017,6 +5029,8 @@ async def _run_acp_dispatch_impl(
             dispatch_id,
             proc.pid,
         )
+        if getattr(conn, "engine_pid", None) == proc.pid:
+            payload["engine_pid"] = proc.pid
         record_ledger_state(worker_pid=proc.pid, state="running")
         activity.reset_progress_clock(active_monotonic())
         heartbeat_task = asyncio.create_task(heartbeat_loop())
@@ -6245,6 +6259,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         if not _admit_dispatch_disk_floor():
+            print("NOT LAUNCHED: launch refused or failed before allocation or spawn", flush=True)
             return 75
         _refuse_configured_model(args.model, args.agent)
     except DispatchUsageError as exc:

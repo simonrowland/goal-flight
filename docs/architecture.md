@@ -65,6 +65,19 @@ Provider/session limits are cooldowns. A host session limit or provider rate
 limit (for example Claude, Codex, or Grok) blocks future acquire attempts
 before a worker is spawned.
 
+`~/.goal-flight/capacity.local.json` may set
+`account_project_allowlist.grok.<account>` to absolute project roots. This is a
+positive allowlist for Grok accounts: an account omitted from the map remains
+unrestricted, while a listed account may launch only from those Git project
+identities. Account policy and caps follow the resolved `.grok` credential
+directory's filesystem identity, so filesystem aliases share the same policy.
+The dispatcher and ACP client check the final credential environment against
+the worker's actual cwd at credential binding and ACP session changes. A
+Codex/other-engine restriction is a configuration error. Doctor and dispatcher
+startup warn when the controller's ambient Grok credentials are restricted;
+workers must get credentials through the binding path because inherited
+restricted credentials are outside that guard.
+
 `python3 scripts/goalflight_capacity.py release --lease-id <id> --reason <text>`
 releases only when worker evidence proves release safe; `--keep` retains the
 terminal lease in history. Automatic cleanup never overrides unknown identity.

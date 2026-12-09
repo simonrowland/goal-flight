@@ -28,6 +28,7 @@ EXPECTED_ADAPTERS = {
     "grok",
     "grok-bot",
     "moonshot",
+    "muse",
     "gemini",
     "qwen",
     "opencode",

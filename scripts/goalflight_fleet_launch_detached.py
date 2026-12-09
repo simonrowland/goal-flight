@@ -33,10 +33,14 @@ from goalflight_liveness import reset_status_lineage
 
 ENV_ALLOW_EXACT = frozenset(
     {
-        # claude-code-cli-acp reads the headless subscription OAuth token from this
-        # env var (set on the node, e.g. ~/.zshenv). Exact-key, NOT a CLAUDE_ prefix:
-        # ferry only the credential, not other CLAUDE_CODE_* config that could alter
-        # worker behavior. Never serialized to a marker/receipt/log (see _launch).
+        # Remote Claude workers are disabled by owner policy. An export in a shell
+        # startup file reaches every non-interactive SSH shell, so any `set` or `env`
+        # there prints the credential. Re-enabling needs a launcher that reads the
+        # secret from a mode-0600 file at spawn time and applies it only to the
+        # `claude` exec's environment, never exporting it into the worker shell. That
+        # launcher is not built here.
+        # Keep this exact-key allow-list entry; never ferry other CLAUDE_CODE_* config
+        # that could alter worker behavior. Never serialized to a marker/receipt/log.
         "CLAUDE_CODE_OAUTH_TOKEN",
         "CODEX_HOME",
         "HOME",

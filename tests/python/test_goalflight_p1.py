@@ -972,7 +972,7 @@ def test_carrier_read_state_refuses_writes_when_the_carrier_is_unreadable(
     assert path.read_bytes() == original
 
 
-def test_task_nudge_coalesces_through_tolerant_carrier_transaction(
+def test_task_nudge_appends_through_tolerant_carrier_transaction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _set_state_env(monkeypatch, tmp_path)
@@ -997,8 +997,16 @@ def test_task_nudge_coalesces_through_tolerant_carrier_transaction(
     dispatch_id = task._next_nudge_dispatch_id(project)
     inbox = messages.inbox_path(tmp_path / "messages", dispatch_id)
     loaded = messages.read_envelopes(inbox)
-    assert [item["type"] for item in loaded] == ["status", "user_need"]
-    assert loaded[-1]["payload"]["frontier_ids"] == ["second"]
+    assert [item["type"] for item in loaded] == [
+        "user_need",
+        "status",
+        "user_need",
+    ]
+    assert [item["payload"].get("frontier_ids") for item in loaded] == [
+        ["first"],
+        None,
+        ["second"],
+    ]
     assert not (inbox.parent / f".{dispatch_id}.lock").exists()
     assert messages.mail_lock_path(inbox).exists()
 

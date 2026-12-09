@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import gzip
+import json
 from pathlib import Path
 import re
 from typing import BinaryIO
+import zlib
 
 import goalflight_dispatch_states
 import goalflight_rate_pressure
@@ -14,6 +16,7 @@ import goalflight_rate_pressure
 RATE_LIMIT_TAIL_BYTES = 2048
 FINAL_RECONCILIATION_TAIL_BYTES = 10 * 1024 * 1024
 WORKER_DEATH_CAUSE_TAIL_BYTES = 16 * 1024
+MUSE_TERMINAL_KINDS = frozenset({"completed", "failed", "cancelled"})
 
 WORKER_DEATH_CAUSE_NO_EVIDENCE = "no_evidence"
 _UPSTREAM_NETWORK_DEATH_SEQUENCE = (
@@ -231,6 +234,142 @@ def read_tail_excerpt(path: Path, max_bytes: int = RATE_LIMIT_TAIL_BYTES) -> str
             return f.read(max_bytes).decode("utf-8", errors="replace")
     except OSError:
         return ""
+
+
+def parse_muse_jsonl_record(line: str) -> dict | None:
+    """Recognize one Muse JSONL event without treating arbitrary JSON as one."""
+    try:
+        record = json.loads(line)
+    except (TypeError, ValueError):
+        return None
+    if (
+        not isinstance(record, dict)
+        or not isinstance(record.get("stream"), dict)
+        or not isinstance(record.get("payload_type"), str)
+    ):
+        return None
+    return record
+
+
+def muse_terminal_text_lines(line: str) -> list[str]:
+    """Return final assistant text for marker scanning, ignoring stream deltas.
+
+    A delta can end with a marker before the run itself has completed. Only the
+    schema-defined completed terminal is authoritative; failed and cancelled
+    terminals therefore cannot turn partial output into a success marker.
+    """
+    record = parse_muse_jsonl_record(line)
+    if record is None:
+        return []
+    payload = record.get("payload")
+    if (
+        record.get("payload_type") != "run.terminal.completed"
+        or not isinstance(payload, dict)
+        or payload.get("terminal") != "completed"
+    ):
+        return []
+    text = payload.get("text")
+    return text.splitlines() if isinstance(text, str) else []
+
+
+def muse_terminal_from_tail(path: Path) -> tuple[str, str | None] | None:
+    """Read Muse's last completed/failed/cancelled terminal from a dispatch tail."""
+    terminal = None
+    text = read_tail_excerpt(path, FINAL_RECONCILIATION_TAIL_BYTES)
+    for line in text.splitlines():
+        record = parse_muse_jsonl_record(line)
+        if record is None:
+            continue
+        payload_type = record.get("payload_type")
+        payload = record.get("payload")
+        if not isinstance(payload_type, str) or not payload_type.startswith("run.terminal."):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        kind = payload.get("terminal")
+        if (
+            kind not in MUSE_TERMINAL_KINDS
+            or payload_type != f"run.terminal.{kind}"
+        ):
+            continue
+        final_text = payload.get("text")
+        terminal = (kind, final_text if isinstance(final_text, str) else None)
+    return terminal
+
+
+def muse_completed_text_from_tail(path: Path) -> str | None:
+    terminal = muse_terminal_from_tail(path)
+    if terminal is None or terminal[0] != "completed":
+        return None
+    return terminal[1]
+
+
+def muse_failure_from_tail(path: Path) -> dict | None:
+    """Return Muse failure evidence, or explicitly defer when its tail is unreadable."""
+    contributor_models: set[str] = set()
+    terminal = None
+    try:
+        with open_tail_reader(path) as stream:
+            for raw_line in stream:
+                line = (
+                    raw_line.decode("utf-8", errors="replace")
+                    if isinstance(raw_line, bytes)
+                    else raw_line
+                )
+                record = parse_muse_jsonl_record(line)
+                if record is None:
+                    continue
+                if record.get("payload_type") == "run.usage":
+                    payload = record.get("payload")
+                    entries = payload.get("models") if isinstance(payload, dict) else None
+                    if isinstance(entries, list):
+                        for entry in entries:
+                            model = entry.get("model") if isinstance(entry, dict) else None
+                            if isinstance(model, str) and model.endswith("-contributor"):
+                                contributor_models.add(model)
+                    continue
+                payload_type = record.get("payload_type")
+                payload = record.get("payload")
+                if (
+                    isinstance(payload_type, str)
+                    and payload_type.startswith("run.terminal.")
+                    and isinstance(payload, dict)
+                ):
+                    kind = payload.get("terminal")
+                    if (
+                        kind in MUSE_TERMINAL_KINDS
+                        and payload_type == f"run.terminal.{kind}"
+                    ):
+                        text = payload.get("text")
+                        terminal = (kind, text if isinstance(text, str) else None)
+    except (OSError, EOFError, zlib.error) as exc:
+        return {
+            "state": "policy_evidence_unknown",
+            "reason": (
+                "muse_policy_evidence_unknown: tail read failed "
+                f"({type(exc).__name__})"
+            ),
+        }
+    contributor_models = sorted(contributor_models)
+    if contributor_models:
+        reason = (
+            "muse_policy_violation: run.usage reported contributor model(s): "
+            + ", ".join(contributor_models)
+        )
+        return {
+            "state": "failed",
+            "reason": reason,
+            "muse_policy_violation": {"models": contributor_models},
+        }
+    if terminal and terminal[0] == "failed":
+        text = terminal[1] or ""
+        reason = f"muse_terminal_failed: {text}" if text else "muse_terminal_failed"
+        return {
+            "state": "failed",
+            "reason": reason,
+            "muse_terminal": {"kind": "failed", "text": text},
+        }
+    return None
 
 
 # Compatibility export, not a second analyzer.

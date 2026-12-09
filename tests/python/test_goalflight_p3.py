@@ -799,15 +799,14 @@ def test_cursor_peek_and_server_validated_cas_deliver_remainder(
         addressee=messages.controller_addressee("controller", project_root=project),
         seq=2,
     )
-    replacement = messages.post_message(
+    appended = messages.post_message(
         dispatch_id="replace-stream",
         msg_type="controller-notice",
         payload={"text": "new"},
         messages_dir=messages_dir,
         source={"node": "test-node", "adapter": "test", "transport": "controller"},
         addressee=messages.controller_addressee("controller", project_root=project),
-        seq=1,
-        replace_if=lambda envelope: envelope["id"] == original["envelope"]["id"],
+        seq=3,
     )
     replacement_rows = [
         row
@@ -815,27 +814,38 @@ def test_cursor_peek_and_server_validated_cas_deliver_remainder(
         if row["stream_id"] == "replace-stream"
     ]
     assert {row["event_uuid"] for row in replacement_rows} == {
-        replacement["envelope"]["id"],
+        original["envelope"]["id"],
         later["envelope"]["id"],
+        appended["envelope"]["id"],
     }
-    assert replacement["envelope"]["seq"] == 3
+    assert appended["envelope"]["seq"] == 3
     replacement_peek = authority.cursor_peek("controller", nonce=lease.nonce, limit=1)
-    assert [row["stream_seq"] for row in replacement_peek.items] == [2]
+    assert [row["stream_seq"] for row in replacement_peek.items] == [1]
     assert authority.advance_cursor(
         "controller",
         nonce=lease.nonce,
         expected_cursor_version=replacement_peek.cursor_version,
         expected_stream_snapshots=replacement_peek.stream_snapshots,
-        advances={"replace-stream": 2},
+        advances={"replace-stream": 1},
         actor="test-controller",
     ).committed
     later_peek = authority.cursor_peek("controller", nonce=lease.nonce, limit=1)
-    assert [row["stream_seq"] for row in later_peek.items] == [3]
+    assert [row["stream_seq"] for row in later_peek.items] == [2]
     assert authority.advance_cursor(
         "controller",
         nonce=lease.nonce,
         expected_cursor_version=later_peek.cursor_version,
         expected_stream_snapshots=later_peek.stream_snapshots,
+        advances={"replace-stream": 2},
+        actor="test-controller",
+    ).committed
+    final_peek = authority.cursor_peek("controller", nonce=lease.nonce, limit=1)
+    assert [row["stream_seq"] for row in final_peek.items] == [3]
+    assert authority.advance_cursor(
+        "controller",
+        nonce=lease.nonce,
+        expected_cursor_version=final_peek.cursor_version,
+        expected_stream_snapshots=final_peek.stream_snapshots,
         advances={"replace-stream": 3},
         actor="test-controller",
     ).committed
@@ -1963,7 +1973,7 @@ def test_battery_transient_throttle_fixture_is_addressed_and_wakes_owner(
     tmp_path: Path,
 ) -> None:
     _set_state_env(monkeypatch, tmp_path)
-    project = tmp_path / "battery-tool-v2"
+    project = tmp_path / "sample-tool-v2"
     project.mkdir()
     authority = journal.open_or_create_journal(project)
     owner = _claim(authority, "battery-engine")
@@ -2592,8 +2602,26 @@ def test_listen_task_store_missing_carrier_rechecks_delivery_owner(
         assert current[0]["recipient_label"] == owner_label
 
     if superseded:
-        # Production coalescing removes this same-kind carrier after projection.
+        # Recreate the legacy coalescing order: withdraw the assignment, then
+        # rewrite the carrier to retain only the replacement snapshot.
         task.post_done_suggest_nudge(["t-2"], project, "worker-b-next")
+        current = authority.read_all(
+            "SELECT recipient_label FROM delivery_events WHERE event_uuid = ?",
+            (row["event_uuid"],),
+        )
+        assert len(current) == 1
+        assert authority.withdraw_delivery_event(
+            recipient_label=str(current[0]["recipient_label"]),
+            origin_node=str(row["origin_node"]),
+            event_uuid=str(row["event_uuid"]),
+        ).committed
+        messages.update_envelopes(
+            Path(str(row["carrier_path"])),
+            lambda rows: (
+                [item for item in rows if item.get("id") != row["event_uuid"]],
+                None,
+            ),
+        )
     else:
         # The live wildcard or exact local assignment has a corrupt carrier.
         messages.update_envelopes(Path(str(row["carrier_path"])), lambda _rows: ([], None))
@@ -2628,6 +2656,188 @@ def test_listen_task_store_missing_carrier_rechecks_delivery_owner(
         ), "carrier compaction must durably withdraw even an adopted assignment"
 
 
+def test_task_store_summary_burst_keeps_every_assigned_row(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import goalflight_task as task
+
+    _set_state_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("GOALFLIGHT_DISABLE_NUDGES", raising=False)
+    project = _project(tmp_path)
+    authority = journal.open_or_create_journal(project)
+    dispatch_id = task._next_nudge_dispatch_id(project)
+
+    for index in range(20):
+        frontier = [f"t-{item}" for item in range(index + 1)]
+        task._post_task_store_nudge(
+            project_root=project,
+            nudge_kind=task.NEXT_NUDGE_KIND,
+            dedup_suffix=f"burst-{index}",
+            text=f"{len(frontier)} parallel-ready",
+            payload={"frontier_ids": frontier},
+            transport="next-frontier",
+        )
+
+    carrier = messages.inbox_path(tmp_path / "messages", dispatch_id)
+    envelopes = messages.read_envelopes(carrier)
+    assert [item["seq"] for item in envelopes] == list(range(1, 21))
+    burst_assignments = authority.pending_delivery_events("lane-a", waking_only=False)
+    assert {int(item["stream_seq"]) for item in burst_assignments if item["stream_id"] == dispatch_id} == set(range(1, 21))
+    assert {str(item["event_uuid"]) for item in burst_assignments if item["stream_id"] == dispatch_id} == {
+        item["id"] for item in envelopes
+    }
+    assert all(item["projected_at"] is not None for item in burst_assignments if item["stream_id"] == dispatch_id)
+
+
+def test_post_message_has_no_replace_if_api() -> None:
+    import inspect
+
+    assert "replace_if" not in inspect.signature(messages.post_message).parameters
+
+
+def test_wedged_carrier_scanner_reports_missing_projected_rows_read_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _set_state_env(monkeypatch, tmp_path)
+    project = _project(tmp_path)
+    authority = journal.open_or_create_journal(project)
+    carrier = tmp_path / "messages" / "task-store:scanner-test.jsonl"
+    assigned = authority.record_delivery_event(
+        recipient_label="lane-a",
+        origin_node="local",
+        event_uuid=str(uuid.uuid4()),
+        stream_id="task-store:scanner-test",
+        stream_seq=1,
+        carrier_path=carrier,
+        event_type="user_need",
+        wake_class="quiet",
+        created_at=journal.utc_now(),
+    )
+    assert assigned.committed and assigned.value is not None
+    assert authority.mark_delivery_projected(
+        recipient_label="lane-a",
+        origin_node="local",
+        event_uuid=str(assigned.value["event_uuid"]),
+    ).committed
+    before = authority.read_all("SELECT COUNT(*) AS n FROM delivery_events")
+    scan = messages.scan_wedged_carriers()
+    after = authority.read_all("SELECT COUNT(*) AS n FROM delivery_events")
+    assert int(before[0]["n"]) == int(after[0]["n"])
+    assert any(
+        item["stream_id"] == "task-store:scanner-test"
+        and item["stream_seq"] == 1
+        and item["recipient_label"] == "lane-a"
+        and item["origin_node"] == "local"
+        for item in scan["findings"]
+    )
+    malformed_carrier = tmp_path / "messages" / "task-store:malformed-scan.jsonl"
+    malformed_carrier.parent.mkdir(parents=True, exist_ok=True)
+    malformed_carrier.write_text("{broken json\n", encoding="utf-8")
+    malformed_event = authority.record_delivery_event(
+        recipient_label="lane-a",
+        origin_node="local",
+        event_uuid=str(uuid.uuid4()),
+        stream_id="task-store:malformed-scan",
+        stream_seq=1,
+        carrier_path=malformed_carrier,
+        event_type="user_need",
+        wake_class="quiet",
+        created_at=journal.utc_now(),
+    )
+    assert malformed_event.committed and malformed_event.value is not None
+    assert authority.mark_delivery_projected(
+        recipient_label="lane-a",
+        origin_node="local",
+        event_uuid=str(malformed_event.value["event_uuid"]),
+    ).committed
+    scan = messages.scan_wedged_carriers()
+    assert any(item["carrier_path"] == str(malformed_carrier) for item in scan["malformed"])
+    assert not messages.quarantine_path(malformed_carrier).exists()
+
+
+@pytest.mark.parametrize(
+    ("hole_type", "adapter"),
+    [("user_need", "task-store"), ("status", "pytest")],
+    ids=["summary-hole", "non-summary-hole"],
+)
+def test_field_shaped_missing_carrier_hole_is_reported_and_stays_stuck(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    hole_type: str,
+    adapter: str,
+) -> None:
+    _set_state_env(monkeypatch, tmp_path)
+    project = _project(tmp_path)
+    authority = journal.open_or_create_journal(project)
+    stream_id = "task-store:field-shape"
+    carrier = messages.inbox_path(tmp_path / "messages", stream_id)
+    assigned_rows: dict[int, dict] = {}
+
+    for sequence in [274, *range(277, 284)]:
+        missing = 277 <= sequence <= 281
+        event_type = hole_type if missing else "user_need"
+        event_uuid = str(uuid.uuid4())
+        assigned = authority.record_delivery_event(
+            recipient_label="lane-a",
+            origin_node="local",
+            event_uuid=event_uuid,
+            stream_id=stream_id,
+            stream_seq=sequence,
+            carrier_path=carrier,
+            event_type=event_type,
+            wake_class="quiet",
+            created_at=journal.utc_now(),
+        )
+        assert assigned.committed and assigned.value is not None
+        assigned_rows[sequence] = dict(assigned.value)
+        assert authority.mark_delivery_projected(
+            recipient_label="lane-a",
+            origin_node="local",
+            event_uuid=event_uuid,
+        ).committed
+
+    carrier_envelopes = []
+    for sequence in (274, 282, 283):
+        event = assigned_rows[sequence]
+        carrier_envelopes.append(
+            {
+                "schema": "goalflight.message.v1",
+                "schema_version": 1,
+                "id": event["event_uuid"],
+                "dispatch_id": stream_id,
+                "seq": sequence,
+                "ts": journal.utc_now(),
+                "source": {"node": "local", "adapter": adapter, "transport": "test"},
+                "type": event["event_type"],
+                "priority": "urgent",
+                "payload": {"project_root": str(project.resolve()), "text": "snapshot"},
+            }
+        )
+    carrier.parent.mkdir(parents=True, exist_ok=True)
+    carrier.write_text(
+        "".join(messages.serialize_envelope_line(item) for item in carrier_envelopes),
+        encoding="utf-8",
+    )
+
+    scan = messages.scan_wedged_carriers()
+    reported = {
+        int(item["stream_seq"])
+        for item in scan["findings"]
+        if item["project_root"] == str(project.resolve())
+        and item["stream_id"] == stream_id
+    }
+    assert reported == set(range(277, 282))
+    for sequence in range(277, 282):
+        with pytest.raises(messages.MessageError, match="STUCK: carrier delivery is not reportable"):
+            messages._listener_envelope(
+                authority,
+                assigned_rows[sequence],
+                controller_label="lane-a",
+            )
+
+
 @pytest.mark.parametrize("withdrawn", [False, True], ids=["live", "withdrawn"])
 def test_missing_unprojected_carrier_remains_loud(
     monkeypatch: pytest.MonkeyPatch,
@@ -2638,13 +2848,33 @@ def test_missing_unprojected_carrier_remains_loud(
     project = _project(tmp_path)
     authority = journal.open_or_create_journal(project)
     event_id = str(uuid.uuid4())
-    carrier = tmp_path / "messages" / "unprojected.jsonl"
+    stream_id = "task-store:unprojected"
+    carrier = tmp_path / "messages" / f"{stream_id}.jsonl"
     assigned = authority.record_delivery_event(
         recipient_label="lane-a", origin_node="local", event_uuid=event_id,
-        stream_id="unprojected", stream_seq=1, carrier_path=carrier,
-        event_type="user_need", wake_class="waking", created_at=journal.utc_now(),
+        stream_id=stream_id, stream_seq=1, carrier_path=carrier,
+        event_type="status", wake_class="quiet", created_at=journal.utc_now(),
     )
     assert assigned.committed and assigned.value is not None
+    later_snapshot = {
+        "schema": "goalflight.message.v1",
+        "schema_version": 1,
+        "id": str(uuid.uuid4()),
+        "dispatch_id": stream_id,
+        "seq": 2,
+        "ts": journal.utc_now(),
+        "source": {"node": "local", "adapter": "task-store", "transport": "next-frontier"},
+        "type": "user_need",
+        "priority": "urgent",
+        "payload": {
+            "project_root": str(project.resolve()),
+            "nudge_kind": "parallel-ready",
+            "frontier_ids": ["t-1", "t-2"],
+            "text": "2 parallel-ready",
+        },
+    }
+    carrier.parent.mkdir(parents=True, exist_ok=True)
+    carrier.write_text(messages.serialize_envelope_line(later_snapshot), encoding="utf-8")
     if withdrawn:
         assert authority.withdraw_delivery_event(
             recipient_label="lane-a", origin_node="local", event_uuid=event_id,
@@ -2655,9 +2885,9 @@ def test_missing_unprojected_carrier_remains_loud(
     # path:seq misleadingly sends operators to a nonexistent physical row.
     diagnostic = str(caught.value)
     assert f"event_uuid={event_id}" in diagnostic
-    assert "carrier row absent" in diagnostic
-    assert "projection/withdrawal evidence incomplete" in diagnostic
-    assert str(authority.path) in diagnostic
+    assert "valid carrier row does not match the journal delivery identity" in diagnostic
+    assert "STUCK: carrier delivery is not reportable" in diagnostic
+    assert str(carrier) in diagnostic
     row = dict(assigned.value)
     errors: list[dict[str, object]] = []
     assert messages._envelopes_with_rows(

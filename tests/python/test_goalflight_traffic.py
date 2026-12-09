@@ -13,6 +13,29 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import goalflight_traffic as traffic  # noqa: E402
 
 
+def test_status_scan_skips_file_deleted_after_listing(tmp_path: Path, monkeypatch) -> None:
+    dispatch_dir = tmp_path / "dispatch"
+    dispatch_dir.mkdir()
+    vanished = dispatch_dir / "vanished.status.json"
+    survivor = dispatch_dir / "survivor.status.json"
+    vanished.write_text('{"dispatch_id":"vanished"}', encoding="utf-8")
+    survivor.write_text('{"dispatch_id":"survivor"}', encoding="utf-8")
+    original = Path.read_text
+
+    def delete_during_read(path: Path, *args, **kwargs):
+        if path == vanished:
+            path.unlink()
+            raise FileNotFoundError(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", delete_during_read)
+    payloads, error, count = traffic._dispatch_status_payloads(dispatch_dir, limit=0)
+
+    assert error is None
+    assert count == 0
+    assert [row["dispatch_id"] for row in payloads] == ["survivor"]
+
+
 def test_live_traffic_excludes_terminal_and_pid_reused_dispatches(
     tmp_path: Path, monkeypatch, capsys
 ):
@@ -696,6 +719,7 @@ def test_traffic_reads_terminal_skipping_ledger_and_bounds_status_scan(
     assert observed == {
         "skip_terminal": True,
         "recent_window_days": traffic.goalflight_ledger.STATUS_RECENT_WINDOW_DAYS,
+        "vanished": "absent",
     }
     assert read_payloads <= traffic.STATUS_SCAN_LIMIT
 

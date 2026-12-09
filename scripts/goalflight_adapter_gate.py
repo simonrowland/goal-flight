@@ -94,6 +94,23 @@ def manifest_forbidden_patterns(adapter: dict[str, Any]) -> list[str]:
     patterns = list(DEFAULT_FORBIDDEN_ARG_PATTERNS)
     if not isinstance(adapter, dict):
         return patterns
+    permission_surface = adapter.get("permission_surface")
+    os_sandbox = (
+        permission_surface.get("os_sandbox")
+        if isinstance(permission_surface, dict)
+        else None
+    )
+    if (
+        adapter.get("agent_id") == "muse"
+        and isinstance(os_sandbox, dict)
+        and os_sandbox.get("implementation") == "runner:sandbox-exec"
+        and isinstance(os_sandbox.get("supported_profiles"), list)
+        and "workspace-write" in os_sandbox["supported_profiles"]
+    ):
+        # Muse must disable its proxy-only nested sandbox so it can reach the
+        # linked-worktree Git roots; its dispatch path always enforces the
+        # outer Goal Flight Seatbelt profile before the CLI runs.
+        patterns = [pattern for pattern in patterns if pattern != "--disable-sandbox"]
     declared = (
         adapter.get("invocation", {})
         .get("exec", {})

@@ -409,10 +409,11 @@ def _try_hold_seat_locks(
 
 
 def _seat_has_open_handles(
-    seat: Path, timeout: float, *, deadline: float | None = None
+    seat: Path, timeout: float, *, deadline: float | None = None, all_users: bool = False
 ) -> bool:
+    user_filter = [] if all_users else ["-u", str(os.getuid())]
     result = goalflight_subprocess.run_with_deadline(
-        ["lsof", "-a", "-u", str(os.getuid()), "+D", str(seat), "-Fp0"],
+        ["lsof", "-a", *user_filter, "+D", str(seat), "-Fp0"],
         check=False, capture_output=True, timeout=timeout,
         deadline=deadline,
     )

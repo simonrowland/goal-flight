@@ -387,23 +387,32 @@ def run_node_auth_probe(
         payload = run_local_auth_probe(account_key, billing_doc, runner=runner, iso_now=iso_now)
         payload["node_id"] = node_id
     else:
+        provider = provider_for_account(account_key, billing_doc)
         remote = fleet_ssh.build_remote_command(
             "auth_probe",
             repo_root=repo_root,
             state_dir=str(node.get("state_dir") or "~/.goal-flight"),
-            account_key=account_key,
+            account_key=f"{provider}/{account_key}",
         )
-        ssh_argv = fleet_ssh.build_ssh_command(host, remote, command_class="auth_probe")
+        ssh_argv = fleet_ssh.build_ssh_command(
+            host, remote, command_class="auth_probe", repo_root=repo_root
+        )
         result = fleet_ssh.run_ssh(ssh_argv, runner=ssh_runner, dry_run=False)
         remote_payload = _remote_probe_payload_from_stdout(str(result.get("stdout") or ""))
         if remote_payload is not None:
             payload = remote_payload
         elif not result["ok"]:
+            stderr = str(result.get("stderr") or "")
+            if (
+                fleet_ssh.VERSION_PREFLIGHT_ERROR in stderr
+                or fleet_ssh.VERSION_PREFLIGHT_TIMEOUT_MARKER in stderr
+            ):
+                raise ValueError(stderr.strip())
             payload = {
                 "schema": AUTH_PROBE_SCHEMA,
                 "node_id": node_id,
                 "account_key": account_key,
-                "provider": provider_for_account(account_key, billing_doc),
+                "provider": provider,
                 "status": INCONCLUSIVE_STATUS,
                 "exit_code": result.get("exit_code", 1),
                 "stderr_tail": str(result.get("stderr", ""))[-400:],
@@ -417,12 +426,15 @@ def run_node_auth_probe(
                 "schema": AUTH_PROBE_SCHEMA,
                 "node_id": node_id,
                 "account_key": account_key,
-                "provider": provider_for_account(account_key, billing_doc),
+                "provider": provider,
                 "status": INCONCLUSIVE_STATUS,
                 "probed_at": iso_now,
                 "mode": "remote",
                 "detail": "invalid probe JSON",
             }
+        if remote_payload is not None:
+            payload["account_key"] = account_key
+            payload["provider"] = provider
         payload.setdefault("node_id", node_id)
         payload.setdefault("account_key", account_key)
         payload.setdefault("mode", "remote")

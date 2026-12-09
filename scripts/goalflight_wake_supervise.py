@@ -111,6 +111,7 @@ STDOUT_BACKPRESSURE_BUDGET_S = 5.0
 DEFAULT_SUPERVISOR_HEARTBEAT_S = 3600.0
 MIN_SUPERVISOR_HEARTBEAT_S = 60.0
 MAX_SUPERVISOR_HEARTBEAT_S = 4.0 * 3600
+LOCK_OBSERVATION_INTERVAL_S = 5.0
 PERSISTENT_BACKUP_SLOTS_ENV = "GOALFLIGHT_PERSISTENT_BACKUP_SLOTS"
 # ``follow`` writes a heartbeat before computing a possibly changed frontier.
 # Hold the beat briefly so one pipe-read split does not create two wakes. The
@@ -2251,6 +2252,7 @@ class RealHost:
         self._env = env
         self._nonce_reader = nonce_reader
         self._children: list[RealChild] = []
+        self._last_lock_observation_at: float | None = None
         self._stop = False
         self._journal_holder: _JournalWALHolder | None = None
         self._stdout_detector = _PeerLossDetector()
@@ -2353,6 +2355,13 @@ class RealHost:
         ]
         if not alive:
             return
+        now = time.monotonic()
+        if (
+            self._last_lock_observation_at is not None
+            and now - self._last_lock_observation_at < LOCK_OBSERVATION_INTERVAL_S
+        ):
+            return
+        self._last_lock_observation_at = now
         try:
             waiters = wake.live_waiters(
                 self.project_root,
@@ -3214,6 +3223,29 @@ def cmd_supervise(
         # Read-only and without contention waits: mail/peer handling must stay
         # responsive even when the journal cannot currently establish identity.
         return reader._cursor_rewinds(label)
+
+    def live_lease_nonce() -> str | None | UnreadableNonce:
+        # Reuse the supervisor's fenced persistent reader. Calling
+        # probe_live_session() on each child event re-resolves the Git root and
+        # opens a new reader every time through the supervisor loop.
+        try:
+            lease = reader.active_lease(label)
+        except goalflight_journal.JournalDisappeared:
+            return None
+        except goalflight_journal.JournalUpgradeRequired:
+            raise
+        except (OSError, goalflight_journal.JournalError, sqlite3.Error):
+            return UNREADABLE_NONCE
+        if lease is None:
+            return None
+        liveness = sessions._lease_holder_liveness(lease)
+        if liveness is None or liveness.alive is None:
+            return UNREADABLE_NONCE
+        if liveness.alive is not True:
+            return None
+        return lease.nonce
+
+    host._nonce_reader = live_lease_nonce
 
     try:
         # Independent of the lazy mail reader: attach before the first mail.

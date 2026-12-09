@@ -30,6 +30,7 @@ run_self_test() {
   trap 'rm -rf "$tmp_dir"' EXIT INT TERM
   status_dir="$tmp_dir/dispatch"
   mkdir -p "$status_dir"
+  export GOALFLIGHT_STATE_DIR="$tmp_dir/state"
   export GOALFLIGHT_TASK_STORE_DIR="$tmp_dir/task-store"
   export GOALFLIGHT_JOURNAL_DIR="$tmp_dir/journal"
   export GOALFLIGHT_MESSAGES_DIR="$tmp_dir/messages"
@@ -37,6 +38,9 @@ run_self_test() {
   export GOALFLIGHT_CAPACITY_CONF=/dev/null
   export GOALFLIGHT_PROCESS_ROLE=dashboard
   export GOALFLIGHT_TEST_MODE=1
+  unset GOALFLIGHT_CONTROLLER_LABEL
+  unset GOALFLIGHT_CONTROLLER_PID
+  unset GOALFLIGHT_CONTROLLER_SESSION_ID
   payload='{"hook_event_name":"SessionStart","source":"startup","cwd":"'"$repo_root"'"}'
   hook_shell=${GOALFLIGHT_WATCHDOG_SELFTEST_SHELL:-/bin/sh}
 
@@ -83,22 +87,10 @@ EOF
 d=json.load(sys.stdin)
 ctx=d["hookSpecificOutput"]["additionalContext"]
 assert d["hookSpecificOutput"]["hookEventName"] == "SessionStart"
-assert "CronList" in ctx and "CronCreate" in ctx
-assert "goalflight-watchdog-prompt.md" in ctx
-assert "ARM THE EVENT WAKE FIRST" not in ctx
-assert "RESOLVE CONTROLLER OWNERSHIP FIRST" in ctx
-assert "reason `role_does_not_claim`" in ctx
-assert "--controller-pid-from-ancestry --takeover" in ctx
-assert "goalflight_messages.py listen" not in ctx
-assert "Do not arm event wake" in ctx
-assert "goalflight_status.py --wait" in ctx
-assert "did not establish a controller lease" in ctx
-assert "crash-recovery fallback only" in ctx
-assert "`7 * * * *`" in ctx
-assert ctx.index("RESOLVE CONTROLLER OWNERSHIP FIRST") < ctx.index("CronList")
-assert "15-min" not in ctx
-assert "Then poll" not in ctx
-' || fail "running dispatch without a controller claim should inject ownership guidance"
+assert ctx == ("A goal-flight run is active in this project; this session is not its controller. "
+               "A controller re-claims with /goal-flight resume.")
+assert "CronCreate" not in ctx and "--takeover" not in ctx
+' || fail "active run without controller opt-in should emit one controller handoff line"
 
   python3 - "$repo_root/templates/goalflight-watchdog-prompt.md" <<'PY' || fail "canonical prompt contract"
 import pathlib
@@ -106,7 +98,7 @@ import sys
 
 text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 assert "event-wait-live" in text
-assert "do nothing else" in text
+assert "run one compact recovery pass only when that primary path is missing" in text
 assert "listener coverage row" in text
 assert "goalflight_status.py --wait <ids>" in text
 assert "crash-recovery fallback only" in text
@@ -468,6 +460,31 @@ def main() -> None:
             else:
                 activity_state = PROBE_INACTIVE
     if activity_state == PROBE_INACTIVE:
+        return
+    controller_opted_in = any(
+        os.environ.get(name, "").strip()
+        for name in (
+            "GOALFLIGHT_CONTROLLER_LABEL",
+            "GOALFLIGHT_CONTROLLER_PID",
+            "GOALFLIGHT_CONTROLLER_SESSION_ID",
+        )
+    )
+    if not controller_opted_in:
+        handoff = (
+            "A goal-flight run is active in this project; this session is not its controller. "
+            "A controller re-claims with /goal-flight resume."
+            if activity_state == PROBE_ACTIVE
+            else (
+                "Goal Flight activity could not be determined; this session is not its controller. "
+                "A controller re-claims with /goal-flight resume."
+            )
+        )
+        print(json.dumps({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": handoff,
+            }
+        }, separators=(",", ":")))
         return
     claim_result = (
         claim_controller_entry(

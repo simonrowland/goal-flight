@@ -2,25 +2,33 @@
 
 from __future__ import annotations
 
+import ast
 import base64
+import contextlib
 from dataclasses import replace
-import errno
 import hashlib
+import gzip
+import io
 import json
 import os
 from pathlib import Path
 import pwd
+import re
+import select
 import shlex
 import signal
+import shutil
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-import warnings
+from types import SimpleNamespace
 
 import pytest
+import conftest as suite_conftest
 import goalflight_remote_ci as ci
 from goalflight_remote_ci import (
     ArmOutcome, ArmSpec, BoxConfig, CommandResult, DaemonConfig, GateDaemon,
@@ -31,6 +39,74 @@ from goalflight_remote_ci import (
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "fixtures" / "remote_ci"
+_REMOTE_RUN_INVOCATION_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:\$GOALFLIGHT_REMOTE_RUN|(?:[^\s`\"']*/)?"
+    r"goalflight-remote-run)(?=[\s`\"'])"
+)
+
+
+def _remote_run_command_after_separator(line: str) -> list[str] | None:
+    if not _REMOTE_RUN_INVOCATION_RE.search(line):
+        return None
+    argv = shlex.split(line)
+    if "--" not in argv:
+        return None
+    return argv[argv.index("--") + 1:]
+
+
+def _documented_remote_run_commands() -> list[tuple[Path, str, list[str]]]:
+    documents = [
+        *sorted((ROOT / "protocols").glob("*.md")),
+        *sorted((ROOT / "templates").glob("*.md")),
+        ROOT / "AGENTS.md",
+    ]
+    examples: list[tuple[Path, str, list[str]]] = []
+    for path in documents:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for line in lines:
+            command = _remote_run_command_after_separator(line)
+            if command is not None:
+                examples.append((path, "", command))
+
+        markdown = "\n".join(lines)
+        for match in re.finditer(r"```json\s*\n(.*?)\n```", markdown, re.IGNORECASE | re.DOTALL):
+            value = json.loads(match.group(1))
+            if isinstance(value, dict) and isinstance(value.get("command"), list):
+                command = value["command"]
+                assert all(isinstance(item, str) for item in command)
+                examples.append((path, value.get("cwd_relative", ""), command))
+
+        for index, line in enumerate(lines):
+            if line.strip() != "command = [":
+                continue
+            end = index + 1
+            while end < len(lines) and lines[end].strip() != "]":
+                end += 1
+            block = "\n".join(lines[index:end + 1])
+            if end == len(lines) or "GOALFLIGHT_REMOTE_RUN" not in block:
+                continue
+            assignment = ast.parse(block).body[0]
+            assert isinstance(assignment, ast.Assign)
+            assert isinstance(assignment.value, ast.List)
+            elements = assignment.value.elts
+            separator = next(
+                item for item, element in enumerate(elements)
+                if isinstance(element, ast.Constant) and element.value == "--"
+            )
+            command: list[str] = []
+            for element in elements[separator + 1:]:
+                if isinstance(element, ast.Constant) and isinstance(element.value, str):
+                    command.append(element.value)
+                    continue
+                assert isinstance(element, ast.Starred)
+                assert isinstance(element.value, ast.Subscript)
+                assert isinstance(element.value.value, ast.Name)
+                assert element.value.value.id == "selection"
+                assert isinstance(element.value.slice, ast.Constant)
+                assert element.value.slice.value == "modules"
+                command.append("tests/python/test_remote_ci_transport.py")
+            examples.append((path, "", command))
+    return examples
 
 
 @pytest.fixture(autouse=True)
@@ -94,6 +170,135 @@ def _config(tmp_path: Path, *, token_pool_size: int = 2) -> DaemonConfig:
     raw["boxes"]["box-a"]["managed_run_directory"] = str(tmp_path / "fake-node")
     path.write_text(json.dumps(raw), encoding="utf-8")
     return _load_fake_node_config(path)
+
+
+def _two_box_disk_config(tmp_path: Path, *, fallback: str) -> DaemonConfig:
+    raw = _raw_config(tmp_path)
+    raw["fallback"] = fallback
+    raw["admission"]["max_wait_seconds"] = 5
+    box_a = raw["boxes"]["box-a"]
+    box_a["min_free_gib"] = 55
+    box_b = dict(box_a)
+    box_b.update(
+        host="box-b.example.invalid",
+        expected_hostname="measured-b",
+        managed_run_directory=str(tmp_path / "fake-node-b"),
+    )
+    raw["boxes"]["box-b"] = box_b
+    path = tmp_path / "two-box-disk-config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    return _load_fake_node_config(path)
+
+
+def _mux_test_node(tmp_path: Path, executor):
+    config = _config(tmp_path)
+    box = replace(config.boxes["box-a"], remote_exec=("ssh", "{host}", "{script}"))
+    return ci.RemoteNode(
+        box, config.admission, executor, poll_seconds=config.poll_seconds,
+        result_tail_bytes=config.result_tail_kib * 1024,
+        control_dir=tmp_path / "ssh-control", helper_source=b"test helper",
+    )
+
+
+def _mux_stderr(name: str) -> str:
+    return (FIXTURES / name).read_text(encoding="utf-8").rstrip("\n")
+
+
+def _run_arm_with_start_executor(tmp_path: Path, executor):
+    config = replace(_config(tmp_path), admission_mode="blocking")
+    transport = _mux_test_node(tmp_path, executor)
+    record = {
+        "run_directory": "/managed/run", "lease_token": "lease",
+        "lease_id": "lease-id", "owner_identity": "owner",
+        "token_index": "0", "state": "admitted", "sample": {"self_cap": 2},
+    }
+
+    class Node:
+        box = transport.box
+
+        def with_pinned_host(self, _host):
+            return self
+
+        def call(self, operation, **_kwargs):
+            if operation == "enqueue":
+                return record
+            if operation == "status":
+                return record
+            if operation == "start":
+                return transport.call(
+                    "start", run_dir="/managed/run", lease_token="lease",
+                )
+            if operation in {"release", "cancel"}:
+                return {"status": "releasing"}
+            raise AssertionError(f"unexpected node operation: {operation}")
+
+    runner = RemoteRunner(config, executor=lambda *_args, **_kwargs: None)
+    runner.nodes = {"box-a": Node()}
+    runner.choose_box = lambda requested=None, **_kwargs: ci.BoxPlacement(
+        requested or "box-a", "measured-node", "192.0.2.10",
+    )
+    runner._node_for_lease = lambda *_args, **_kwargs: None
+    spec = ArmSpec(
+        arm="candidate", sha="a" * 40, tip_sha="a" * 40,
+        candidate_sha="a" * 40, test_files=(), selection=(),
+        request_id="mux-start", box="box-a", overlay=False, command=("true",),
+    )
+    return runner.run_arm(spec)
+
+
+def test_non_idempotent_start_retries_mux_write_failure_and_completes(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(ci, "SSH_CONTROL_PATH_LIMIT", 4096)
+    calls = []
+
+    def executor(argv, _env, _timeout, **_kwargs):
+        calls.append(argv)
+        if "-oControlMaster=auto" in argv:
+            return CommandResult(255, "", _mux_stderr("mux-write-packet.stderr"))
+        return CommandResult(0, json.dumps({
+            "protocol_version": ci.NODE_PROTOCOL_VERSION,
+            "result": {"status": "started"},
+        }), "")
+
+    node = _mux_test_node(tmp_path, executor)
+    result = node.call("start", run_dir="/managed/run", lease_token="lease")
+
+    assert result == {"status": "started"}
+    assert len(calls) == 2
+    assert "-oControlMaster=auto" in calls[0]
+    assert "-oControlPath=none" in calls[1]
+
+
+def test_mux_retry_failure_stays_ambiguous(tmp_path, monkeypatch):
+    monkeypatch.setattr(ci, "SSH_CONTROL_PATH_LIMIT", 4096)
+    calls = []
+
+    def executor(argv, _env, _timeout, **_kwargs):
+        calls.append(argv)
+        stderr = (
+            _mux_stderr("mux-write-packet.stderr")
+            if "-oControlMaster=auto" in argv
+            else _mux_stderr("ssh-auth-failed.stderr")
+        )
+        return CommandResult(255, "", stderr)
+
+    with pytest.raises(ci.AmbiguousRemoteError) as error:
+        _run_arm_with_start_executor(tmp_path, executor)
+    assert "no clean verified outcome" in str(error.value)
+    assert len(calls) == 2
+
+
+def test_start_post_delivery_mux_failure_stays_ambiguous(tmp_path, monkeypatch):
+    monkeypatch.setattr(ci, "SSH_CONTROL_PATH_LIMIT", 4096)
+    calls = []
+
+    def executor(argv, _env, _timeout, **_kwargs):
+        calls.append(argv)
+        return CommandResult(255, "", _mux_stderr("mux-read-from-master.stderr"))
+
+    with pytest.raises(ci.AmbiguousRemoteError):
+        _run_arm_with_start_executor(tmp_path, executor)
+    assert len(calls) == 1
 
 
 def _queue_daemon_request(config: DaemonConfig, request_id: str) -> Path:
@@ -191,12 +396,15 @@ def _safe_managed_temp_base(path: Path) -> Path:
 
 
 @pytest.fixture
-def non_tmp_managed_base(tmp_path: Path):
+def non_tmp_managed_base(tmp_path: Path, request):
     """Give tests managed roots outside /tmp and the real user's Goal Flight state."""
     temp_base = _safe_managed_temp_base(tmp_path)
     with tempfile.TemporaryDirectory(
         prefix=".remote-ci-managed-", dir=temp_base,
     ) as root:
+        roots = getattr(request.config, "_remote_ci_managed_roots", set())
+        roots.add(Path(root).resolve())
+        request.config._remote_ci_managed_roots = roots
         yield Path(root)
 
 
@@ -230,82 +438,6 @@ _sweep_unknown: list[int] = []
 
 # Bound before tests replace subprocess.run. Teardown must still see launchctl.
 _launchctl_run = subprocess.run
-_launchd_observation_status = None
-_launchd_unavailable_warning_emitted = False
-
-
-def _remote_ci_launchd_jobs():
-    """label -> pid or None when this session cannot observe launchd."""
-    global _launchd_observation_status
-    if _launchd_observation_status is True:
-        return None
-
-    deadline = time.monotonic() + 60
-    listed = None
-    empty_denials = 0
-    while True:
-        try:
-            listed = _launchctl_run(["launchctl", "list"], capture_output=True, text=True)
-        except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EPERM, errno.ENOENT):
-                if _launchd_observation_status is False:
-                    raise AssertionError(
-                        "launchctl list failed after being observed; cannot verify leak state") from exc
-                _launchd_observation_status = True
-                return None
-            listed = None
-            empty_denials = 0
-        if listed is None:
-            empty_denials = 0
-        if listed is not None and listed.returncode == 0:
-            _launchd_observation_status = False
-            break
-        if listed is not None:
-            output = f"{listed.stdout or ''}\n{listed.stderr or ''}".lower()
-            denied = any(phrase in output for phrase in (
-                "operation not permitted", "permission denied", "not authorized",
-                "not privileged", "not allowed", "sandbox",
-            ))
-            empty_sandbox_denial = (
-                listed.returncode == 1
-                and not (listed.stdout or "").strip()
-                and not (listed.stderr or "").strip()
-            )
-            # This sandbox emits rc=1 with empty streams, but one identical
-            # failure can be transient. Require two adjacent probes before
-            # caching it; after any successful listing, never disable the guard.
-            if empty_sandbox_denial and _launchd_observation_status is None:
-                empty_denials += 1
-                if empty_denials >= 2:
-                    _launchd_observation_status = True
-                    return None
-            else:
-                empty_denials = 0
-            if denied:
-                if _launchd_observation_status is False:
-                    raise AssertionError(
-                        "launchctl list failed after being observed; cannot verify leak state")
-                _launchd_observation_status = True
-                return None
-        if time.monotonic() >= deadline:
-            if _launchd_observation_status is False:
-                raise AssertionError(
-                    "launchctl list failed after being observed; cannot verify leak state")
-            _launchd_observation_status = True
-            return None
-        time.sleep(0.05)
-    jobs = {}
-    for line in listed.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) < 3:
-            parts = line.split()
-        if len(parts) < 3:
-            continue
-        label = parts[-1]
-        if not label.startswith(_REMOTE_CI_LABEL):
-            continue
-        jobs[label] = int(parts[0]) if parts[0].isdigit() else None
-    return jobs
 
 
 def _sweep_managed_jobs(managed: Path) -> None:
@@ -357,52 +489,103 @@ def _live_coalition_members(coalitions: list[int]):
     return found, unknown
 
 
-def _warn_launchd_guard_unavailable():
-    global _launchd_unavailable_warning_emitted
-    if _launchd_unavailable_warning_emitted:
-        return
-    _launchd_unavailable_warning_emitted = True
-    warnings.warn(
-        "launchd leak assertion skipped: launchctl list is not observable in this session",
-        pytest.PytestWarning,
-        stacklevel=2,
+def _launchd_guard_fixture(nodeid, session_jobs, roots):
+    config = SimpleNamespace(
+        _tmp_path_factory=SimpleNamespace(getbasetemp=lambda: roots[0]),
+        _remote_ci_managed_roots=set(),
     )
+    request = SimpleNamespace(
+        node=SimpleNamespace(nodeid=nodeid),
+        fixturenames=("no_leftover_remote_ci_job",),
+        config=config,
+    )
+    state = {"jobs": session_jobs, "roots": roots}
+    return suite_conftest.launchd_temp_job_guard.__wrapped__(request, state), config
 
 
-def _launchd_guard_fixture(nodeid):
-    request = type("Request", (), {
-        "node": type("Node", (), {"nodeid": nodeid})(),
-    })()
-    return no_leftover_remote_ci_job.__wrapped__(request)
-
-
-def test_launchd_guard_fixture_fails_when_a_job_is_left(monkeypatch):
+def test_launchd_guard_removes_and_fails_for_a_temp_job(monkeypatch, tmp_path):
     _swept_coalitions.clear()
     _sweep_unknown.clear()
-    results = iter((
-        subprocess.CompletedProcess(["launchctl", "list"], 0, "PID\tStatus\tLabel\n", ""),
-        subprocess.CompletedProcess(
-            ["launchctl", "list"], 0,
-            "PID\tStatus\tLabel\n4242\t0\tcom.goalflight.remote-ci.leaked\n", ""),
-    ))
-    monkeypatch.setattr(sys.modules[__name__], "_launchctl_run", lambda *_args, **_kwargs: next(results))
-    monkeypatch.setattr(sys.modules[__name__], "_launchd_observation_status", None)
-    guard = _launchd_guard_fixture("designed-red")
+    label = "com.goalflight.remote-ci.leaked"
+    external_root = tmp_path.parent / f".remote-ci-managed-{tmp_path.name}"
+    external_root.mkdir()
+    wrapper = external_root / "run" / "workload-launch.py"
+    jobs = {}
+
+    def fake_launchctl(argv, **_kwargs):
+        if argv[1:2] == ["list"]:
+            output = "PID\tStatus\tLabel\n" + "".join(
+                f"{pid}\t0\t{name}\n" for name, pid in jobs.items()
+            )
+            return subprocess.CompletedProcess(argv, 0, output, "")
+        if argv[1:2] == ["print"]:
+            output = (
+                "program = /usr/bin/python3\n"
+                "arguments = {\n"
+                f"  /usr/bin/python3\n  {wrapper}\n"
+                "}\n"
+            )
+            return subprocess.CompletedProcess(argv, 0, output, "")
+        raise AssertionError(f"unexpected launchctl command: {argv}")
+
+    import goalflight_remote_ci_node as node
+
+    monkeypatch.setattr(suite_conftest, "_launchctl_run", fake_launchctl)
+    monkeypatch.setattr(suite_conftest, "_launchd_observation_status", False)
+    monkeypatch.setattr(node, "_launchctl_jobs", lambda: {
+        name: (pid, 0) for name, pid in jobs.items()
+    })
+
+    def remove_job(argv):
+        if argv[:2] == ["launchctl", "remove"]:
+            jobs.pop(argv[2], None)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected node launchctl command: {argv}")
+
+    monkeypatch.setattr(node, "_run_command", remove_job)
+    guard, config = _launchd_guard_fixture(
+        "tests/python/test_remote_ci.py::test_deliberate_temp_job_leak", {}, (tmp_path,),
+    )
     next(guard)
-    with pytest.raises(AssertionError, match="jobs=.*com.goalflight.remote-ci.leaked"):
+    config._remote_ci_managed_roots.add(external_root.resolve())
+    jobs[label] = 4242  # The test deliberately skipped its normal release.
+    with pytest.raises(AssertionError, match="test_deliberate_temp_job_leak.*removed=.*leaked"):
         next(guard)
+    assert jobs == {}
 
 
-def test_launchd_guard_fixture_passes_when_no_job_is_left(monkeypatch):
+def test_launchd_guard_keeps_preexisting_and_outside_jobs(monkeypatch, tmp_path):
     _swept_coalitions.clear()
     _sweep_unknown.clear()
-    result = subprocess.CompletedProcess(["launchctl", "list"], 0, "PID\tStatus\tLabel\n", "")
-    monkeypatch.setattr(sys.modules[__name__], "_launchctl_run", lambda *_args, **_kwargs: result)
-    monkeypatch.setattr(sys.modules[__name__], "_launchd_observation_status", None)
-    guard = _launchd_guard_fixture("positive-control")
+    old_label = "com.goalflight.remote-ci.present-at-start"
+    outside_label = "com.goalflight.other"
+    outside = tmp_path.parent / "outside-launchd-job.py"
+    jobs = {old_label: 1234}
+
+    def fake_launchctl(argv, **_kwargs):
+        if argv[1:2] == ["list"]:
+            output = "PID\tStatus\tLabel\n" + "".join(
+                f"{pid}\t0\t{name}\n" for name, pid in jobs.items()
+            )
+            return subprocess.CompletedProcess(argv, 0, output, "")
+        if argv[1:2] == ["print"]:
+            return subprocess.CompletedProcess(
+                argv, 0,
+                f"program = /usr/bin/python3\narguments = {{\n  /usr/bin/python3\n  {outside}\n}}\n",
+                "",
+            )
+        raise AssertionError(f"unexpected launchctl command: {argv}")
+
+    monkeypatch.setattr(suite_conftest, "_launchctl_run", fake_launchctl)
+    monkeypatch.setattr(suite_conftest, "_launchd_observation_status", False)
+    guard, _config = _launchd_guard_fixture(
+        "positive-control", {old_label: 1234}, (tmp_path,),
+    )
     next(guard)
+    jobs[outside_label] = 4567
     with pytest.raises(StopIteration):
         next(guard)
+    assert jobs == {old_label: 1234, outside_label: 4567}
 
 
 def test_launchctl_sandbox_denial_is_cached_for_the_session(monkeypatch):
@@ -413,11 +596,11 @@ def test_launchctl_sandbox_denial_is_cached_for_the_session(monkeypatch):
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 1, "", "")
 
-    monkeypatch.setattr(sys.modules[__name__], "_launchctl_run", denied)
-    monkeypatch.setattr(sys.modules[__name__], "_launchd_observation_status", None)
+    monkeypatch.setattr(suite_conftest, "_launchctl_run", denied)
+    monkeypatch.setattr(suite_conftest, "_launchd_observation_status", None)
     monkeypatch.setattr(time, "sleep", lambda _seconds: None)
-    assert _remote_ci_launchd_jobs() is None
-    assert _remote_ci_launchd_jobs() is None
+    assert suite_conftest._launchd_jobs() is None
+    assert suite_conftest._launchd_jobs() is None
     assert len(calls) == 2
 
 
@@ -431,11 +614,11 @@ def test_launchctl_transient_failure_keeps_retry_window(monkeypatch):
             return subprocess.CompletedProcess(argv, 1, "", "temporarily unavailable")
         return subprocess.CompletedProcess(argv, 0, "PID\tStatus\tLabel\n", "")
 
-    monkeypatch.setattr(sys.modules[__name__], "_launchctl_run", transient_then_success)
-    monkeypatch.setattr(sys.modules[__name__], "_launchd_observation_status", None)
+    monkeypatch.setattr(suite_conftest, "_launchctl_run", transient_then_success)
+    monkeypatch.setattr(suite_conftest, "_launchd_observation_status", None)
     monkeypatch.setattr(time, "monotonic", lambda: 0.0)
     monkeypatch.setattr(time, "sleep", lambda _seconds: None)
-    assert _remote_ci_launchd_jobs() == {}
+    assert suite_conftest._launchd_jobs() == {}
     assert len(calls) == 2
 
 
@@ -449,61 +632,301 @@ def test_observed_launchd_does_not_become_unobservable_after_empty_failure(monke
             return subprocess.CompletedProcess(argv, 1, "", "")
         return subprocess.CompletedProcess(argv, 0, "PID\tStatus\tLabel\n", "")
 
-    monkeypatch.setattr(sys.modules[__name__], "_launchctl_run", success_empty_success)
-    monkeypatch.setattr(sys.modules[__name__], "_launchd_observation_status", None)
+    monkeypatch.setattr(suite_conftest, "_launchctl_run", success_empty_success)
+    monkeypatch.setattr(suite_conftest, "_launchd_observation_status", None)
     monkeypatch.setattr(time, "monotonic", lambda: 0.0)
     monkeypatch.setattr(time, "sleep", lambda _seconds: None)
-    assert _remote_ci_launchd_jobs() == {}
-    assert _remote_ci_launchd_jobs() == {}
-    assert _launchd_observation_status is False
+    assert suite_conftest._launchd_jobs() == {}
+    assert suite_conftest._launchd_jobs() == {}
+    assert suite_conftest._launchd_observation_status is False
     assert len(calls) == 3
 
 
 def test_launchd_unavailable_warning_is_emitted_once(monkeypatch):
     monkeypatch.setattr(
-        sys.modules[__name__], "_launchd_unavailable_warning_emitted", False)
+        suite_conftest, "_launchd_unavailable_warning_emitted", False)
     with pytest.warns(pytest.PytestWarning, match="launchd leak assertion skipped") as caught:
-        _warn_launchd_guard_unavailable()
-        _warn_launchd_guard_unavailable()
+        suite_conftest._warn_launchd_guard_unavailable()
+        suite_conftest._warn_launchd_guard_unavailable()
     assert len(caught) == 1
 
 
-def _assert_no_leftover_remote_ci_state(nodeid: str, before, after) -> None:
-    leaked = {label: pid for label, pid in after.items() if label not in before}
+def test_gc_removes_only_missing_per_run_wrappers(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    missing_label = _REMOTE_CI_LABEL + "a" * 32
+    existing_label = _REMOTE_CI_LABEL + "b" * 32
+    inaccessible_label = _REMOTE_CI_LABEL + "c" * 32
+    daemon_label = _REMOTE_CI_LABEL + "project-daemon"
+    missing_wrapper = tmp_path / "missing" / "workload-launch.py"
+    existing_wrapper = tmp_path / "existing" / "workload-launch.py"
+    existing_wrapper.parent.mkdir()
+    existing_wrapper.write_text("# running workload wrapper\n", encoding="utf-8")
+    inaccessible_wrapper = tmp_path / "private" / "workload-launch.py"
+    inaccessible_wrapper.parent.mkdir()
+    inaccessible_wrapper.write_text("# inaccessible live wrapper\n", encoding="utf-8")
+    inaccessible_wrapper.parent.chmod(0)
+    wrappers = {
+        missing_label: missing_wrapper,
+        existing_label: existing_wrapper,
+        inaccessible_label: inaccessible_wrapper,
+    }
+    jobs = {
+        missing_label: (101, 0),
+        existing_label: (102, 0),
+        inaccessible_label: (104, 0),
+        daemon_label: (103, 0),
+    }
+    printed_labels = []
+    removed_labels = []
+
+    def fake_launchctl(argv):
+        if argv[1:2] == ["list"]:
+            output = "PID\tStatus\tLabel\n" + "".join(
+                f"{pid}\t{status}\t{label}\n"
+                for label, (pid, status) in jobs.items()
+            )
+            return subprocess.CompletedProcess(argv, 0, output, "")
+        if argv[1:2] == ["print"]:
+            label = argv[-1].split("/", 2)[-1]
+            printed_labels.append(label)
+            wrapper = wrappers[label]
+            output = (
+                "program = /usr/bin/python3\n"
+                "arguments = {\n"
+                f"  /usr/bin/python3\n  {wrapper}\n"
+                "  /tmp/run-spec.json\n}\n"
+            )
+            return subprocess.CompletedProcess(argv, 0, output, "")
+        if argv[1:2] == ["remove"]:
+            label = argv[2]
+            removed_labels.append(label)
+            jobs.pop(label, None)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected launchctl command: {argv}")
+
+    monkeypatch.setattr(node, "_run_command", fake_launchctl)
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    try:
+        node._gc_missing_remote_ci_jobs_if_due(managed)
+    finally:
+        inaccessible_wrapper.parent.chmod(0o700)
+    printed_after_first_sweep = tuple(printed_labels)
+    node._gc_missing_remote_ci_jobs_if_due(managed)
+
+    assert removed_labels == [missing_label]
+    assert set(jobs) == {existing_label, inaccessible_label, daemon_label}
+    assert set(printed_labels) == {missing_label, existing_label, inaccessible_label}
+    assert tuple(printed_labels) == printed_after_first_sweep
+    assert (managed / ".remote-ci-launchd-gc").exists()
+
+
+def test_legacy_launchd_lease_stays_visible_and_its_orphan_label_is_collected(
+        tmp_path, monkeypatch):
+    import builtins
+    import goalflight_remote_ci_node as node
+
+    managed = tmp_path / "managed"
+    run = managed / "runs" / ("a" * 32)
+    run.mkdir(parents=True)
+    label = _REMOTE_CI_LABEL + "a" * 32
+    lease = {
+        "lease_id": run.name, "lease_token": "legacy-token",
+        "state": "draining", "launch_label": label,
+        "launch_submitted": True,
+    }
+    (run / "lease.json").write_text(json.dumps(lease), encoding="utf-8")
+    (run / "owner.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        builtins, "_GOALFLIGHT_REMOTE_CI_AUTHORITY",
+        str(tmp_path / "authority.json"), raising=False,
+    )
+
+    jobs = {label: (101, 0)}
+    printed_domains = []
+    removed = []
+    missing_wrapper = tmp_path / "old-run" / "workload-launch.py"
+
+    def launchctl(argv):
+        if argv[1:2] == ["list"]:
+            output = "PID\tStatus\tLabel\n" + "".join(
+                f"{pid}\t{status}\t{name}\n"
+                for name, (pid, status) in jobs.items()
+            )
+            return subprocess.CompletedProcess(argv, 0, output, "")
+        if argv[1:2] == ["print"]:
+            domain = argv[2].split("/", 1)[0]
+            printed_domains.append(domain)
+            if domain == "gui":
+                return subprocess.CompletedProcess(argv, 1, "", "no GUI domain")
+            return subprocess.CompletedProcess(
+                argv, 0,
+                "program = /usr/bin/python3\n"
+                "arguments = {\n"
+                f"  {missing_wrapper}\n"
+                "}\n", "",
+            )
+        if argv[1:2] == ["remove"]:
+            removed.append(argv[2])
+            jobs.pop(argv[2], None)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(node, "_run_command", launchctl)
+    rows = node.dispatch({
+        "operation": "list", "managed_root": str(managed),
+        "p_cores": 1, "token_pool_size": 1,
+    })
+    assert len(rows) == 1
+    assert rows[0]["launch_label"] == label
+    assert rows[0]["state"] == "draining"
+
+    node._gc_missing_remote_ci_jobs_if_due(managed, force=True)
+    assert printed_domains == ["gui", "user"]
+    assert removed == [label]
+    assert jobs == {}
+
+
+def test_launchd_sweep_failed_listing_does_not_consume_rate_limit(
+    tmp_path, monkeypatch,
+):
+    import goalflight_remote_ci_node as node
+
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    calls = []
+
+    def listing():
+        calls.append(True)
+        return None if len(calls) == 1 else {}
+
+    monkeypatch.setattr(node, "_launchctl_jobs", listing)
+    node._gc_missing_remote_ci_jobs_if_due(managed)
+    stamp = managed / ".remote-ci-launchd-gc"
+    assert not stamp.exists()
+    node._gc_missing_remote_ci_jobs_if_due(managed)
+    assert len(calls) == 2
+    assert stamp.read_text() == "1"
+    node._gc_missing_remote_ci_jobs_if_due(managed, force=True)
+    assert len(calls) == 3
+
+
+def test_launchd_guard_roots_are_session_local_and_include_managed_roots(
+    monkeypatch, tmp_path,
+):
+    root_a = tmp_path / "session-a" / ".remote-ci-managed-a"
+    root_b = tmp_path / "session-b" / ".remote-ci-managed-b"
+    root_a.mkdir(parents=True)
+    root_b.mkdir(parents=True)
+    path_a = root_a / "runs" / "workload-launch.py"
+    path_b = root_b / "runs" / "workload-launch.py"
+    label_a = "com.goalflight.remote-ci.session-a"
+    label_b = "com.goalflight.remote-ci.session-b"
+    jobs = {label_a: 1001, label_b: 1002}
+    removed = []
+
+    def fake_launchctl(argv, **_kwargs):
+        if argv[1:2] == ["print"]:
+            label = argv[-1].split("/", 2)[-1]
+            path = path_a if label == label_a else path_b
+            return subprocess.CompletedProcess(
+                argv, 0,
+                f"program = /usr/bin/python3\narguments = {{\n  {path}\n}}\n", "",
+            )
+        raise AssertionError(argv)
+
+    import goalflight_remote_ci_node as node
+
+    monkeypatch.setattr(suite_conftest, "_launchctl_run", fake_launchctl)
+    monkeypatch.setattr(suite_conftest, "_launchd_observation_status", False)
+    monkeypatch.setattr(
+        node, "_launchctl_jobs", lambda: {label: (pid, 0) for label, pid in jobs.items()},
+    )
+
+    def remove(argv):
+        removed.append(argv[-1])
+        jobs.pop(argv[-1], None)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(node, "_run_command", remove)
+    # Root A owns only its own managed root; a concurrent session's root stays protected.
+    assert suite_conftest._remove_new_temp_jobs({}, jobs.copy(), (root_a,)) == (
+        [label_a], [], [],
+    )
+    assert removed == [label_a]
+    assert jobs == {label_b: 1002}
+
+
+def test_non_tmp_managed_base_registers_with_own_pytest_session(
+    tmp_path, non_tmp_managed_base, request,
+):
+    assert non_tmp_managed_base.resolve() in suite_conftest._session_temp_roots(
+        request.config,
+    )
+    other_session = SimpleNamespace(
+        _tmp_path_factory=SimpleNamespace(getbasetemp=lambda: tmp_path / "other"),
+    )
+    assert non_tmp_managed_base.resolve() not in suite_conftest._session_temp_roots(
+        other_session,
+    )
+
+
+def test_session_probe_cleanup_requires_dead_pid_and_exact_argv(monkeypatch):
+    import errno
+    import goalflight_remote_ci_node as node
+
+    dead = "com.goalflight.capability-probe.11.aaaa"
+    live = "com.goalflight.capability-probe.22.bbbb"
+    unknown = "com.goalflight.capability-probe.33.cccc"
+    wrong_argv = "com.goalflight.capability-probe.44.dddd"
+
+    def kill(pid, _signal):
+        if pid == 11 or pid == 44:
+            raise OSError(errno.ESRCH, "dead")
+        if pid == 33:
+            raise OSError(errno.EPERM, "unknown")
+
+    arguments = {
+        dead: ("/usr/bin/true",),
+        live: ("/usr/bin/true",),
+        unknown: ("/usr/bin/true",),
+        wrong_argv: ("/usr/bin/true", "--extra"),
+    }
+    removed = []
+    monkeypatch.setattr(suite_conftest.os, "kill", kill)
+    monkeypatch.setattr(
+        suite_conftest, "_launchd_job_arguments", lambda label: arguments[label],
+    )
+    monkeypatch.setattr(node, "_remove_job", removed.append)
+
+    suite_conftest._remove_dead_capability_probes(
+        {label: None for label in arguments},
+    )
+    assert removed == [dead]
+
+
+def _assert_no_leftover_remote_ci_state(nodeid: str) -> None:
     members, unknown = _live_coalition_members(list(_swept_coalitions))
     unknown = list(dict.fromkeys([*unknown, *_sweep_unknown]))
-    if leaked or members or unknown:
+    if members or unknown:
         raise AssertionError(
-            f"{nodeid} left remote CI state behind: "
-            f"jobs={leaked} members={members} unknown={unknown}")
+            f"{nodeid} left remote CI coalition state behind: "
+            f"members={members} unknown={unknown}")
 
 
 @pytest.fixture
 def no_leftover_remote_ci_job(request):
-    """Guard only tests that can start a launchd job or live coalition member.
-
-    Jobs are per-user, not per tmp_path. A later test sees whatever the
-    previous test did not remove. Tests opt in when they use an unmocked start
-    path; tests that mock _submit_workload do not need a host-global guard.
-    """
+    """Also check live coalition members after a launch-capable integration test."""
     _swept_coalitions.clear()
     _sweep_unknown.clear()
-    before = _remote_ci_launchd_jobs()
-    if before is None:
-        _warn_launchd_guard_unavailable()
-        yield
-        return
     yield
-    after = _remote_ci_launchd_jobs()
-    if after is None:
-        _warn_launchd_guard_unavailable()
-        return
-    _assert_no_leftover_remote_ci_state(request.node.nodeid, before, after)
+    _assert_no_leftover_remote_ci_state(request.node.nodeid)
 
 
 @pytest.fixture
 def requires_live_launchd(no_leftover_remote_ci_job):
-    if _launchd_observation_status is True:
+    if suite_conftest._launchd_observation_status is True:
         pytest.skip("requires live launchd; launchctl list is not observable in this session")
 
 
@@ -512,17 +935,30 @@ class ScriptedExecutor:
 
     def __init__(self, root):
         self.root = root
+        self.cordon_file = Path(root) / "home" / ".goal-flight" / "remote-ci-cordon.json"
         self.calls = []
         self.remote_scripts = []
         self.load1 = 0
         self.cpu_busy_fraction = 0.0
         self.hostname = "measured-node"
         self.before = None
-        self._short_command_window = None
+        self.forbid_hotpath_cli = False
+        self._native_tick_base = 0
+        self._test_helper = None
+
+    def _install_test_helper(self, source):
+        # The executor launches another interpreter and forks its holder, so
+        # seed a hash-matched test copy before the helper is invoked.
+        digest = hashlib.sha256(source).hexdigest()
+        helper_dir = self.root / "helpers" / "remote-ci"
+        helper_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        helper = helper_dir / f"goalflight_remote_ci_node-{digest}.py"
+        helper.write_bytes(source)
+        helper.chmod(0o600)
+        self._test_helper = (digest, len(source))
 
     def use_short_command_window(self, seconds=0.3):
         """Install a test copy with a short command window for expiry cases."""
-        # The executor launches another interpreter and forks its holder, so seed a hash-matched test copy.
         source = (ROOT / "scripts" / "goalflight_remote_ci_node.py").read_bytes()
         window = (
             b"    return (\n"
@@ -534,48 +970,99 @@ class ScriptedExecutor:
         )
         assert source.count(window) == 1
         source = source.replace(window, f"    return {seconds!r}\n".encode())
-        digest = hashlib.sha256(source).hexdigest()
-        helper_dir = self.root / "helpers" / "remote-ci"
-        helper_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        helper = helper_dir / f"goalflight_remote_ci_node-{digest}.py"
-        helper.write_bytes(source)
-        helper.chmod(0o600)
-        self._short_command_window = (digest, len(source))
+        self._install_test_helper(source)
+
+    def use_tree_grace(self, seconds):
+        """Give a signal-handler test time to create its detached child."""
+        source = (ROOT / "scripts" / "goalflight_remote_ci_node.py").read_bytes()
+        grace = b"TREE_GRACE_SECONDS = 0.3"
+        assert source.count(grace) == 1
+        source = source.replace(grace, f"TREE_GRACE_SECONDS = {seconds!r}".encode())
+        self._install_test_helper(source)
+
+    def _launcher_source(self, authority, source):
+        busy = repr(self.cpu_busy_fraction)
+        tick_base = self._native_tick_base
+        self._native_tick_base += 100000
+        hotpath_cli_guard = ""
+        if self.forbid_hotpath_cli:
+            hotpath_cli_guard = (
+                " if argv and argv[0]=='launchctl' and argv[1:2]==['list']: raise AssertionError('unexpected launchctl list')\n"
+                " if argv and argv[0]=='lsof': raise AssertionError('unexpected lsof')\n"
+            )
+        return (
+            "import builtins,ctypes,os,socket,subprocess,shutil,types;"
+            "builtins._GOALFLIGHT_REMOTE_CI_AUTHORITY = " + repr(str(authority)) + ";"
+            "builtins._GOALFLIGHT_REMOTE_CI_CORDON_FILE = " + repr(str(self.cordon_file)) + ";"
+            "builtins._goalflight_test_subprocess_run=subprocess.run;"
+            "\n"
+            "def _goalflight_test_run(argv,*args,**kwargs):\n"
+            " if argv and argv[0] in ('top','/usr/bin/top'): raise AssertionError('unexpected top')\n"
+            " if argv and argv[0]=='sysctl': raise AssertionError('unexpected sysctl')\n"
+            + hotpath_cli_guard +
+            " return builtins._goalflight_test_subprocess_run(argv,*args,**kwargs)\n"
+            "subprocess.run=_goalflight_test_run;"
+            "shutil.which=lambda name:'/fake/'+name;"
+            "os.getloadavg=lambda:(" + repr(self.load1) + ",0,0);"
+            "socket.gethostname=lambda:" + repr(self.hostname) + ";"
+            "_ticks=[" + repr(tick_base) + "]; _busy=" + busy + ";\n"
+            "def _host_self(): return 1\n"
+            "def _host_stats(host,flavor,info,count):\n"
+            " _ticks[0]+=100000; total=_ticks[0]; user=int(total*_busy)\n"
+            " row=ctypes.cast(info,ctypes.POINTER(ctypes.c_uint32*4)).contents\n"
+            " row[:]=(user,0,total-user,0); count._obj.value=4; return 0\n"
+            "\ndef _sysctl(name,out,size,new_value,new_size):\n"
+            " data=b'test-boot-session\\0'; ctypes.memmove(out,data,len(data)); size._obj.value=len(data); return 0\n"
+            "_host_self.restype=None; _host_stats.argtypes=None; _host_stats.restype=None;"
+            "_sysctl.argtypes=None; _sysctl.restype=None;"
+            "_native=types.SimpleNamespace(mach_host_self=_host_self,host_statistics64=_host_stats,sysctlbyname=_sysctl);"
+            "_real_cdll=ctypes.CDLL\n"
+            "try:\n"
+            " _native._libsystem=_real_cdll('/usr/lib/libSystem.B.dylib',use_errno=True)\n"
+            " _native.getattrlist=_native._libsystem.getattrlist\n"
+            "except (OSError,AttributeError): pass\n"
+            "_native.sysctl=_real_cdll(None,use_errno=True).sysctl;"
+            "ctypes.CDLL=lambda name,*a,**kw: _native if name in (None,'/usr/lib/libSystem.B.dylib') else _real_cdll(name,*a,**kw);"
+            "exec(compile(" + repr(source) + ",' <remote-ci-launcher>','exec'))"
+        )
 
     def __call__(self, argv, env, timeout, input_data=None, input_stream=None):
         assert argv[0] == "scripted-remote"
         assert isinstance(argv[1], str) and argv[1]
         shell = shlex.split(argv[2])
-        if input_data is not None and shell[:2] == ["cat", ">"]:
+        if shell[:2] == ["cat", ">"] and (
+                input_data is not None or input_stream is not None):
             transfer = shlex.split(argv[2])
             assert transfer[:2] == ["cat", ">"]
-            Path(transfer[2]).write_bytes(input_data)
-            return CommandResult(0)
+            sent = 0
+            with Path(transfer[2]).open("wb") as output:
+                if input_data is not None:
+                    output.write(input_data)
+                    sent = len(input_data)
+                else:
+                    while chunk := input_stream.read(64 * 1024):
+                        output.write(chunk)
+                        sent += len(chunk)
+            return CommandResult(0, input_bytes_sent=sent)
         if input_stream is not None:
             assert shell[3] == "--stream-submit"
             self.remote_scripts.append(shlex.join(shell))
             self.calls.append("submit")
             shell[0] = sys.executable
             authority = str(self.root / "authority.json")
-            idle = max(0.0, min(100.0, 100.0 * (1.0 - self.cpu_busy_fraction)))
-            top_output = f"CPU usage: 0.0% user, 0.0% sys, {idle:.1f}% idle"
-            shell[2] = (
-                "import builtins,os,socket,subprocess,shutil;"
-                "builtins._GOALFLIGHT_REMOTE_CI_AUTHORITY = " + repr(authority) + ";"
-                "builtins._goalflight_test_subprocess_run=subprocess.run\n"
-                "def _goalflight_test_run(argv,*args,**kwargs):\n"
-                " if argv and argv[0]=='/usr/bin/top': return subprocess.CompletedProcess(argv,0," + repr(top_output) + ", '')\n"
-                " return builtins._goalflight_test_subprocess_run(argv,*args,**kwargs)\n"
-                "subprocess.run=_goalflight_test_run;"
-                "shutil.which=lambda name:'/fake/'+name;"
-                "os.getloadavg=lambda:(" + repr(self.load1) + ",0,0);"
-                "socket.gethostname=lambda:" + repr(self.hostname) + ";"
-                "exec(compile(" + repr(shell[2]) + ",' <remote-ci-launcher>','exec'))"
-            )
+            shell[2] = self._launcher_source(authority, shell[2])
             return run_command(shell, timeout=timeout, input_stream=input_stream)
         payload = json.loads(base64.b64decode(shell[3]))
-        if self._short_command_window is not None:
-            payload["helper_sha256"], payload["helper_size_bytes"] = self._short_command_window
+        managed_root = Path(payload["managed_root"])
+        if managed_root.is_dir():
+            # Each fake remote invocation is a short-lived process on one
+            # native host. Keep an existing persisted counter baseline recent.
+            (managed_root / ".cpu-load-sample.json").write_text(json.dumps({
+                "ticks": [0, 0, 0, 0], "wall_time": time.time(),
+                "boot_session": "test-boot-session",
+            }))
+        if self._test_helper is not None:
+            payload["helper_sha256"], payload["helper_size_bytes"] = self._test_helper
             shell[3] = base64.b64encode(json.dumps(
                 payload, separators=(",", ":"), sort_keys=True).encode()).decode()
         self.remote_scripts.append(shlex.join(shell))
@@ -596,21 +1083,7 @@ class ScriptedExecutor:
                                                sort_keys=True).encode()).decode()
         shell[0] = sys.executable
         authority = str(self.root / "authority.json")
-        idle = max(0.0, min(100.0, 100.0 * (1.0 - self.cpu_busy_fraction)))
-        top_output = f"CPU usage: 0.0% user, 0.0% sys, {idle:.1f}% idle"
-        shell[2] = (
-            "import builtins,os,socket,subprocess,shutil;"
-            "builtins._GOALFLIGHT_REMOTE_CI_AUTHORITY = " + repr(authority) + ";"
-            "builtins._goalflight_test_subprocess_run=subprocess.run\n"
-            "def _goalflight_test_run(argv,*args,**kwargs):\n"
-            " if argv and argv[0]=='/usr/bin/top': return subprocess.CompletedProcess(argv,0," + repr(top_output) + ", '')\n"
-            " return builtins._goalflight_test_subprocess_run(argv,*args,**kwargs)\n"
-            "subprocess.run=_goalflight_test_run;"
-            "shutil.which=lambda name:'/fake/'+name;"
-            "os.getloadavg=lambda:(" + repr(self.load1) + ",0,0);"
-            "socket.gethostname=lambda:" + repr(self.hostname) + ";"
-            "exec(compile(" + repr(shell[2]) + ",' <remote-ci-launcher>','exec'))"
-        )
+        shell[2] = self._launcher_source(authority, shell[2])
         return run_command(
             shell, timeout=timeout, input_data=input_data,
             env={**env, "SSH_CONNECTION": "192.0.2.2 51234 192.0.2.10 22"},
@@ -673,8 +1146,8 @@ def key(record):
     return {"run_dir": record["run_directory"], "lease_token": record["lease_token"]}
 
 
-def wait_state(node, record, states):
-    deadline = time.monotonic() + 5
+def wait_state(node, record, states, *, timeout_seconds=5):
+    deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         current = node.call("status", **key(record))
         if current["state"] in states:
@@ -705,6 +1178,25 @@ def test_config_validation_rejects_ad_hoc_managed_run_directory(tmp_path: Path) 
     path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(Exception, match="managed_run_directory must not be under /tmp"):
         load_config(path)
+
+
+def test_git_push_transport_is_opt_in_and_requires_a_boolean(tmp_path: Path) -> None:
+    default_root = tmp_path / "default"
+    default_root.mkdir()
+    config = _config(default_root)
+    assert config.git_push_transport is False
+
+    raw = _raw_config(tmp_path / "enabled")
+    raw["git_push_transport"] = True
+    path = tmp_path / "enabled" / "config.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert _load_fake_node_config(path).git_push_transport is True
+
+    raw["git_push_transport"] = "true"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ci.ConfigError, match="git_push_transport must be a boolean"):
+        _load_fake_node_config(path)
 
 
 @pytest.mark.parametrize(("length", "valid"), [(64, True), (65, False)])
@@ -830,17 +1322,14 @@ def test_wrapper_explicit_config_sources_are_preserved(
         return config
 
     monkeypatch.setattr(ci, "_load_local_config", load_config)
-    monkeypatch.setattr(
-        ci, "_run_local_command",
-        lambda *_args, **_kwargs: (0, {}),
-    )
+    monkeypatch.setattr(ci, "daemon_is_running", lambda _config: False)
     args = ["--cmd-id", "explicit-config-control", "--", sys.executable, "-c", "pass"]
     if via_environment:
         monkeypatch.setenv("GOALFLIGHT_REMOTE_CI_CONFIG", str(config_path))
     else:
         args = ["--config", str(config_path), *args]
 
-    assert ci.wrapper_main(args) == 0
+    assert ci.wrapper_main(args) == ci.REMOTE_UNAVAILABLE_EXIT
     assert loaded_paths == [config_path]
 
 
@@ -922,13 +1411,456 @@ def test_command_request_defers_tree_metadata_to_daemon(tmp_path: Path) -> None:
     assert not {"head_sha", "snapshot_sha", "candidate_sha", "tip_sha", "bundle_path"} & request.keys()
 
 
-def test_git_snapshot_timeout_fails_as_a_remote_ci_error(tmp_path: Path, monkeypatch) -> None:
-    def expire(argv, **kwargs):
-        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+def test_whole_suite_command_bypasses_selector_while_normal_pytest_requires_one(
+    tmp_path: Path,
+) -> None:
+    raw = _raw_config(tmp_path)
+    raw["selection"]["max_targeted_files"] = 1
+    raw["runner"]["command_overrides"] = {
+        "train-pr": {
+            "whole_suite": True,
+            "pytest_args": ["-n", "6", "--dist", "loadgroup", "-m", "not nightly"],
+            "wall_timeout_seconds": 12600,
+            "exclusive_per_box": True,
+        },
+        "ordinary": {"pytest_args": ["-q"]},
+    }
+    path = tmp_path / "whole-suite-config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    config = load_config(path)
+    runner = RemoteRunner(config, executor=lambda *_args, **_kwargs: None)
+    base_request = {
+        "schema": ci.REQUEST_SCHEMA,
+        "request_id": "whole-suite",
+        "project_id": config.repo,
+        "kind": "gate",
+        "command": [sys.executable, "-m", "pytest"],
+        "repo_root": str(tmp_path / "repo"),
+        "cwd_relative": "",
+        "caller_env": {},
+        "receipt_metadata": {},
+    }
 
-    monkeypatch.setattr(ci.subprocess, "run", expire)
+    accepted = validate_request({
+        **base_request, "command_id": "train-pr",
+    }, config)
+    assert accepted["test_files"] == []
+    assert ci._command_with_override(
+        base_request["command"], config.runner.command_overrides["train-pr"],
+        cwd_relative="", profile_enabled=False, pytest_workers_cap=None,
+    ) == (
+        sys.executable, "-m", "pytest", "-n", "6", "--dist", "loadgroup",
+        "-m", "not nightly", "tests",
+    )
+    assert config.runner.command_overrides["train-pr"].exclusive_per_box is True
+    assert config.runner.command_overrides["train-pr"].wall_timeout_seconds == 12600
+    assert ci._remote_phase_budgets(config, "train-pr")["execution"] == 12600
+    arm_spec = ArmSpec(
+        arm="candidate", sha="a" * 40, tip_sha="a" * 40,
+        candidate_sha="a" * 40, test_files=(), selection=(),
+        request_id="whole-suite-spec", box="box-a", overlay=False,
+        command=tuple(base_request["command"]), command_id="train-pr",
+    )
+    command_spec = runner._resident_command_spec(arm_spec, runner.nodes["box-a"])
+    assert command_spec["argv"][-1] == "tests"
+    assert command_spec["wall_timeout"] == 12600
+    assert command_spec["env"]["GOALFLIGHT_REMOTE_CI_EMIT_REPORT_LOG"] == "1"
+
+    with pytest.raises(ci.RemoteCIError, match="selection must"):
+        validate_request({
+            **base_request, "request_id": "ordinary-pytest", "command_id": "ordinary",
+        }, config)
+
+
+def test_whole_suite_result_artifacts_are_fetched_and_published_locally(
+    tmp_path: Path,
+) -> None:
+    raw = _raw_config(tmp_path)
+    raw["runner"]["command_overrides"] = {
+        "train-pr": {"whole_suite": True, "wall_timeout_seconds": 12600},
+    }
+    path = tmp_path / "artifact-config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    config = load_config(path)
+    runner = RemoteRunner(config, executor=lambda *_args, **_kwargs: None)
+    bodies = {
+        "junitxml": b"<testsuite tests='1'/>",
+        "report_log": b'{"nodeid":"test_one"}\n',
+    }
+
+    class ArtifactNode:
+        def call(self, operation, **kwargs):
+            assert operation == "fetch"
+            name = kwargs["artifact"]
+            body = bodies[name]
+            return {
+                "status": "ok", "artifact": name, "compression": "gzip",
+                "body_gzip_base64": base64.b64encode(gzip.compress(body)).decode(),
+                "size_bytes": len(body), "sha256": hashlib.sha256(body).hexdigest(),
+            }
+
+    spec = ArmSpec(
+        arm="candidate", sha="a" * 40, tip_sha="a" * 40,
+        candidate_sha="a" * 40, test_files=(), selection=(),
+        request_id="artifact-request", box="box-a", overlay=False,
+        command=(sys.executable, "-m", "pytest"), command_id="train-pr",
+    )
+    published = runner._fetch_command_artifacts(
+        spec, ArtifactNode(), {"run_dir": "/managed/run", "lease_token": "lease"}, {},
+    )
+
+    for name, body in bodies.items():
+        artifact = published[name]
+        artifact_path = Path(artifact["path"])
+        assert artifact_path.read_bytes() == body
+        assert artifact["size_bytes"] == len(body)
+        assert artifact["sha256"] == hashlib.sha256(body).hexdigest()
+
+    first_run = Path(published["junitxml"]["path"]).parent.parent
+    for index in range(6):
+        runner._fetch_command_artifacts(
+            replace(spec, request_id=f"newer-{index}"), ArtifactNode(),
+            {"run_dir": "/managed/run", "lease_token": "lease"}, {},
+        )
+    assert not first_run.exists()
+    assert len(list(first_run.parent.iterdir())) == 5
+    assert (first_run.parent / "newer-5" / "candidate" / "pytest-results.xml").read_bytes() == bodies["junitxml"]
+
+
+    class FailedReportNode(ArtifactNode):
+        def call(self, operation, **kwargs):
+            if kwargs["artifact"] == "report_log":
+                raise ci.RemoteCIError("injected report-log fetch failure")
+            return super().call(operation, **kwargs)
+
+    for index in range(7):
+        with pytest.raises(ci.RemoteCIError, match="report_log"):
+            runner._fetch_command_artifacts(
+                replace(spec, request_id=f"partial-{index}"), FailedReportNode(),
+                {"run_dir": "/managed/run", "lease_token": "lease"}, {},
+            )
+        assert len(list(first_run.parent.iterdir())) == 5
+    assert not (first_run.parent / "partial-0").exists()
+    assert (first_run.parent / "partial-6" / "candidate" / "pytest-results.xml").read_bytes() == bodies["junitxml"]
+
+
+def test_pair_wrapper_submission_survives_daemon_revalidation(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    repo = tmp_path / "caller"
+    _init_repo(repo)
+    (repo / "tests").mkdir()
+    (repo / "tests/test_one.py").write_text("def test_one(): pass\n", encoding="utf-8")
+    _git(repo, "add", "tests/test_one.py")
+    _git(repo, "commit", "-m", "fixture")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    spool = tmp_path / "spool"
+    (spool / "requests").mkdir(parents=True)
+    (spool / "results").mkdir()
+    config_raw = _raw_config(spool)
+    config_raw["paths"]["queue_dir"] = str(spool / "requests")
+    config_raw["paths"]["result_dir"] = str(spool / "results")
+    config_raw["boxes"]["box-a"]["managed_run_directory"] = str(tmp_path / "fake-node")
+    config_path = tmp_path / "remote-ci.json"
+    config_path.write_text(json.dumps(config_raw), encoding="utf-8")
+    config = _load_fake_node_config(config_path)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("GOALFLIGHT_REMOTE_CI_SPOOL_DIR", str(spool))
+    monkeypatch.setattr(ci, "_resolve_wrapper_config", lambda *_args: (config_path, None))
+    monkeypatch.setattr(ci, "_load_local_config", lambda _path: config)
+    monkeypatch.setattr(ci, "daemon_is_running", lambda _config: True)
+    monkeypatch.setattr(ci, "_remote_returncode", lambda _result: 0)
+    drain_flag = ci._drain_flag_path(config)
+    drain_flag.write_text(json.dumps({
+        "set_by_pid": 1, "start_token": "live", "nonce": "live",
+    }), encoding="utf-8")
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+
+    def assert_wait_precedes_request_temp(current_config, **_kwargs):
+        assert not list(current_config.queue_dir.glob(".request.*.tmp"))
+        drain_flag.unlink()
+
+    monkeypatch.setattr(ci, "_wait_for_client_drain", assert_wait_precedes_request_temp)
+
+    submit = ci.submit_request
+
+    def submit_and_finish(source, current_config):
+        assert source.parent == current_config.queue_dir
+        assert source.name.startswith(".request.")
+        queued_request = submit(source, current_config)
+        request = json.loads(queued_request.read_text(encoding="utf-8"))
+        result_path = current_config.result_dir / f"{request['request_id']}.json"
+        receipt = json.loads((FIXTURES / "receipt-pass.json").read_text(encoding="utf-8"))
+        result_path.write_text(json.dumps({
+            "request_id": request["request_id"], "status": "GREEN",
+            "base": {"status": "green", "returncode": 0, "receipt": receipt},
+            "candidate": {"status": "green", "returncode": 0, "receipt": receipt},
+        }), encoding="utf-8")
+        return queued_request
+
+    monkeypatch.setattr(ci, "submit_request", submit_and_finish)
+
+    assert ci.wrapper_main([
+        "--pair", "--base", base_sha, "--cmd-id", "full-gate", "--",
+        sys.executable, "-m", "pytest", "tests/test_one.py", "-q",
+    ]) == 0
+
+    queued = next(config.queue_dir.glob("*.json"))
+    daemon = GateDaemon(config)
+    received = {}
+
+    def run_pair(request, _runner):
+        received.update(request)
+        return {"schema": ci.RESULT_SCHEMA, "request_id": request["request_id"],
+                "status": "GREEN"}
+
+    monkeypatch.setattr(ci, "run_matched_pair", run_pair)
+    result = daemon._process_request(queued)
+
+    assert result["status"] == "GREEN"
+    assert received["base_sha"] == base_sha
+    assert received["test_files"] == ["tests/test_one.py"]
+
+
+def test_command_request_still_rejects_caller_test_selection(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    with pytest.raises(ci.RemoteCIError, match="cannot include test selection fields"):
+        validate_request({
+            "schema": ci.REQUEST_SCHEMA,
+            "request_id": "command-selection-1",
+            "project_id": config.repo,
+            "kind": "gate",
+            "command_id": "full-gate",
+            "command": [sys.executable, "-m", "pytest", "tests/test_one.py"],
+            "repo_root": str(tmp_path),
+            "cwd_relative": "",
+            "base_sha": "a" * 40,
+            "test_files": ["tests/test_one.py"],
+        }, config)
+
+
+def test_pair_command_restart_preserves_files_and_rechecks(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    repo = tmp_path / "caller"
+    _init_repo(repo)
+    (repo / "tests").mkdir()
+    (repo / "tests/test_one.py").write_text("def test_one(): pass\n", encoding="utf-8")
+    _git(repo, "add", "tests/test_one.py")
+    _git(repo, "commit", "-m", "fixture")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    (repo / "tests/test_one.py").write_text(
+        "def test_one(): assert True\n", encoding="utf-8",
+    )
+    _git(repo, "add", "tests/test_one.py")
+    _git(repo, "commit", "-m", "candidate")
+    candidate_head = _git(repo, "rev-parse", "HEAD")
+
+    daemon_root = tmp_path / "daemon"
+    daemon_root.mkdir()
+    raw_config = _raw_config(daemon_root)
+    raw_config["admission"] = "box"
+    raw_config["paths"]["queue_dir"] = str(daemon_root / "queue")
+    raw_config["paths"]["result_dir"] = str(daemon_root / "results")
+    raw_config["boxes"]["box-a"]["managed_run_directory"] = str(daemon_root / "fake-node")
+    config_path = daemon_root / "remote-ci.json"
+    config_path.write_text(json.dumps(raw_config), encoding="utf-8")
+    config = _load_fake_node_config(config_path)
+    config.queue_dir.mkdir(parents=True)
+    request_source = tmp_path / "pair-request.json"
+    request_source.write_text(json.dumps({
+        "schema": ci.REQUEST_SCHEMA,
+        "request_id": "restart-pair",
+        "project_id": config.repo,
+        "kind": "gate",
+        "command_id": "full-gate",
+        "command": [sys.executable, "-m", "pytest", "tests/test_one.py", "-q"],
+        "base_sha": base_sha,
+        "repo_root": str(repo),
+        "cwd_relative": "",
+        "caller_env": {},
+    }), encoding="utf-8")
+    queued = submit_request(request_source, config)
+    daemon = GateDaemon(config)
+    pin_config = replace(config, admission_mode="blocking")
+    pin_runner = type(
+        "Runner", (), {"config": pin_config, "choose_box": lambda self, **_kwargs: "box-a"},
+    )()
+    captured = []
+
+    def recover_after_restart(request, _runner):
+        if not request.get("box"):
+            request = ci._pin_request_box(request, pin_runner)
+            pinned = json.loads(queued.read_text(encoding="utf-8"))
+            assert pinned["test_files"] == []
+            assert pinned["derived_test_files"] == ["tests/test_one.py"]
+        specs = build_pair_specs(request, config)
+        commands = tuple(
+            ci._command_for_node(
+                spec, "tests/test_one.py::test_sample", config.selection,
+                repo_root=str(repo),
+            )
+            for spec in specs
+        )
+        captured.append((
+            tuple(spec.sha for spec in specs),
+            tuple(spec.test_files for spec in specs),
+            commands,
+        ))
+        phase = "preparing" if len(captured) == 1 else "accepted"
+        ci._save_resident_arm(
+            Path(request["_spool_path"]), "base", {"phase": phase},
+        )
+        status = "GREEN" if len(captured) == 3 else "SUBMITTED"
+        return {"schema": ci.RESULT_SCHEMA, "request_id": request["request_id"],
+                "status": status, "remote_ticket_accepted": True}
+
+    monkeypatch.setattr(ci, "run_matched_pair", recover_after_restart)
+    assert daemon._process_request(queued)["status"] == "SUBMITTED"
+    assert daemon._process_request(queued)["status"] == "SUBMITTED"
+    shutil.rmtree(repo)
+    result = daemon._process_request(queued)
+
+    assert result["status"] == "GREEN", (result, captured)
+    expected_shas = (base_sha, candidate_head)
+    expected_files = (("tests/test_one.py",), ("tests/test_one.py",))
+    assert base_sha != candidate_head
+    assert len(captured) == 3
+    assert captured[0][0] == captured[1][0] == captured[2][0] == expected_shas
+    assert captured[0][1] == captured[1][1] == captured[2][1] == expected_files
+    assert captured[0][2] == captured[1][2] == captured[2][2]
+
+
+def test_git_snapshot_timeout_fails_as_a_remote_ci_error(tmp_path: Path, monkeypatch) -> None:
+    killed = []
+
+    class TimedOutProcess:
+        pid = 987654
+        returncode = None
+
+        def communicate(self, timeout=None):
+            if timeout is not None:
+                raise subprocess.TimeoutExpired(["git", "status"], timeout)
+            self.returncode = -signal.SIGKILL
+            return "", ""
+
+    def fake_popen(argv, **kwargs):
+        assert argv == ["git", "-C", str(tmp_path), "status"]
+        assert kwargs["start_new_session"] is True
+        return TimedOutProcess()
+
+    monkeypatch.setattr(ci.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(ci.os, "killpg", lambda pgid, sig: killed.append((pgid, sig)))
     with pytest.raises(ci.RemoteCIError, match="git status exceeded 0.01s"):
         ci._git_output(tmp_path, ["status"], timeout=0.01)
+    assert killed == [(987654, signal.SIGKILL)]
+
+
+def _install_fake_git(tmp_path: Path, monkeypatch, source: str) -> None:
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_git = fake_bin / "git"
+    fake_git.write_text(f"#!{sys.executable}\n{source}", encoding="utf-8")
+    fake_git.chmod(0o755)
+    monkeypatch.setenv(
+        "PATH", os.pathsep.join((str(fake_bin), os.environ.get("PATH", ""))),
+    )
+
+
+def _pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_for_pid_exit(pid: int, timeout: float = 1) -> bool:
+    deadline = time.monotonic() + timeout
+    while _pid_is_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return not _pid_is_alive(pid)
+
+
+def test_snapshot_bundle_timeout_kills_git_descendants_and_removes_lock(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    pid_file = tmp_path / "child.pid"
+    monkeypatch.setenv("FAKE_GIT_CHILD_PID", str(pid_file))
+    monkeypatch.setattr(ci, "BUNDLE_PREPARATION_TIMEOUT_SECONDS", 2.0)
+    _install_fake_git(
+        tmp_path, monkeypatch,
+        "import os\n"
+        "import pathlib\n"
+        "import sys\n"
+        "import time\n"
+        "args = sys.argv[1:]\n"
+        "bundle = pathlib.Path(args[4])\n"
+        "child = os.fork()\n"
+        "if child == 0:\n"
+        "    pathlib.Path(os.environ['FAKE_GIT_CHILD_PID']).write_text(str(os.getpid()))\n"
+        "    lock_fd = os.open(str(bundle) + '.lock', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+        "    os.dup2(lock_fd, 1)\n"
+        "    os.close(lock_fd)\n"
+        "    os.close(2)\n"
+        "    os.write(1, b'partial bundle')\n"
+        "    while True:\n"
+        "        time.sleep(1)\n"
+        "while True:\n"
+        "    time.sleep(1)\n",
+    )
+    bundle_path = tmp_path / "request.bundle"
+    temporary_bundle = bundle_path.with_name(f".{bundle_path.name}.tmp")
+
+    with pytest.raises(ci.RemoteCIError, match="git bundle create"):
+        ci._create_snapshot_bundle(
+            tmp_path, "HEAD", bundle_path, "a" * 40, None,
+        )
+
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    child_dead = _wait_for_pid_exit(child_pid)
+    temporary_exists = temporary_bundle.exists()
+    lock_exists = Path(f"{temporary_bundle}.lock").exists()
+    if not child_dead:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(child_pid, signal.SIGKILL)
+        _wait_for_pid_exit(child_pid)
+
+    observed = {
+        "child_dead": child_dead,
+        "temporary_bundle_exists": temporary_exists,
+        "temporary_lock_exists": lock_exists,
+        "published_bundle_exists": bundle_path.exists(),
+    }
+    assert observed == {
+        "child_dead": True,
+        "temporary_bundle_exists": False,
+        "temporary_lock_exists": False,
+        "published_bundle_exists": False,
+    }
+
+
+def test_snapshot_bundle_success_still_publishes_bundle(tmp_path: Path, monkeypatch) -> None:
+    _install_fake_git(
+        tmp_path, monkeypatch,
+        "import pathlib\n"
+        "import sys\n"
+        "pathlib.Path(sys.argv[5]).write_bytes(b'bundle fixture')\n",
+    )
+    bundle_path = tmp_path / "request.bundle"
+    temporary_bundle = bundle_path.with_name(f".{bundle_path.name}.tmp")
+
+    result = ci._create_snapshot_bundle(
+        tmp_path, "HEAD", bundle_path, "a" * 40, None,
+    )
+
+    assert result == bundle_path
+    assert bundle_path.read_bytes() == b"bundle fixture"
+    assert not temporary_bundle.exists()
+    assert not Path(f"{temporary_bundle}.lock").exists()
 
 
 def test_base_import_error_is_red_even_when_exit_and_summary_are_green(tmp_path: Path) -> None:
@@ -943,6 +1875,30 @@ def test_base_import_error_is_red_even_when_exit_and_summary_are_green(tmp_path:
     assert verdict["base_red"] is True
     assert verdict["candidate_red"] is False
     assert verdict["measured_hostnames"]["base"] == "ci-worker.example.invalid"
+
+
+def test_missing_pair_receipt_does_not_claim_base_failures_were_fixed() -> None:
+    base = {
+        "status": "red", "returncode": 1,
+        "receipt": {
+            "schema": ci.RECEIPT_SCHEMA,
+            "hostname": "studio.example.invalid",
+            "status": "fail", "returncode": 1,
+            "passed": 0, "failed": 1, "skipped": 0, "errors": 0,
+            "failing_node_ids": ["tests/test.py::test_base_failure"],
+            "collection_import_errors": [], "first_error_lines": [],
+        },
+    }
+    candidate = {
+        "status": "missing-output", "returncode": 0,
+        "error": "missing-output: remote output collection failed: SSH reset",
+    }
+
+    verdict = matched_pair_verdict(base, candidate)
+
+    assert verdict["status"] == "RED"
+    assert verdict["fixed_failure_node_ids"] == []
+    assert verdict["new_failure_node_ids"] == []
 
 
 def test_informational_failure_fields_do_not_change_gate_verdict() -> None:
@@ -1068,6 +2024,2804 @@ def test_submit_request_is_validated_and_queue_file_is_atomic(tmp_path: Path) ->
     assert json.loads(queued.read_text())["request_id"] == "request-1"
 
 
+def test_submit_works_with_only_codex_workspace_write_requests_grant(tmp_path: Path) -> None:
+    """Model the Codex workspace-write grant for spool/requests only."""
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    config.result_dir.mkdir(parents=True, exist_ok=True)
+    source = _drain_test_request(tmp_path)
+    payload = json.loads(source.read_text(encoding="utf-8"))
+
+    config.queue_dir.chmod(0o700)
+    config.state_dir.chmod(0o500)
+    config.result_dir.chmod(0o500)
+    tmp_path.chmod(0o500)
+    try:
+        staged = ci._create_client_request_source(payload, config)
+        queued = submit_request(staged, config)
+        assert queued.is_file()
+        assert staged.parent == config.queue_dir
+        assert (config.queue_dir / ".drain.lock").is_file()
+    finally:
+        tmp_path.chmod(0o700)
+        config.state_dir.chmod(0o700)
+        config.result_dir.chmod(0o700)
+
+
+def _drain_test_request(tmp_path: Path, request_id: str = "drain-request") -> Path:
+    source = tmp_path / f"{request_id}-source.json"
+    source.write_text(json.dumps({
+        "schema": ci.REQUEST_SCHEMA, "request_id": request_id,
+        "project_id": "default", "kind": "targeted", "tip_sha": "a" * 40,
+        "candidate_sha": "b" * 40, "test_files": ["tests/test_one.py"],
+        "selection": ["tests/test_one.py", "-q"],
+    }), encoding="utf-8")
+    return source
+
+
+def test_submit_waits_for_client_drain_then_publishes_request(tmp_path, monkeypatch, capsys):
+    config = _config(tmp_path)
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(tmp_path / "state"))
+    flag = ci._drain_flag_path(config)
+    flag.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    waits = []
+
+    def clear_flag(seconds):
+        waits.append(seconds)
+        flag.unlink()
+
+    queued = ci.submit_request(_drain_test_request(tmp_path), config)
+    assert queued.is_file()
+    assert json.loads(queued.read_text(encoding="utf-8"))["attempt_id"]
+    assert waits == []
+
+    flag.write_text(json.dumps({
+        "set_at": ci._utc_now(), "set_by_pid": 1, "start_token": "live",
+        "max_age_s": 10800,
+    }))
+    monkeypatch.setattr(ci.time, "sleep", clear_flag)
+    second = ci.submit_request(_drain_test_request(tmp_path, "drain-request-2"), config)
+    assert second.is_file() and waits
+    output = capsys.readouterr().err
+    assert "waiting for project drain" in output
+    assert "drain cleared; request drain-request-2 queued" in output
+
+
+def test_create_request_source_reports_cleared_drain(tmp_path, monkeypatch, capsys):
+    config = _config(tmp_path)
+    flag = ci._drain_flag_path(config)
+    flag.parent.mkdir(parents=True, exist_ok=True)
+    flag.write_text(json.dumps({
+        "set_by_pid": 1, "start_token": "live", "nonce": "live",
+    }))
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "_wait_for_client_drain", lambda *_args, **_kwargs: flag.unlink())
+    source = ci._create_client_request_source({"request_id": "staged-request"}, config)
+    assert source.is_file()
+    assert "drain cleared; request staged-request queued" in capsys.readouterr().err
+
+
+def test_dead_setter_drain_flag_does_not_block_submit(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    flag = ci._drain_flag_path(config)
+    flag.parent.mkdir(parents=True, exist_ok=True)
+    set_at = ci._utc_now()
+    flag.write_text(json.dumps({
+        "set_at": set_at, "heartbeat_at": ci._utc_now(),
+        "set_by_pid": 1234, "start_token": "dead",
+    }))
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: False)
+    queued = ci.submit_request(_drain_test_request(tmp_path), config)
+    assert queued.is_file()
+
+
+def test_submit_refuses_after_bounded_drain_wait_with_warning(tmp_path, monkeypatch, capsys):
+    config = _config(tmp_path)
+    config = replace(config, runner=replace(config.runner, timeout_seconds=0.01))
+    flag = ci._drain_flag_path(config)
+    flag.parent.mkdir(parents=True, exist_ok=True)
+    flag.write_text(json.dumps({"set_at": ci._utc_now(),
+                                "heartbeat_at": "2000-01-01T00:00:00+00:00",
+                                "set_by_pid": 1, "start_token": "live", "nonce": "live"}))
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    with pytest.raises(ci.RemoteCIError, match="drain wait expired"):
+        ci.submit_request(_drain_test_request(tmp_path), config)
+    assert not (config.queue_dir / "drain-request.json").exists()
+    assert "drain wait expired" in capsys.readouterr().err
+
+
+def test_submit_lock_wait_uses_bounded_client_wait(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config = replace(config, runner=replace(config.runner, timeout_seconds=0.03))
+    source = _drain_test_request(tmp_path)
+    lock = ci._drain_file_lock(
+        config, exclusive=True, deadline=time.monotonic() + 1,
+    )
+    lock.__enter__()
+    try:
+        started = time.monotonic()
+        with pytest.raises(ci.RemoteCIError, match="drain wait expired"):
+            ci.submit_request(source, config)
+        assert time.monotonic() - started < 0.5
+        assert not (config.queue_dir / "drain-request.json").exists()
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def test_in_flight_counts_requests_blocking_and_resident_leases_and_clients(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True)
+    queued_path = config.queue_dir / "queued.json"
+    queued_path.write_text("{}")
+    ci._daemon_future_marker_path(config, queued_path).write_text(json.dumps({
+        "pid": os.getpid(), "start_token": "active-daemon",
+    }), encoding="utf-8")
+    (config.queue_dir / "result.local.json").write_text("{}")
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([
+        {"repo": config.repo, "state": "running", "lease_id": "blocking"},
+        {"repo": config.repo, "state": "accepted", "resident_submission": True,
+         "lease_id": "resident"},
+        {"repo": "another-project", "state": "running", "lease_id": "other"},
+    ], []))
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([77], False))
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    report = ci.in_flight_report(config)
+    assert report["count"] == 4
+    assert report["requests"] == ["queued.json"]
+    assert len(report["executing_leases"]) == 2
+    assert report["clients"] == [77]
+
+
+def _write_abandoned_request(
+    config, request_id, *, resident=False, box="box-a",
+):
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    config.result_dir.mkdir(parents=True, exist_ok=True)
+    request_path = config.queue_dir / f"{request_id}.json"
+    request = {
+        "schema": ci.REQUEST_SCHEMA,
+        "request_id": request_id,
+        "project_id": config.repo,
+        "attempt_id": "attempt-current",
+        "kind": "targeted",
+        "tip_sha": "a" * 40,
+        "candidate_sha": "b" * 40,
+        "test_files": ["tests/test_one.py"],
+        "selection": ["tests/test_one.py", "-q"],
+    }
+    if box is not None:
+        request["box"] = box
+    if resident:
+        request["_resident"] = {
+            "arms": {"candidate": {
+                "phase": "accepted",
+                "box": box,
+                "owner": {"owner_identity": "resident-owner"},
+                "ticket": {"run_dir": "/managed/run", "lease_token": "ticket-token"},
+            }},
+        }
+    request_path.write_text(json.dumps(request), encoding="utf-8")
+    (config.result_dir / f"{request_id}.json").write_text(json.dumps({
+        "schema": ci.RESULT_SCHEMA,
+        "request_id": request_id,
+        "project_id": config.repo,
+        "attempt_id": "attempt-current",
+        "status": "REMOTE_UNAVAILABLE",
+        "fallback_reason": "remote-ownership-unresolved",
+        "error": "daemon config changed; local execution refused after submission",
+    }), encoding="utf-8")
+    ci._mark_request_abandoned(config, request_path, "remote-ownership-unresolved")
+    return request_path
+
+
+def _write_unabandoned_resident_request(config, request_id, *, box="box-a"):
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    path = config.queue_dir / f"{request_id}.json"
+    path.write_text(json.dumps({
+        "schema": ci.REQUEST_SCHEMA,
+        "request_id": request_id,
+        "project_id": config.repo,
+        "attempt_id": "attempt-current",
+        "kind": "targeted",
+        "tip_sha": "a" * 40,
+        "candidate_sha": "b" * 40,
+        "test_files": ["tests/test_one.py"],
+        "selection": ["tests/test_one.py", "-q"],
+        "box": box,
+        "_resident": {"arms": {"candidate": {
+            "phase": "accepted", "box": box,
+            "ticket": {"run_dir": "/managed/run", "lease_token": "ticket-token"},
+        }}},
+    }), encoding="utf-8")
+    return path
+
+
+def test_remote_unavailable_preserves_daemon_terminal_result(
+    tmp_path, monkeypatch, capsys,
+):
+    repo = tmp_path / "caller"
+    _init_repo(repo)
+    (repo / "README").write_text("fixture\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "fixture")
+    monkeypatch.chdir(repo)
+    raw = _raw_config(tmp_path / "config")
+    raw["fallback"] = "fail"
+    config_path = tmp_path / "config" / "remote-ci.json"
+    config_path.parent.mkdir()
+    config_path.write_text(json.dumps(raw), encoding="utf-8")
+    config = _load_fake_node_config(config_path)
+    monkeypatch.setattr(ci, "_resolve_wrapper_config", lambda *_args: (config_path, None))
+    monkeypatch.setattr(ci, "_load_local_config", lambda _path: config)
+    monkeypatch.setattr(ci, "daemon_is_running", lambda _config: True)
+
+    submit = ci.submit_request
+
+    def submit_then_refuse(source, current_config):
+        queued = submit(source, current_config)
+        request = json.loads(queued.read_text(encoding="utf-8"))
+        ci._atomic_write_json(current_config.result_dir / f"{request['request_id']}.json", {
+            "schema": ci.RESULT_SCHEMA,
+            "request_id": request["request_id"],
+            "attempt_id": request["attempt_id"],
+            "project_id": current_config.repo,
+            "candidate_sha": request["head_sha"],
+            "status": "LOCAL_FALLBACK_REQUIRED",
+            "fallback_reason": "health-unknown",
+            "remote_ticket_accepted": None,
+            "candidate": {
+                "arm": "candidate", "sha": request["head_sha"],
+                "candidate_sha": request["head_sha"], "status": "setup-failed",
+            },
+        })
+        return queued
+
+    monkeypatch.setattr(ci, "submit_request", submit_then_refuse)
+
+    result_code = ci.wrapper_main([
+        "--cmd-id", "abandon-test", "--", sys.executable, "-c", "pass",
+    ])
+
+    queued = next(config.queue_dir.glob("*.json"))
+    request = json.loads(queued.read_text(encoding="utf-8"))
+    result = json.loads((config.result_dir / queued.name).read_text(encoding="utf-8"))
+    assert request["attempt_id"]
+    assert result["status"] == "LOCAL_FALLBACK_REQUIRED"
+    assert result["attempt_id"] == request["attempt_id"]
+    assert result_code == 69
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["status"] == result["status"]
+    assert not ci._request_abandon_path(config, queued.stem).exists()
+    assert not ci._request_cancel_path(config, queued.stem).exists()
+
+
+def test_remote_unavailable_persists_after_request_was_consumed(tmp_path):
+    config = _config(tmp_path)
+    request_path = config.queue_dir / "consumed-request.json"
+    result = {
+        "schema": ci.RESULT_SCHEMA,
+        "request_id": request_path.stem,
+        "attempt_id": "attempt-current",
+        "status": "REMOTE_UNAVAILABLE",
+        "fallback_reason": "fallback-tree-changed",
+    }
+
+    assert ci._publish_request_result(
+        config, request_path, result, abandon_reason="fallback-tree-changed",
+    )
+
+    persisted = json.loads(
+        (config.result_dir / f"{request_path.stem}.json").read_text(encoding="utf-8")
+    )
+    assert persisted == result
+    assert not ci._request_abandon_path(config, request_path.stem).exists()
+
+
+def test_abandoned_resident_request_stays_in_flight_until_cancel_is_confirmed(
+    tmp_path, monkeypatch,
+):
+    config = _config(tmp_path)
+    request_path = _write_abandoned_request(
+        config, "abandoned-resident", resident=True,
+    )
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([], []))
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+
+    report = ci.in_flight_report(config)
+
+    assert report["count"] == 1
+    assert report["requests"] == [request_path.name]
+
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    config.pid_file.write_text(json.dumps({"pid": 10, "start_token": "old"}))
+    (config.state_dir / "daemon.status.json").write_text(
+        json.dumps({"pid": 10, "status": "running"}), encoding="utf-8",
+    )
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "_verify_daemon_successor", lambda *_args, **_kwargs: None)
+    daemon = ci.GateDaemon(config, runner=SimpleNamespace(reap=lambda: []))
+    cancel_attempts = []
+
+    def request_cancel(path):
+        cancel_attempts.append(path.stem)
+        request = json.loads(path.read_text(encoding="utf-8"))
+        if len(cancel_attempts) > 1:
+            request["_resident"]["arms"]["candidate"]["cancel_acknowledged"] = True
+            path.write_text(json.dumps(request), encoding="utf-8")
+
+    daemon._process_request = request_cancel
+    commands = []
+
+    def restart(command, **_kwargs):
+        assert len(cancel_attempts) > 1
+        assert not request_path.exists()
+        commands.append(command)
+
+    def poll_daemon(_seconds):
+        daemon.poll_once()
+
+    ci.drain_remote_ci(
+        config, restart=True, timeout=120, runner=restart, sleeper=poll_daemon,
+    )
+
+    assert len(cancel_attempts) > 1
+    assert len(commands) == 1
+    assert json.loads((config.result_dir / f"{request_path.stem}.json").read_text())[
+        "status"
+    ] == "REMOTE_UNAVAILABLE"
+
+
+def test_abandoned_request_is_not_run_after_restart_or_overwritten(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    request_path = _write_abandoned_request(config, "abandoned-no-ticket", box=None)
+    result_path = config.result_dir / f"{request_path.stem}.json"
+    original_result = result_path.read_bytes()
+    daemon = ci.GateDaemon(config, runner=SimpleNamespace(
+        reap=lambda: [], run_arm=lambda *_args, **_kwargs: pytest.fail("abandoned request ran"),
+    ))
+
+    result = daemon.poll_once()
+
+    assert result["_abandoned_request"] is True
+    assert not request_path.exists()
+    assert not ci._request_abandon_path(config, request_path.stem).exists()
+    assert result_path.read_bytes() == original_result
+
+
+def test_drain_restart_proceeds_for_only_abandoned_requests(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    request_path = _write_abandoned_request(config, "abandoned-no-ticket", box=None)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    status_path = config.state_dir / "daemon.status.json"
+    config.pid_file.write_text(json.dumps({"pid": 10, "start_token": "old"}))
+    status_path.write_text(json.dumps({"pid": 10, "status": "running"}))
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([], []))
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "_verify_daemon_successor", lambda *_args, **_kwargs: None)
+    commands = []
+
+    def runner(command, **_kwargs):
+        commands.append(command)
+
+    ci.drain_remote_ci(
+        config, restart=True, timeout=120, runner=runner, sleeper=lambda _seconds: None,
+    )
+
+    assert len(commands) == 1
+    assert commands[0][:3] == ["launchctl", "kickstart", "-k"]
+    assert request_path.is_file()
+
+
+def test_drain_restart_preserves_unplaced_request_and_does_not_wait_for_its_client(
+    tmp_path, monkeypatch,
+):
+    config = _config(tmp_path)
+    request_id = "queued-without-ticket"
+    request_path = config.queue_dir / f"{request_id}.json"
+    request_path.parent.mkdir(parents=True, exist_ok=True)
+    request_path.write_text(json.dumps({
+        "schema": ci.REQUEST_SCHEMA,
+        "request_id": request_id,
+        "caller_identity": {"pid": 77, "start_token": "waiting-client"},
+    }), encoding="utf-8")
+    config.result_dir.mkdir(parents=True, exist_ok=True)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    config.pid_file.write_text(json.dumps({"pid": 10, "start_token": "old"}))
+    (config.state_dir / "daemon.status.json").write_text(json.dumps({
+        "pid": 10, "status": "running",
+    }))
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([], []))
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([77], False))
+    monkeypatch.setattr(ci, "_local_box_work", lambda *_args: (False, None))
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "_verify_daemon_successor", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ci, "DRAIN_CHECK_INTERVAL_SECONDS", 0)
+    commands = []
+
+    def sleeper(_seconds):
+        report = ci.in_flight_report(config)
+        assert report["requests"] == []
+        assert report["clients"] == []
+
+    ci.drain_remote_ci(
+        config, restart=True, timeout=120,
+        runner=lambda command, **_kwargs: commands.append(command),
+        sleeper=sleeper,
+    )
+
+    assert commands and commands[0][:3] == ["launchctl", "kickstart", "-k"]
+    assert request_path.is_file()
+    assert not (config.result_dir / f"{request_id}.json").exists()
+
+
+def test_drain_restart_preserves_box_pinned_never_started_request_for_successor(
+    tmp_path, monkeypatch,
+):
+    config = _two_box_disk_config(tmp_path, fallback="local")
+    request_id = "queued-with-box-pin"
+    request_path = config.queue_dir / f"{request_id}.json"
+    request_path.parent.mkdir(parents=True, exist_ok=True)
+    request_path.write_text(json.dumps({
+        "schema": ci.REQUEST_SCHEMA,
+        "request_id": request_id,
+        "project_id": config.repo,
+        "kind": "targeted",
+        "tip_sha": "a" * 40,
+        "candidate_sha": "b" * 40,
+        "test_files": ["tests/test_one.py"],
+        "selection": ["tests/test_one.py", "-q"],
+        "box": "box-a",
+        "caller_identity": {"pid": 77, "start_token": "waiting-client"},
+    }), encoding="utf-8")
+    config.result_dir.mkdir(parents=True, exist_ok=True)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    config.pid_file.write_text(json.dumps({"pid": 10, "start_token": "old"}))
+    (config.state_dir / "daemon.status.json").write_text(json.dumps({
+        "pid": 10, "status": "running",
+    }))
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([], []))
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([77], False))
+    monkeypatch.setattr(ci, "_local_box_work", lambda *_args: (False, None))
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "_verify_daemon_successor", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ci, "DRAIN_CHECK_INTERVAL_SECONDS", 0)
+    report = ci.in_flight_report(config)
+    assert report["count"] == 0
+    assert report["requests"] == []
+    assert report["clients"] == []
+    commands = []
+
+    ci.drain_remote_ci(
+        config, restart=True, timeout=120,
+        runner=lambda command, **_kwargs: commands.append(command),
+        sleeper=lambda _seconds: None,
+    )
+
+    assert commands and commands[0][:3] == ["launchctl", "kickstart", "-k"]
+    assert request_path.is_file()
+    assert not (config.result_dir / f"{request_id}.json").exists()
+    assert "box" not in json.loads(request_path.read_text(encoding="utf-8"))
+
+    disk = {"box-a": 40.0, "box-b": 70.0}
+    executed = []
+
+    def remote_call(node, operation, **_kwargs):
+        if operation == "health":
+            return {
+                "status": "healthy", "free_disk_gib": disk[node.box.name],
+                "load": {
+                    "hostname": node.box.expected_hostname,
+                    "load1": 0.1, "cpu_busy_fraction": 0.1,
+                },
+                "tokens": {"free": 1},
+            }
+        if operation == "list":
+            return []
+        raise AssertionError(f"unexpected remote operation: {operation}")
+
+    monkeypatch.setattr(ci.RemoteNode, "call", remote_call)
+    runner = RemoteRunner(config, executor=lambda *_args, **_kwargs: None)
+    receipt = parse_receipt(FIXTURES / "receipt-pass.json")
+
+    def run_arm(spec, *, admission_deadline=None):
+        executed.append(spec.box)
+        return ci.ArmOutcome(spec.arm, "green", 0, receipt)
+
+    monkeypatch.setattr(runner, "run_arm", run_arm)
+    daemon = ci.GateDaemon(config, runner=runner)
+    result = daemon.poll_once()
+
+    assert result is not None and result["status"] == "GREEN"
+    assert executed == ["box-b"]
+    assert not request_path.exists()
+    assert json.loads((config.result_dir / f"{request_id}.json").read_text())["status"] == "GREEN"
+    assert daemon.poll_once() is None
+    assert executed == ["box-b"]
+
+
+@pytest.mark.parametrize("fallback", ["local", "queue"])
+def test_disk_floor_capacity_keeps_request_queued_until_box_recovers(
+    tmp_path, monkeypatch, fallback,
+):
+    config = _two_box_disk_config(tmp_path, fallback=fallback)
+    request_id = "wait-for-disk-floor"
+    request_path = config.queue_dir / f"{request_id}.json"
+    request_path.parent.mkdir(parents=True, exist_ok=True)
+    request_path.write_text(json.dumps({
+        "schema": ci.REQUEST_SCHEMA,
+        "request_id": request_id,
+        "project_id": config.repo,
+        "kind": "targeted",
+        "tip_sha": "a" * 40,
+        "candidate_sha": "b" * 40,
+        "test_files": ["tests/test_one.py"],
+        "selection": ["tests/test_one.py", "-q"],
+    }), encoding="utf-8")
+    disk = {"box-a": 40.0, "box-b": 45.0}
+    executed = []
+
+    def remote_call(node, operation, **_kwargs):
+        if operation == "health":
+            return {
+                "status": "healthy", "free_disk_gib": disk[node.box.name],
+                "load": {
+                    "hostname": node.box.expected_hostname,
+                    "load1": 0.1, "cpu_busy_fraction": 0.1,
+                },
+                "tokens": {"free": 1},
+            }
+        if operation == "list":
+            return []
+        raise AssertionError(f"unexpected remote operation: {operation}")
+
+    monkeypatch.setattr(ci.RemoteNode, "call", remote_call)
+    receipt = parse_receipt(FIXTURES / "receipt-pass.json")
+
+    def run_arm(spec, *, admission_deadline=None):
+        executed.append(spec.box)
+        return ci.ArmOutcome(spec.arm, "green", 0, receipt)
+
+    waited = []
+
+    def recover_disk(seconds):
+        waited.append(seconds)
+        assert request_path.is_file()
+        assert executed == []
+        disk["box-b"] = 70.0
+
+    runner = RemoteRunner(
+        config, executor=lambda *_args, **_kwargs: None, sleeper=recover_disk,
+    )
+    monkeypatch.setattr(runner, "run_arm", run_arm)
+    daemon = ci.GateDaemon(config, runner=runner)
+
+    result = daemon.poll_once()
+
+    assert result is not None and result["status"] == "GREEN"
+    assert waited
+    assert executed == ["box-b"]
+    assert not request_path.exists()
+    assert json.loads((config.result_dir / f"{request_id}.json").read_text())["status"] == "GREEN"
+    assert daemon.poll_once() is None
+    assert executed == ["box-b"]
+
+
+@pytest.mark.parametrize("lease_state", ["running", "admitted"])
+def test_executing_lease_still_blocks_drain_with_abandoned_request(
+    tmp_path, monkeypatch, lease_state,
+):
+    config = _config(tmp_path)
+    _write_abandoned_request(config, "abandoned-no-ticket", box=None)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    status_path = config.state_dir / "daemon.status.json"
+    config.pid_file.write_text(json.dumps({"pid": 10, "start_token": "old"}))
+    status_path.write_text(json.dumps({"pid": 10, "status": "running"}))
+    leases = [{"repo": config.repo, "state": lease_state, "lease_id": "active"}]
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: (list(leases), []))
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "_verify_daemon_successor", lambda *_args, **_kwargs: None)
+    report = ci.in_flight_report(config)
+    assert report["count"] == 1
+    assert report["requests"] == []
+    assert report["executing_leases"][0]["lease_id"] == "active"
+    commands = []
+
+    def runner(command, **_kwargs):
+        commands.append(command)
+
+    def release_lease(_seconds):
+        assert commands == []
+        leases.clear()
+
+    ci.drain_remote_ci(
+        config, restart=True, timeout=120, runner=runner, sleeper=release_lease,
+    )
+
+    assert len(commands) == 1
+
+
+def test_unreachable_abandoned_ticket_refuses_or_records_operator_acceptance(
+    tmp_path, monkeypatch,
+):
+    config = _config(tmp_path)
+    request_path = _write_abandoned_request(
+        config, "unreachable-abandoned", resident=True,
+    )
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    config.pid_file.write_text(json.dumps({"pid": 10, "start_token": "old"}))
+    (config.state_dir / "daemon.status.json").write_text(
+        json.dumps({"pid": 10, "status": "running"}), encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        ci, "_remote_lease_census",
+        lambda _config: ([], [("box-a", "health probe timed out", True)]),
+    )
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "_verify_daemon_successor", lambda *_args, **_kwargs: None)
+    commands = []
+    runner = lambda command, **_kwargs: commands.append(command)
+
+    with pytest.raises(
+        ci.RemoteCIError,
+        match=r"box-a.*unreachable-abandoned.*--abandon-unreachable",
+    ):
+        ci.drain_remote_ci(
+            config, restart=True, timeout=120, runner=runner,
+            sleeper=lambda _seconds: None,
+        )
+    assert commands == []
+    assert not ci._drain_flag_path(config).exists()
+
+    ci.drain_remote_ci(
+        config, restart=True, timeout=120, runner=runner,
+        sleeper=lambda _seconds: None, abandon_unreachable=True,
+    )
+
+    assert len(commands) == 1
+    tombstone = json.loads(
+        ci._request_abandon_path(config, request_path.stem).read_text(encoding="utf-8")
+    )
+    acceptance = tombstone["operator_risk_acceptance"]
+    assert acceptance["who"]
+    assert acceptance["when"]
+    assert acceptance["boxes"] == ["box-a"]
+
+
+def test_unreachable_non_abandoned_request_refuses_promptly_with_request_and_box(
+    tmp_path, monkeypatch,
+):
+    config = _config(tmp_path)
+    request_path = _write_unabandoned_resident_request(config, "unreachable-live")
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    config.pid_file.write_text(json.dumps({"pid": 10, "start_token": "old"}))
+    (config.state_dir / "daemon.status.json").write_text(
+        json.dumps({"pid": 10, "status": "running"}), encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        ci, "_remote_lease_census",
+        lambda _config: ([], [("box-a", "health probe timed out", True)]),
+    )
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    commands = []
+
+    with pytest.raises(
+        ci.RemoteCIError,
+        match=rf"box-a.*{request_path.stem}.*--abandon-unreachable",
+    ):
+        ci.drain_remote_ci(
+            config, restart=True, timeout=120,
+            runner=lambda command, **_kwargs: commands.append(command),
+            sleeper=lambda _seconds: None,
+        )
+
+    assert commands == []
+    assert not ci._request_abandon_path(config, request_path.stem).exists()
+
+
+def test_abandon_unreachable_creates_tombstone_for_live_request(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    request_path = _write_unabandoned_resident_request(config, "unreachable-live")
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    config.pid_file.write_text(json.dumps({"pid": 10, "start_token": "old"}))
+    (config.state_dir / "daemon.status.json").write_text(
+        json.dumps({"pid": 10, "status": "running"}), encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        ci, "_remote_lease_census",
+        lambda _config: ([], [("box-a", "health probe timed out", True)]),
+    )
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "_verify_daemon_successor", lambda *_args, **_kwargs: None)
+    commands = []
+
+    ci.drain_remote_ci(
+        config, restart=True, timeout=120, abandon_unreachable=True,
+        runner=lambda command, **_kwargs: commands.append(command),
+        sleeper=lambda _seconds: None,
+    )
+
+    assert len(commands) == 1
+    tombstone = json.loads(
+        ci._request_abandon_path(config, request_path.stem).read_text(encoding="utf-8")
+    )
+    assert tombstone["status"] == "ABANDONED"
+    assert tombstone["operator_risk_acceptance"]["boxes"] == ["box-a"]
+    assert ci._request_cancel_path(config, request_path.stem).is_file()
+
+
+@pytest.mark.parametrize(
+    ("request_attempt", "result_attempt", "matches"),
+    [
+        (None, "legacy-result-attempt", True),
+        ("current-attempt", None, True),
+        (None, None, True),
+        ("current-attempt", "earlier-attempt", False),
+    ],
+)
+def test_final_result_attempt_compatibility(
+    tmp_path, request_attempt, result_attempt, matches,
+):
+    config = _config(tmp_path)
+    path = tmp_path / "retry.json"
+    request = {"request_id": "retry", "project_id": config.repo}
+    result = {"request_id": "retry", "project_id": config.repo}
+    if request_attempt is not None:
+        request["attempt_id"] = request_attempt
+    if result_attempt is not None:
+        result["attempt_id"] = result_attempt
+
+    assert ci._request_result_matches(config, path, request, result) is matches
+
+
+def test_stale_attempt_result_does_not_finish_live_retry(tmp_path):
+    config = _config(tmp_path)
+    queued = ci.submit_request(_drain_test_request(tmp_path, "retry"), config)
+    request = json.loads(queued.read_text(encoding="utf-8"))
+    request["attempt_id"] = "current-attempt"
+    ci._atomic_write_json(queued, request)
+    result_path = config.result_dir / "retry.json"
+    ci._atomic_write_json(result_path, {
+        "schema": ci.RESULT_SCHEMA,
+        "request_id": "retry",
+        "project_id": config.repo,
+        "attempt_id": "earlier-attempt",
+        "status": "GREEN",
+    })
+    daemon = ci.GateDaemon(config, runner=SimpleNamespace(reap=lambda: []))
+    processed = []
+
+    def process(path):
+        processed.append(path)
+        return {
+            "schema": ci.RESULT_SCHEMA,
+            "request_id": path.stem,
+            "project_id": config.repo,
+            "status": "GREEN",
+        }
+
+    daemon._process_request_after_drain_check = process
+
+    daemon.poll_once()
+
+    assert processed == [queued]
+    current_result = json.loads(result_path.read_text(encoding="utf-8"))
+    assert current_result["attempt_id"] == "current-attempt"
+    assert current_result["status"] == "GREEN"
+    assert not queued.exists()
+
+
+def test_stale_attempt_result_does_not_resolve_resident_retry(tmp_path):
+    config = _config(tmp_path)
+    request_path = _write_abandoned_request(
+        config, "resident-retry", resident=True,
+    )
+    ci._atomic_write_json(config.result_dir / f"{request_path.stem}.json", {
+        "schema": ci.RESULT_SCHEMA,
+        "request_id": request_path.stem,
+        "project_id": config.repo,
+        "attempt_id": "earlier-attempt",
+        "status": "GREEN",
+        "candidate": {"lease": {"result": {"status": "completed"}}},
+    })
+
+    assert not ci._resident_checkpoint_resolved(config, request_path)
+
+
+def test_drain_cli_accepts_abandon_unreachable(tmp_path, monkeypatch, capsys):
+    config = _config(tmp_path)
+    captured = {}
+
+    def drain(_config, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(ci, "drain_remote_ci", drain)
+    assert ci.main([
+        "--config", str(config.path), "drain", "--abandon-unreachable",
+    ]) == 0
+    assert captured["abandon_unreachable"] is True
+    assert "drain complete" in capsys.readouterr().out
+
+
+def test_drain_command_outputs_loaded_config_identity(tmp_path, monkeypatch, capsys):
+    config = _config(tmp_path)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    identity = config.config_identity.__dict__
+    (config.state_dir / "daemon.status.json").write_text(json.dumps({
+        "status": "running", "config_identity": identity,
+    }), encoding="utf-8")
+    monkeypatch.setattr(ci, "drain_remote_ci", lambda *_args, **_kwargs: None)
+
+    assert ci.main(["--config", str(config.path), "drain"]) == 0
+
+    output = capsys.readouterr().out
+    assert "drain complete" in output
+    assert json.dumps(identity, sort_keys=True) in output
+
+
+def test_in_flight_unknown_evidence_counts_as_busy(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: (_ for _ in ()).throw(OSError()))
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    assert ci.in_flight_report(config)["count"] == 1
+
+
+def test_drain_in_flight_health_timeout_is_quiet_without_local_work(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    config = replace(config, boxes={"box-down": config.boxes["box-a"]})
+
+    class Node:
+        def call(self, _operation):
+            raise ci.RemoteTransportTimeoutError("offline")
+
+    monkeypatch.setattr(ci, "RemoteRunner", lambda _config: type("R", (), {"nodes": {"box-down": Node()}})())
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    report = ci.in_flight_report(config)
+    assert not report["unknown"] and report["count"] == 0
+    assert not report["blocking_boxes"]
+    assert report["warnings"][0]["box"] == "box-down"
+    assert "offline" in report["warnings"][0]["reason"]
+
+
+def test_drain_in_flight_list_failure_after_health_blocks(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True)
+    config = replace(config, boxes={"box-down": config.boxes["box-a"]})
+
+    class Node:
+        box = config.boxes["box-down"]
+
+        def call(self, operation, **_kwargs):
+            if operation == "health":
+                return {"load": {"hostname": "measured-node"}}
+            raise ci.RemoteTransportTimeoutError("list timeout")
+
+        def with_pinned_host(self, _address):
+            return self
+
+    normalize_hostname = ci.RemoteRunner._normalize_hostname
+    monkeypatch.setattr(ci, "RemoteRunner", lambda _config: type("R", (), {
+        "nodes": {"box-down": Node()},
+        "_normalize_hostname": staticmethod(normalize_hostname),
+    })())
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    report = ci.in_flight_report(config)
+    assert report["unknown"] and report["count"] == 1
+    assert "treated as quiet" not in report["blocking_boxes"][0]["reason"]
+
+
+@pytest.mark.parametrize("local_record, expected_count", [
+    (None, 0),
+    ({"request_id": "active", "box": "box-down"}, 1),
+])
+def test_drain_in_flight_failed_box_uses_local_request_records(
+        tmp_path, monkeypatch, local_record, expected_count):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True)
+    config = replace(config, boxes={"box-down": config.boxes["box-a"]})
+
+    class Node:
+        def call(self, _operation):
+            raise ci.RemoteTransportTimeoutError("offline")
+
+    monkeypatch.setattr(ci, "RemoteRunner", lambda _config: type(
+        "R", (), {"nodes": {"box-down": Node()}}
+    )())
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    if local_record:
+        (config.queue_dir / "active.json").write_text(json.dumps(local_record))
+
+    report = ci.in_flight_report(config)
+    assert report["count"] == expected_count
+    if expected_count == 0:
+        assert not report["blocking_boxes"]
+        assert report["warnings"][0]["box"] == "box-down"
+        assert "no local lease, ticket, or request" in report["warnings"][0]["reason"]
+    else:
+        assert "local request record names box" in report["blocking_boxes"][0]["reason"]
+
+
+def test_drain_in_flight_failed_box_blocks_when_local_records_are_unreadable(
+        tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True)
+    config = replace(config, boxes={"box-down": config.boxes["box-a"]})
+
+    class Node:
+        def call(self, _operation):
+            raise ci.RemoteTransportTimeoutError("offline")
+
+    monkeypatch.setattr(ci, "RemoteRunner", lambda _config: type(
+        "R", (), {"nodes": {"box-down": Node()}}
+    )())
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    (config.queue_dir / "broken.json").write_text("{")
+
+    report = ci.in_flight_report(config)
+    assert report["count"] == 2
+    assert "local request records unreadable" in report["blocking_boxes"][0]["reason"]
+
+
+def test_drain_in_flight_health_timeout_blocks_for_result_lease(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True)
+    config.result_dir.mkdir(parents=True)
+    config = replace(config, boxes={"box-down": config.boxes["box-a"]})
+
+    class Node:
+        def call(self, _operation):
+            raise ci.RemoteTransportTimeoutError("offline")
+
+    monkeypatch.setattr(ci, "RemoteRunner", lambda _config: type(
+        "R", (), {"nodes": {"box-down": Node()}}
+    )())
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    (config.result_dir / "live.json").write_text(json.dumps({
+        "request_id": "lost-spool", "status": "SUBMITTED",
+        "candidate": {"lease": {
+            "box": "box-down", "state": "running",
+        }},
+    }))
+
+    report = ci.in_flight_report(config)
+    assert report["count"] == 1
+    assert "local lease record names box" in report["blocking_boxes"][0]["reason"]
+
+
+def test_drain_in_flight_health_timeout_ignores_finished_result_lease(
+        tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True)
+    config.result_dir.mkdir(parents=True)
+    config = replace(config, boxes={"box-down": config.boxes["box-a"]})
+
+    class Node:
+        def call(self, _operation):
+            raise ci.RemoteTransportTimeoutError("offline")
+
+    monkeypatch.setattr(ci, "RemoteRunner", lambda _config: type(
+        "R", (), {"nodes": {"box-down": Node()}}
+    )())
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    (config.result_dir / "finished.json").write_text(json.dumps({
+        "request_id": "finished", "status": "GREEN",
+        "candidate": {"status": "green", "lease": {
+            "box": "box-down", "state": "released",
+        }},
+    }))
+
+    report = ci.in_flight_report(config)
+    assert report["count"] == 0
+    assert not report["blocking_boxes"]
+    assert report["warnings"][0]["box"] == "box-down"
+
+
+def test_drain_in_flight_health_timeout_blocks_on_non_object_result(
+        tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True)
+    config.result_dir.mkdir(parents=True)
+    config = replace(config, boxes={"box-down": config.boxes["box-a"]})
+
+    class Node:
+        def call(self, _operation):
+            raise ci.RemoteTransportTimeoutError("offline")
+
+    monkeypatch.setattr(ci, "RemoteRunner", lambda _config: type(
+        "R", (), {"nodes": {"box-down": Node()}}
+    )())
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    (config.result_dir / "unknown.json").write_text("[]")
+
+    report = ci.in_flight_report(config)
+    assert report["count"] == 1
+    assert "local lease record malformed" in report["blocking_boxes"][0]["reason"]
+
+
+def test_drain_in_flight_health_timeout_blocks_for_non_utf8_request(
+        tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True)
+    config = replace(config, boxes={"box-down": config.boxes["box-a"]})
+
+    class Node:
+        def call(self, _operation):
+            raise ci.RemoteTransportTimeoutError("offline")
+
+    monkeypatch.setattr(ci, "RemoteRunner", lambda _config: type(
+        "R", (), {"nodes": {"box-down": Node()}}
+    )())
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    (config.queue_dir / "broken.json").write_bytes(b"\xff")
+
+    report = ci.in_flight_report(config)
+    assert report["count"] == 2
+    assert "local request records unreadable" in report["blocking_boxes"][0]["reason"]
+
+
+def _prepare_drain_restart(config, monkeypatch):
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    config.result_dir.mkdir(parents=True, exist_ok=True)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    config.pid_file.write_text(json.dumps({"pid": 10, "start_token": "old"}))
+    status_path = config.state_dir / "daemon.status.json"
+    status_path.write_text(json.dumps({"pid": 10, "status": "running"}))
+    monkeypatch.setattr(ci, "in_flight_report", lambda _config, **_kwargs: {"count": 0})
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([], []))
+    monkeypatch.setattr(ci, "_local_box_work", lambda *_args: (False, None))
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    return status_path
+
+
+def _stageable_config(tmp_path):
+    config = _config(tmp_path)
+    raw = json.loads(config.path.read_text())
+    raw["local_env"] = {"TASK_ROUTE": None}
+    raw["boxes"]["box-a"]["managed_run_directory"] = str(
+        ROOT / "tests" / "fixtures" / "remote_ci" / "managed"
+    )
+    config.path.write_text(json.dumps(raw))
+    return ci.load_config(config.path)
+
+
+def _two_box_config(tmp_path):
+    config = _config(tmp_path)
+    raw = json.loads(config.path.read_text())
+    raw["boxes"]["box-b"] = dict(raw["boxes"]["box-a"])
+    raw["boxes"]["box-b"]["host"] = "other-worker.example.invalid"
+    raw["boxes"]["box-b"]["expected_hostname"] = "other-node"
+    raw["boxes"]["box-b"]["managed_run_directory"] = str(tmp_path / "fake-node-b")
+    config.path.write_text(json.dumps(raw))
+    return _load_fake_node_config(config.path)
+
+
+def test_drain_swap_config_installs_staged_file_and_keeps_backup(tmp_path, monkeypatch):
+    config = _stageable_config(tmp_path)
+    status_path = _prepare_drain_restart(config, monkeypatch)
+    staged = tmp_path / "staged.json"
+    raw = json.loads(config.path.read_text())
+    raw["boxes"]["box-a"]["host"] = "jump.example.invalid"
+    staged.write_text(json.dumps(raw))
+    staged_identity = ci.load_config(staged).config_identity
+
+    def run(_argv, **_kwargs):
+        config.pid_file.write_text(json.dumps({"pid": 11, "start_token": "next"}))
+        status_path.write_text(json.dumps({
+            "pid": 11, "status": "running",
+            "config_identity": staged_identity.__dict__,
+        }))
+
+    ci.drain_remote_ci(config, restart=True, timeout=120, runner=run,
+                       sleeper=lambda _seconds: None, swap_config=staged)
+    assert json.loads(config.path.read_text())["boxes"]["box-a"]["host"] == "jump.example.invalid"
+    assert list(tmp_path.glob("remote-ci.json.bak-*"))
+
+
+def test_drain_swap_config_rejects_invalid_before_kickstart(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    _prepare_drain_restart(config, monkeypatch)
+    staged = tmp_path / "invalid.json"
+    staged.write_text("{}")
+    calls = []
+    with pytest.raises(ci.ConfigError):
+        ci.drain_remote_ci(config, restart=True, timeout=120,
+                           runner=lambda *args, **kwargs: calls.append(args),
+                           sleeper=lambda _seconds: None, swap_config=staged)
+    assert not calls
+    assert json.loads(config.path.read_text())["schema"] == ci.CONFIG_SCHEMA
+
+
+@pytest.mark.parametrize("change", ["repo", "boxes"])
+def test_drain_swap_config_rejects_repo_or_box_set_change_before_drain(
+    tmp_path, monkeypatch, change,
+):
+    config = _stageable_config(tmp_path)
+    _prepare_drain_restart(config, monkeypatch)
+    raw = json.loads(config.path.read_text())
+    if change == "repo":
+        raw["repo"] = "some-other-repo"
+    else:
+        raw["boxes"]["box-b"] = dict(raw["boxes"]["box-a"])
+    staged = tmp_path / f"{change}.json"
+    staged.write_text(json.dumps(raw))
+    calls = []
+    with pytest.raises(ci.RemoteCIError):
+        ci.drain_remote_ci(
+            config, restart=True, timeout=120,
+            runner=lambda *args, **kwargs: calls.append(args),
+            sleeper=lambda _seconds: None, swap_config=staged,
+        )
+    assert not calls
+    assert not ci._drain_flag_path(config).exists()
+
+
+def test_drain_swap_config_uses_staged_transport_for_census(tmp_path, monkeypatch):
+    config = _stageable_config(tmp_path)
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    config.pid_file.write_text(json.dumps({"pid": 10, "start_token": "old"}))
+    status_path = config.state_dir / "daemon.status.json"
+    status_path.write_text(json.dumps({"pid": 10, "status": "running"}))
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    staged = tmp_path / "staged-route.json"
+    raw = json.loads(config.path.read_text())
+    raw["boxes"]["box-a"]["host"] = "jump.example.invalid"
+    staged.write_text(json.dumps(raw))
+    staged_identity = ci.load_config(staged).config_identity
+    listed_hosts = []
+    pinned_addresses = []
+
+    class Node:
+        def __init__(self, box, pinned_host=None):
+            self.box = box
+            self.host = box.host
+            self.pinned_host = pinned_host
+
+        def with_pinned_host(self, address):
+            pinned_addresses.append(address)
+            return Node(self.box, address)
+
+        def call(self, operation, **_kwargs):
+            if operation == "health":
+                return {"status": "healthy", "load": {"hostname": "measured-node"},
+                        "peer_address": "192.0.2.44"}
+            listed_hosts.append((self.host, self.pinned_host))
+            return []
+
+    normalize_hostname = ci.RemoteRunner._normalize_hostname
+    monkeypatch.setattr(ci, "RemoteRunner", lambda selected: type("R", (), {
+        "nodes": {name: Node(box) for name, box in selected.boxes.items()},
+        "_normalize_hostname": staticmethod(normalize_hostname),
+    })())
+
+    def runner(_argv, **_kwargs):
+        config.pid_file.write_text(json.dumps({"pid": 11, "start_token": "next"}))
+        status_path.write_text(json.dumps({
+            "pid": 11, "status": "running",
+            "config_identity": staged_identity.__dict__,
+        }))
+
+    ci.drain_remote_ci(config, restart=True, timeout=120, runner=runner,
+                       sleeper=lambda _seconds: None, swap_config=staged)
+    assert set(listed_hosts) == {
+        ("ci-worker.example.invalid", "192.0.2.44"),
+        ("jump.example.invalid", "192.0.2.44"),
+    }
+    assert len(pinned_addresses) >= 2 and set(pinned_addresses) == {"192.0.2.44"}
+
+
+def test_transport_swap_ignores_live_lease_on_unchanged_box(tmp_path, monkeypatch):
+    config = _two_box_config(tmp_path)
+    local_box_work = ci._local_box_work
+    status_path = _prepare_drain_restart(config, monkeypatch)
+    monkeypatch.setattr(ci, "_local_box_work", local_box_work)
+    staged = tmp_path / "staged-route.json"
+    raw = json.loads(config.path.read_text())
+    raw["boxes"]["box-a"]["host"] = "new-worker.example.invalid"
+    staged.write_text(json.dumps(raw))
+    heartbeat_path = config.result_dir / "submitted-on-unchanged-box.json"
+    heartbeat_path.write_text(json.dumps({
+        "schema": ci.RESULT_SCHEMA,
+        "request_id": "submitted-on-unchanged-box",
+        "status": "SUBMITTED",
+        "candidate": {
+            "status": "submitted",
+            "lease": {
+                "box": "box-b", "state": "running", "heartbeat_at": time.time(),
+            },
+        },
+        "remote_ticket_accepted": True,
+    }), encoding="utf-8")
+    assert ci._local_box_work(config, "box-a") == (False, None)
+    assert ci._local_box_work(config, "box-b")[0]
+    staged_identity = ci.load_config(staged).config_identity
+    seen_configs = []
+
+    def census(selected):
+        seen_configs.append(set(selected.boxes))
+        return ([{
+            "box": "box-b", "repo": config.repo, "state": "running",
+            "lease_id": "unchanged-box-lease",
+        }], [])
+
+    monkeypatch.setattr(ci, "_remote_lease_census", census)
+    monkeypatch.setattr(ci, "DRAIN_SUCCESSOR_STABILITY_SECONDS", 0.001)
+
+    def runner(_argv, **_kwargs):
+        config.pid_file.write_text(json.dumps({"pid": 11, "start_token": "next"}))
+        status_path.write_text(json.dumps({
+            "pid": 11, "status": "running",
+            "config_identity": staged_identity.__dict__,
+        }))
+
+    ci.drain_remote_ci(
+        config, restart=True, timeout=120, runner=runner,
+        sleeper=lambda _seconds: None, swap_config=staged,
+    )
+
+    assert seen_configs and set().union(*seen_configs) == {"box-a"}
+    assert json.loads(config.path.read_text())["boxes"]["box-a"]["host"] == (
+        "new-worker.example.invalid"
+    )
+
+
+@pytest.mark.parametrize("blocker", ["changed-box-lease", "unplaced-spool"])
+def test_transport_swap_waits_for_changed_box_or_unplaced_work(
+    tmp_path, monkeypatch, blocker,
+):
+    config = _stageable_config(tmp_path)
+    _prepare_drain_restart(config, monkeypatch)
+    staged = tmp_path / "staged-route.json"
+    raw = json.loads(config.path.read_text())
+    raw["boxes"]["box-a"]["env"] = {"TASK_ROUTE": "changed"}
+    staged.write_text(json.dumps(raw))
+    clock = [0.0]
+    sleeps = []
+    monkeypatch.setattr(ci.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ci, "DRAIN_CHECK_INTERVAL_SECONDS", 1)
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    def census(selected):
+        if blocker == "changed-box-lease":
+            name = next(iter(selected.boxes))
+            return ([{
+                "box": name, "repo": config.repo, "state": "running",
+                "lease_id": "changed-box-lease",
+            }], [])
+        return [], []
+
+    monkeypatch.setattr(ci, "_remote_lease_census", census)
+    if blocker == "unplaced-spool":
+        (config.queue_dir / "queued.json").write_text(json.dumps({"request_id": "queued"}))
+    runner_calls = []
+    expected = (
+        "changed-box-lease" if blocker == "changed-box-lease"
+        else "unplaced spool request queued.json"
+    )
+
+    with pytest.raises(ci.RemoteCIError, match=expected):
+        ci.drain_remote_ci(
+            config, restart=True, timeout=3,
+            runner=lambda *args, **kwargs: runner_calls.append(args),
+            sleeper=sleep, swap_config=staged,
+        )
+
+    assert sleeps and clock[0] >= 3
+    assert runner_calls == []
+    assert not ci._drain_flag_path(config).exists()
+
+
+def test_transport_swap_timeout_is_not_capped_at_six_hundred_seconds(tmp_path, monkeypatch):
+    config = _stageable_config(tmp_path)
+    _prepare_drain_restart(config, monkeypatch)
+    staged = tmp_path / "staged-route.json"
+    raw = json.loads(config.path.read_text())
+    raw["boxes"]["box-a"]["env"] = {"TASK_ROUTE": "changed"}
+    staged.write_text(json.dumps(raw))
+    clock = [0.0]
+    sleeps = []
+    monkeypatch.setattr(ci.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ci, "DRAIN_CHECK_INTERVAL_SECONDS", 300)
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda selected: ([{
+        "box": "box-a", "repo": config.repo, "state": "running",
+        "lease_id": "still-running",
+    }], []))
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    with pytest.raises(ci.RemoteCIError) as raised:
+        ci.drain_remote_ci(
+            config, restart=True, timeout=601, sleeper=sleep, swap_config=staged,
+        )
+
+    assert clock[0] == 601
+    assert sleeps == [300, 300, 1]
+    assert "after 601s" in str(raised.value)
+    assert "still-running" in str(raised.value)
+    assert not ci._drain_flag_path(config).exists()
+
+
+def test_drain_swap_config_still_rejects_non_transport_changes(tmp_path, monkeypatch):
+    config = _stageable_config(tmp_path)
+    _prepare_drain_restart(config, monkeypatch)
+    staged = tmp_path / "staged-non-transport.json"
+    raw = json.loads(config.path.read_text())
+    raw["runner"]["timeout_seconds"] += 1
+    staged.write_text(json.dumps(raw))
+
+    with pytest.raises(ci.RemoteCIError, match="non-transport field runner"):
+        ci.drain_remote_ci(
+            config, restart=True, timeout=120,
+            runner=lambda *_args, **_kwargs: pytest.fail("must reject before restart"),
+            sleeper=lambda _seconds: None, swap_config=staged,
+        )
+
+    assert not ci._drain_flag_path(config).exists()
+
+
+@pytest.mark.parametrize("pin_error", [None, ci.RemoteCIError("pin refused")],
+                         ids=["missing-peer-address", "refused-pin"])
+def test_in_flight_peer_address_pin_failure_keeps_census_unknown(
+        tmp_path, monkeypatch, pin_error):
+    config = _config(tmp_path)
+
+    class Node:
+        box = config.boxes["box-a"]
+
+        def call(self, operation):
+            if operation == "health":
+                health = {"status": "healthy", "load": {"hostname": "measured-node"}}
+                if pin_error is not None:
+                    health["peer_address"] = "192.0.2.44"
+                return health
+            pytest.fail("lease list must not run without a verified pin")
+
+        def with_pinned_host(self, address):
+            if pin_error is None:
+                raise ci.RemoteCIError("measured peer address is not an IP address")
+            raise pin_error
+
+    normalize_hostname = ci.RemoteRunner._normalize_hostname
+    monkeypatch.setattr(ci, "RemoteRunner", lambda _config: type("R", (), {
+        "nodes": {"box-a": Node()},
+        "_normalize_hostname": staticmethod(normalize_hostname),
+    })())
+    leases, failed = ci._remote_lease_census(config)
+    assert leases == []
+    assert failed and failed[0][0] == "box-a"
+    if pin_error is None:
+        assert "measured peer address" in failed[0][1]
+    else:
+        assert "pin refused" in failed[0][1]
+
+
+def test_pinned_census_transport_targets_measured_address_after_route_changes(tmp_path):
+    calls = []
+    destinations = []
+
+    def executor(argv, _env, _timeout, **_kwargs):
+        calls.append(argv)
+        pin = next((arg.split("=", 1)[1] for arg in argv
+                    if arg.startswith("-oHostName=")), None)
+        destinations.append(pin or "203.0.113.99")
+        return CommandResult(0, "", "")
+
+    node = _mux_test_node(tmp_path, executor)
+    node._ssh_effective_config = lambda pinned_host=None: (
+        {"hostname": ("configured-route",), "hostkeyalias": ("configured-route",)}
+        if pinned_host is None else
+        {"hostname": (pinned_host,), "hostkeyalias": ("configured-route",)}
+    )
+    measured_address = "192.0.2.44"
+    pinned = node.with_pinned_host(measured_address)
+    node._run_transport_command("list", timeout=5, idempotent=True)
+    pinned._run_transport_command("list", timeout=5, idempotent=True)
+
+    # The unpinned route can now resolve to another host. Pinned SSH forces the
+    # connection to the health-measured address while retaining its key alias.
+    assert destinations == ["203.0.113.99", measured_address]
+    assert f"-oHostName={measured_address}" in calls[1]
+    assert "-oHostKeyAlias=configured-route" in calls[1]
+
+
+def test_scoped_ipv6_pin_escapes_hostname_but_preserves_host_key_alias(tmp_path):
+    calls = []
+
+    def executor(argv, _env, _timeout, **_kwargs):
+        calls.append(argv)
+        return CommandResult(0, "", "")
+
+    config = _config(tmp_path)
+    alias = "fe80::1%en0"
+    box = replace(config.boxes["box-a"], remote_exec=(
+        "ssh", f"-oHostKeyAlias={alias}", "{host}", "{script}",
+    ))
+    node = ci.RemoteNode(
+        box, config.admission, executor, poll_seconds=config.poll_seconds,
+        result_tail_bytes=config.result_tail_kib * 1024,
+        control_dir=tmp_path / "ssh-control", helper_source=b"test helper",
+    )
+    measured_address = "fe80::1ca5:9b72:31d:fe13%en0"
+
+    pinned = node.with_pinned_host(measured_address)
+    pinned._run_transport_command("health", timeout=5, idempotent=True)
+
+    assert f"-oHostName={measured_address.replace('%', '%%')}" in calls[0]
+    assert f"-oHostKeyAlias={alias}" in calls[0]
+    assert f"-oHostKeyAlias={alias.replace('%', '%%')}" not in calls[0]
+    effective = node._ssh_effective_config(pinned_host=measured_address)
+    assert effective["hostname"] == (measured_address,)
+    assert effective["hostkeyalias"] == (alias,)
+
+
+def test_drain_staged_route_hostname_mismatch_with_empty_list_blocks(tmp_path, monkeypatch):
+    config = _stageable_config(tmp_path)
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    staged = tmp_path / "staged-route.json"
+    raw = json.loads(config.path.read_text())
+    raw["boxes"]["box-a"]["host"] = "jump.example.invalid"
+    staged.write_text(json.dumps(raw))
+    operations = []
+
+    class Node:
+        box = config.boxes["box-a"]
+
+        def call(self, operation):
+            operations.append(operation)
+            if operation == "health":
+                return {"status": "healthy", "load": {"hostname": "wrong-machine"}}
+            return []
+
+    normalize_hostname = ci.RemoteRunner._normalize_hostname
+    monkeypatch.setattr(ci, "RemoteRunner", lambda selected: type("R", (), {
+        "nodes": {"box-a": Node()},
+        "_normalize_hostname": staticmethod(normalize_hostname),
+    })())
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    with pytest.raises(ci.RemoteCIError, match="box-a.*hostname mismatch"):
+        ci.drain_remote_ci(config, timeout=0.5, sleeper=lambda _seconds: None,
+                           swap_config=staged)
+    assert operations and set(operations) == {"health"}
+
+
+def test_in_flight_missing_health_hostname_keeps_census_unknown(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    calls = []
+
+    class Node:
+        box = config.boxes["box-a"]
+
+        def call(self, operation):
+            calls.append(operation)
+            if operation == "health":
+                return {"status": "healthy", "load": {}}
+            return []
+
+    normalize_hostname = ci.RemoteRunner._normalize_hostname
+    monkeypatch.setattr(ci, "RemoteRunner", lambda _config: type("R", (), {
+        "nodes": {"box-a": Node()},
+        "_normalize_hostname": staticmethod(normalize_hostname),
+    })())
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    report = ci.in_flight_report(config)
+    assert report["unknown"] and report["count"] == 1
+    assert report["blocking_boxes"][0]["box"] == "box-a"
+    assert "omitted measured hostname" in report["blocking_boxes"][0]["reason"]
+    assert calls == ["health"]
+
+
+@pytest.mark.parametrize("lease_rows", [[], [{
+    "repo": "sample-repo", "state": "running", "lease_id": "active",
+}]])
+def test_drain_census_lists_headless_box_by_verified_identity(
+        tmp_path, monkeypatch, lease_rows):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True)
+    lease_rows = [dict(row, repo=config.repo) for row in lease_rows]
+    calls = []
+
+    class Node:
+        box = config.boxes["box-a"]
+
+        def __init__(self, pinned_host=None):
+            self.pinned_host = pinned_host
+
+        def call(self, operation, **kwargs):
+            calls.append((operation, self.pinned_host, kwargs))
+            if operation == "health":
+                return {
+                    "status": "healthy", "gui_session_exists": None,
+                    "load": {"hostname": "measured-node"},
+                    "peer_address": "192.0.2.44",
+                }
+            return lease_rows
+
+        def with_pinned_host(self, address):
+            assert address == "192.0.2.44"
+            return Node(address)
+
+    normalize_hostname = ci.RemoteRunner._normalize_hostname
+    monkeypatch.setattr(ci, "RemoteRunner", lambda _config: type("R", (), {
+        "nodes": {"box-a": Node()},
+        "_normalize_hostname": staticmethod(normalize_hostname),
+    })())
+    leases, failed = ci._remote_lease_census(config)
+    assert leases == [dict(row, box="box-a") for row in lease_rows]
+    assert failed == []
+    assert calls == [
+        ("health", None, {}),
+        ("list", "192.0.2.44", {
+            "repo": config.repo, "active_only": True,
+        }),
+    ]
+
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    report = ci.in_flight_report(config)
+    assert report["count"] == len(lease_rows)
+    assert report["unknown"] is False
+    if not lease_rows:
+        monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                            lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+        ci.drain_remote_ci(config, timeout=1, sleeper=lambda _seconds: None)
+
+
+def test_health_without_gui_still_reports_node_identity(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    monkeypatch.setattr(node.socket, "gethostname", lambda: "measured-node")
+    monkeypatch.setattr(node, "ssh_peer_address", lambda: "192.0.2.44")
+    monkeypatch.setattr(node.shutil, "disk_usage", lambda _path: SimpleNamespace(
+        free=70 * 1024 ** 3,
+    ))
+    monkeypatch.setattr(node.builtins, "_GOALFLIGHT_REMOTE_CI_AUTHORITY",
+                        str(tmp_path / "authority.json"), raising=False)
+    monkeypatch.setattr(node, "sample", lambda *_args: {
+        "hostname": "measured-node", "load1": 0.0, "load_average": [0.0, 0.0, 0.0],
+        "cpu_busy_fraction": 0.0, "p_cores": 8, "token_pool_size": 1,
+        "self_cap": 1, "tools": {"python": True, "node": True, "git": True},
+    })
+    response = node._dispatch({
+        "operation": "health", "managed_root": str(tmp_path / "managed"),
+        "p_cores": 1, "token_pool_size": 1, "python_interpreter": sys.executable,
+    })
+    assert response == {
+        "status": "healthy",
+        "gui_session_exists": None,
+        "last_gc": None,
+        "load": {
+            "hostname": "measured-node", "load1": 0.0,
+            "load_average": [0.0, 0.0, 0.0], "cpu_busy_fraction": 0.0,
+            "p_cores": 8, "token_pool_size": 1, "self_cap": 1,
+            "tools": {"python": True, "node": True, "git": True},
+            "load_within_p_cores": True,
+        },
+        "peer_address": "192.0.2.44",
+        "free_disk_gib": 70.0,
+        "tokens": {"total": 1, "free": 1, "in_use": 0},
+        "missing_required_paths": [],
+        "admission_busy": False,
+    }
+
+
+def test_drain_swap_config_reconciles_timed_out_kickstart_and_restores_identity(tmp_path, monkeypatch):
+    config = _stageable_config(tmp_path)
+    status_path = _prepare_drain_restart(config, monkeypatch)
+    monkeypatch.setattr(ci, "DRAIN_KICKSTART_TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(ci, "DRAIN_SUCCESSOR_VERIFICATION_BUDGET_SECONDS", 1)
+    monkeypatch.setattr(ci, "DRAIN_SUCCESSOR_STABILITY_SECONDS", 0.001)
+    original = config.path.read_bytes()
+    original_identity = config.config_identity
+    staged = tmp_path / "staged.json"
+    raw = json.loads(original)
+    raw["boxes"]["box-a"]["host"] = "jump.example.invalid"
+    staged.write_text(json.dumps(raw))
+    staged_identity = ci.load_config(staged).config_identity
+    calls = []
+
+    def runner(*_args, **_kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            config.pid_file.write_text(json.dumps({"pid": 11, "start_token": "possibly-restarted"}))
+            status_path.write_text(json.dumps({
+                "pid": 11, "status": "running",
+                "config_identity": staged_identity.__dict__,
+            }))
+            raise subprocess.TimeoutExpired("launchctl kickstart", timeout=1)
+        config.pid_file.write_text(json.dumps({"pid": 12, "start_token": "restored"}))
+        status_path.write_text(json.dumps({
+            "pid": 12, "status": "running",
+            "config_identity": original_identity.__dict__,
+        }))
+
+    with pytest.raises(ci.RemoteCIError, match="latest blocking boxes"):
+        ci.drain_remote_ci(
+            config, restart=True, timeout=120,
+            runner=runner,
+            sleeper=lambda _seconds: None, swap_config=staged,
+        )
+    assert len(calls) == 2
+    assert config.path.read_bytes() == original
+    assert ci._read_config_identity(config.path) == original_identity
+    queued = ci.submit_request(_drain_test_request(tmp_path), config)
+    assert ci.GateDaemon(config)._new_admission_refusal(queued) is None
+
+
+def test_sigterm_during_swapped_kickstart_restores_config_and_releases_flag(
+    tmp_path, monkeypatch,
+):
+    config = _stageable_config(tmp_path)
+    _prepare_drain_restart(config, monkeypatch)
+    original = config.path.read_bytes()
+    staged = tmp_path / "staged.json"
+    raw = json.loads(original)
+    raw["boxes"]["box-a"]["host"] = "jump.example.invalid"
+    staged.write_text(json.dumps(raw))
+    sleeps = []
+
+    def runner(_argv, **_kwargs):
+        assert json.loads(config.path.read_text())["boxes"]["box-a"]["host"] == "jump.example.invalid"
+        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+    with pytest.raises(SystemExit) as raised:
+        ci.drain_remote_ci(
+            config, restart=True, timeout=120, runner=runner,
+            sleeper=sleeps.append, swap_config=staged,
+        )
+    assert raised.value.code == 128 + signal.SIGTERM
+    assert config.path.read_bytes() == original
+    assert not list(tmp_path.glob("remote-ci.json.bak-*"))
+    assert not ci._drain_flag_path(config).exists()
+    assert sleeps == [ci.DRAIN_CHECK_INTERVAL_SECONDS]
+
+
+def test_drain_swap_config_restarts_restored_config_after_successor_verification_fails(
+    tmp_path, monkeypatch,
+):
+    config = _stageable_config(tmp_path)
+    status_path = _prepare_drain_restart(config, monkeypatch)
+    monkeypatch.setattr(ci, "DRAIN_KICKSTART_TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(ci, "DRAIN_SUCCESSOR_VERIFICATION_BUDGET_SECONDS", 1)
+    monkeypatch.setattr(ci, "DRAIN_SUCCESSOR_STABILITY_SECONDS", 0.001)
+    staged = tmp_path / "staged.json"
+    raw = json.loads(config.path.read_text())
+    raw["boxes"]["box-a"]["host"] = "jump.example.invalid"
+    staged.write_text(json.dumps(raw))
+    staged_identity = ci.load_config(staged).config_identity
+    calls = []
+
+    def run(argv, **_kwargs):
+        calls.append(argv)
+        pid = 11 if len(calls) == 1 else 12
+        config.pid_file.write_text(json.dumps({"pid": pid, "start_token": f"token-{pid}"}))
+        identity = staged_identity if len(calls) == 1 else config.config_identity
+        status_path.write_text(json.dumps({
+            "pid": pid, "status": "running", "config_identity": identity.__dict__,
+        }))
+
+    verify = ci._verify_daemon_successor
+    verify_calls = []
+
+    def fail_initial_verification(*args, **kwargs):
+        verify_calls.append(1)
+        if len(verify_calls) == 1:
+            raise ci.RemoteCIError("new daemon did not remain live and running")
+        return verify(*args, **kwargs)
+
+    monkeypatch.setattr(ci, "_verify_daemon_successor", fail_initial_verification)
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    with pytest.raises(ci.RemoteCIError, match="did not remain live"):
+        ci.drain_remote_ci(config, restart=True, timeout=10, runner=run,
+                           sleeper=lambda _seconds: None, swap_config=staged)
+    assert len(calls) == 2
+    assert len(verify_calls) == 2
+    assert json.loads(config.path.read_text())["boxes"]["box-a"]["host"] != "jump.example.invalid"
+    assert config.config_identity == ci._read_config_identity(config.path)
+    assert json.loads(config.pid_file.read_text())["pid"] == 12
+
+
+def test_drain_swap_config_restarts_when_restored_status_pid_is_dead(tmp_path, monkeypatch):
+    config = _stageable_config(tmp_path)
+    status_path = _prepare_drain_restart(config, monkeypatch)
+    monkeypatch.setattr(ci, "DRAIN_KICKSTART_TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(ci, "DRAIN_SUCCESSOR_VERIFICATION_BUDGET_SECONDS", 1)
+    monkeypatch.setattr(ci, "DRAIN_SUCCESSOR_STABILITY_SECONDS", 0.001)
+    original_identity = config.config_identity.__dict__
+    status_path.write_text(json.dumps({
+        "pid": 10, "start_token": "dead-old-process", "status": "running",
+        "config_identity": original_identity,
+    }))
+    staged = tmp_path / "staged.json"
+    raw = json.loads(config.path.read_text())
+    raw["boxes"]["box-a"]["host"] = "jump.example.invalid"
+    staged.write_text(json.dumps(raw))
+    commands = []
+
+    def runner(argv, **_kwargs):
+        commands.append(argv)
+        if len(commands) == 2:
+            config.pid_file.write_text(json.dumps({"pid": 11, "start_token": "restored-live"}))
+            status_path.write_text(json.dumps({
+                "pid": 11, "start_token": "restored-live", "status": "running",
+                "config_identity": original_identity,
+            }))
+
+    def process_matches(pid, token):
+        return ((pid, token) == (11, "restored-live")
+                or (pid == os.getpid() and token == "drainer"))
+
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", process_matches)
+    verify = ci._verify_daemon_successor
+    verify_calls = []
+
+    def fail_staged_then_verify_restored(*args, **kwargs):
+        verify_calls.append(kwargs.get("expected_config_identity"))
+        if len(verify_calls) == 1:
+            raise ci.RemoteCIError("staged successor verification failed")
+        return verify(*args, **kwargs)
+
+    monkeypatch.setattr(ci, "_verify_daemon_successor", fail_staged_then_verify_restored)
+    with pytest.raises(ci.RemoteCIError, match="staged successor verification failed"):
+        ci.drain_remote_ci(
+            config, restart=True, timeout=10, runner=runner,
+            sleeper=lambda _seconds: None, swap_config=staged,
+        )
+    assert len(commands) == 2
+    assert verify_calls[0] != config.config_identity
+    assert verify_calls[1] == config.config_identity
+
+
+def test_drain_swap_config_keeps_flag_until_timeout_if_rollback_restart_fails(
+    tmp_path, monkeypatch,
+):
+    config = _stageable_config(tmp_path)
+    status_path = _prepare_drain_restart(config, monkeypatch)
+    monkeypatch.setattr(ci, "DRAIN_KICKSTART_TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(ci, "DRAIN_SUCCESSOR_VERIFICATION_BUDGET_SECONDS", 1)
+    monkeypatch.setattr(ci, "DRAIN_SUCCESSOR_STABILITY_SECONDS", 0.001)
+    monkeypatch.setattr(ci, "DRAIN_CHECK_INTERVAL_SECONDS", 0.25)
+    staged = tmp_path / "staged.json"
+    raw = json.loads(config.path.read_text())
+    raw["boxes"]["box-a"]["host"] = "jump.example.invalid"
+    staged.write_text(json.dumps(raw))
+    staged_identity = ci.load_config(staged).config_identity
+    clock = [0.0]
+    flag_path = ci._drain_flag_path(config)
+    observed_during_rollback_failure = []
+
+    def sleeper(seconds):
+        clock[0] += seconds
+        observed_during_rollback_failure.append(flag_path.exists())
+
+    monkeypatch.setattr(ci.time, "monotonic", lambda: clock[0])
+    calls = []
+
+    def run(_argv, **_kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            config.pid_file.write_text(json.dumps({"pid": 11, "start_token": "next"}))
+            status_path.write_text(json.dumps({
+                "pid": 11, "status": "running",
+                "config_identity": staged_identity.__dict__,
+            }))
+        else:
+            raise subprocess.CalledProcessError(1, "launchctl")
+
+    verify = ci._verify_daemon_successor
+    verify_calls = []
+
+    def fail_initial_verification(*args, **kwargs):
+        verify_calls.append(1)
+        if len(verify_calls) == 1:
+            raise ci.RemoteCIError("new daemon did not remain live and running")
+        return verify(*args, **kwargs)
+
+    monkeypatch.setattr(ci, "_verify_daemon_successor", fail_initial_verification)
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    with pytest.raises(ci.RemoteCIError, match="rollback reconciliation failed"):
+        ci.drain_remote_ci(config, restart=True, timeout=4, runner=run,
+                           sleeper=sleeper, swap_config=staged)
+    assert len(calls) == 2
+    assert len(verify_calls) == 1
+    assert clock[0] >= 4
+    assert observed_during_rollback_failure
+    assert all(observed_during_rollback_failure)
+
+
+def test_drain_restarts_only_after_two_zero_checks_and_clears_flag(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    config.pid_file.write_text(json.dumps({"pid": 10, "start_token": "old"}))
+    status_path = config.state_dir / "daemon.status.json"
+    status_path.write_text(json.dumps({"pid": 10, "status": "running"}))
+    checks = iter([1, 0, 0, 0])
+    monkeypatch.setattr(ci, "in_flight_report", lambda _config: {"count": next(checks)})
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    commands = []
+    sleeps = []
+
+    def fake_runner(command, **kwargs):
+        commands.append(command)
+        config.pid_file.write_text(json.dumps({"pid": 11, "start_token": "successor"}))
+        status_path.write_text(json.dumps({"pid": 11, "status": "running"}))
+
+    ci.drain_remote_ci(config, restart=True, timeout=120, runner=fake_runner,
+                       sleeper=sleeps.append)
+    assert len(commands) == 1
+    assert commands[0][:3] == ["launchctl", "kickstart", "-k"]
+    assert ci.DRAIN_SUCCESSOR_STABILITY_SECONDS in sleeps
+    assert not ci._drain_flag_path(config).exists()
+
+
+def test_drain_timeout_and_restart_exception_clear_flag(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "in_flight_report", lambda _config: {"count": 1})
+    with pytest.raises(ci.RemoteCIError, match="timed out"):
+        ci.drain_remote_ci(config, timeout=0.001, sleeper=lambda _seconds: None)
+    assert not ci._drain_flag_path(config).exists()
+
+
+def test_drain_timeout_reports_latest_blocking_box(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    clock = [0.0]
+    monkeypatch.setattr(ci.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+
+    def report(_config):
+        clock[0] = 2.0
+        return {
+            "count": 1,
+            "blocking_boxes": [{"box": "box-down", "reason": "lease listing timed out"}],
+        }
+
+    monkeypatch.setattr(ci, "in_flight_report", report)
+    with pytest.raises(ci.RemoteCIError, match="box-down.*lease listing timed out"):
+        ci.drain_remote_ci(config, timeout=1, sleeper=lambda _seconds: None)
+    assert not ci._drain_flag_path(config).exists()
+
+
+def test_drain_wait_uses_timeout_and_reports_blockers(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    clock = [0.0]
+    monkeypatch.setattr(ci.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ci, "DRAIN_CHECK_INTERVAL_SECONDS", 1)
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "in_flight_report", lambda _config: {
+        "count": 1, "requests": ["busy.json"], "executing_leases": [],
+        "clients": [], "unknown": False,
+        "blocking_boxes": [{"box": "box-down", "reason": "lease listing failed"}],
+    })
+
+    def sleep(seconds):
+        clock[0] += seconds
+
+    with pytest.raises(ci.RemoteCIError, match="drain timed out after 3s.*box-down.*lease listing failed"):
+        ci.drain_remote_ci(config, timeout=3, sleeper=sleep)
+    assert clock[0] == 3
+    assert not ci._drain_flag_path(config).exists()
+
+
+def test_drain_sigterm_releases_flag(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "in_flight_report", lambda _config: {
+        "count": 1, "blocking_boxes": [],
+    })
+    with pytest.raises(SystemExit) as raised:
+        ci.drain_remote_ci(
+            config, timeout=20,
+            sleeper=lambda _seconds: signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None),
+        )
+    assert raised.value.code == 128 + signal.SIGTERM
+    assert not ci._drain_flag_path(config).exists()
+
+
+def test_drain_report_exception_releases_flag(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "in_flight_report",
+                        lambda _config: (_ for _ in ()).throw(RuntimeError("census exploded")))
+    with pytest.raises(RuntimeError, match="census exploded"):
+        ci.drain_remote_ci(config, timeout=20, sleeper=lambda _seconds: None)
+    assert not ci._drain_flag_path(config).exists()
+
+
+def test_drain_reports_live_client_holds_and_in_flight_reason(tmp_path, monkeypatch, capsys):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    (config.queue_dir / ".hold-live").write_text(json.dumps({
+        "pid": 123, "start_token": "client",
+    }))
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    reports = iter([
+        {"count": 1, "blocking_boxes": [{"box": "box-down", "reason": "offline"}]},
+        {"count": 0, "blocking_boxes": []},
+        {"count": 0, "blocking_boxes": []},
+    ])
+    monkeypatch.setattr(ci, "in_flight_report", lambda _config: next(reports))
+    ci.drain_remote_ci(config, timeout=20, sleeper=lambda _seconds: None)
+    output = capsys.readouterr().err
+    assert "holding 1 submitter(s)" in output
+    assert "box-down" in output and "offline" in output
+
+
+def test_drain_reserves_successor_verification_before_kickstart(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "in_flight_report", lambda _config: {"count": 0})
+    commands = []
+    with pytest.raises(ci.RemoteCIError, match="reserve kickstart and successor verification"):
+        ci.drain_remote_ci(
+            config, restart=True,
+            timeout=ci.DRAIN_SUCCESSOR_VERIFICATION_BUDGET_SECONDS / 2,
+            runner=lambda command, **_kwargs: commands.append(command),
+            sleeper=lambda _seconds: None,
+        )
+    assert not commands
+    assert not ci._drain_flag_path(config).exists()
+
+
+def test_drain_lock_wait_uses_timeout_and_skips_kickstart(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "in_flight_report", lambda _config: {"count": 0})
+    lock = ci._drain_file_lock(config, exclusive=True, deadline=time.monotonic() + 1)
+    lock.__enter__()
+    commands = []
+    try:
+        started = time.monotonic()
+        with pytest.raises(ci.RemoteCIError, match="timed out waiting for drain lock"):
+            ci.drain_remote_ci(
+                config, restart=True, timeout=0.03,
+                runner=lambda command, **_kwargs: commands.append(command),
+                sleeper=lambda _seconds: None,
+            )
+        assert time.monotonic() - started < 0.5
+        assert not commands
+    finally:
+        lock.__exit__(None, None, None)
+    assert not ci._drain_flag_path(config).exists()
+
+
+def test_timed_out_kickstart_releases_restart_lock(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    config.pid_file.write_text(json.dumps({"pid": 10, "start_token": "old"}))
+    (config.state_dir / "daemon.status.json").write_text(
+        json.dumps({"pid": 10, "status": "running"}),
+    )
+    monkeypatch.setattr(ci, "DRAIN_KICKSTART_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci, "in_flight_report", lambda _config: {"count": 0})
+
+    def hanging_runner(_command, *, timeout, **_kwargs):
+        time.sleep(timeout)
+        raise subprocess.TimeoutExpired("launchctl kickstart", timeout)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        ci.drain_remote_ci(
+            config, restart=True, timeout=120,
+            runner=hanging_runner, sleeper=lambda _seconds: None,
+        )
+    assert not ci._drain_flag_path(config).exists()
+    with ci._drain_file_lock(
+        config, exclusive=False, deadline=time.monotonic() + 0.1,
+    ):
+        pass
+
+    monkeypatch.setattr(ci, "in_flight_report", lambda _config: {"count": 0})
+    with pytest.raises(RuntimeError, match="launchctl failed"):
+        ci.drain_remote_ci(
+            config, restart=True, timeout=120,
+            runner=lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("launchctl failed")),
+            sleeper=lambda _seconds: None,
+        )
+    assert not ci._drain_flag_path(config).exists()
+
+
+def test_concurrent_live_drain_is_refused(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    flag = ci._drain_flag_path(config)
+    flag.parent.mkdir(parents=True, exist_ok=True)
+    flag.write_text(json.dumps({"set_at": ci._utc_now(), "heartbeat_at": ci._utc_now(),
+                                "set_by_pid": 42, "start_token": "live", "nonce": "live"}))
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    with pytest.raises(ci.RemoteCIError, match="another live drainer"):
+        ci.drain_remote_ci(config)
+
+
+def test_publication_finishes_before_drain_barrier_and_is_counted(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    source = _drain_test_request(tmp_path)
+    destination = config.queue_dir / "drain-request.json"
+    paused = threading.Event()
+    resume = threading.Event()
+    published = []
+    reports = []
+    drain_errors = []
+    original_replace = ci.os.replace
+
+    def pause_before_publish(source_path, destination_path):
+        if Path(destination_path) == destination:
+            paused.set()
+            assert resume.wait(5)
+        return original_replace(source_path, destination_path)
+
+    monkeypatch.setattr(ci.os, "replace", pause_before_publish)
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    exclusive_attempted = threading.Event()
+    original_flock = ci.fcntl.flock
+
+    def observe_exclusive_lock(descriptor, operation):
+        if operation & ci.fcntl.LOCK_EX:
+            exclusive_attempted.set()
+        return original_flock(descriptor, operation)
+
+    monkeypatch.setattr(ci.fcntl, "flock", observe_exclusive_lock)
+
+    def count_report(_config):
+        count = int(destination.exists())
+        reports.append(count)
+        return {"count": count, "requests": [destination.name] if count else []}
+
+    monkeypatch.setattr(ci, "in_flight_report", count_report)
+
+    def publish():
+        try:
+            published.append(ci.submit_request(source, config))
+        except Exception as exc:  # surfaced in the test thread below
+            drain_errors.append(exc)
+
+    def drain():
+        try:
+            def stop_after_census(_seconds):
+                raise ci.RemoteCIError("stop after checking the published request")
+
+            ci.drain_remote_ci(config, timeout=5, sleeper=stop_after_census)
+        except ci.RemoteCIError as exc:
+            drain_errors.append(exc)
+
+    publisher = threading.Thread(target=publish)
+    publisher.start()
+    assert paused.wait(5)
+    drainer = threading.Thread(target=drain)
+    drainer.start()
+    assert exclusive_attempted.wait(5)
+    resume.set()
+    publisher.join(5)
+    drainer.join(5)
+    assert not publisher.is_alive() and not drainer.is_alive()
+    assert published == [destination]
+    assert destination.is_file()
+    assert reports == [1]
+    assert any("stop after checking" in str(error) for error in drain_errors)
+    assert not ci._drain_flag_path(config).exists()
+
+
+def test_held_client_does_not_prevent_zero_in_flight(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    (config.queue_dir / ".drain.lock").write_text("")
+    (config.queue_dir / ".request.partial.tmp").write_text("{}")
+    (config.queue_dir / "notes.txt").write_text("not a daemon request")
+    (config.queue_dir / f".hold-{os.getpid()}-held").write_text(json.dumps({
+        "pid": os.getpid(), "start_token": "client",
+    }))
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    monkeypatch.setattr(ci.goalflight_compat, "process_argv", lambda _pid: [
+        "/usr/bin/python3", "/project/bin/goalflight-remote-run",
+    ])
+    monkeypatch.setattr(ci, "_process_cwd", lambda _pid: tmp_path)
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([], []))
+    monkeypatch.setattr(ci.subprocess, "run", lambda *_args, **_kwargs: subprocess.CompletedProcess(
+        args="ps", returncode=0, stdout=f"{os.getpid()} S python3\n", stderr="",
+    ))
+    report = ci.in_flight_report(config)
+    assert report["count"] == 0
+    assert report["clients"] == []
+
+
+def test_drain_restart_completes_while_real_clients_wait_for_config_reload(
+    tmp_path, monkeypatch,
+):
+    raw = _raw_config(tmp_path)
+    raw["repo"] = ci._git_repository_id(ROOT)
+    assert raw["repo"]
+    raw["admission"]["queue_wait_seconds"] = 30
+    raw["boxes"]["box-a"]["managed_run_directory"] = str(
+        ROOT / "tests" / "fixtures" / "remote_ci" / "managed"
+    )
+    config_path = tmp_path / "remote-ci.json"
+    config_path.write_text(json.dumps(raw), encoding="utf-8")
+    config = _load_fake_node_config(config_path)
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+
+    fake_daemons = []
+    clients = []
+
+    def start_fake_daemon():
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            cwd=ROOT,
+        )
+        fake_daemons.append(process)
+        return process
+
+    old_daemon = start_fake_daemon()
+    old_identity = ci.goalflight_compat.process_start_identity(old_daemon.pid)
+    assert old_identity and old_identity.get("start_token")
+    ci._atomic_write_json(config.pid_file, {
+        "pid": old_daemon.pid, "start_token": old_identity["start_token"],
+    })
+    status_path = config.state_dir / "daemon.status.json"
+    ci._atomic_write_json(status_path, {
+        "pid": old_daemon.pid,
+        "start_token": old_identity["start_token"],
+        "status": "running",
+        "config_identity": config.config_identity.__dict__,
+    })
+
+    staged = tmp_path / "staged.json"
+    changed = json.loads(config.path.read_text(encoding="utf-8"))
+    changed["boxes"]["box-a"]["host"] = "new-ci-worker.example.invalid"
+    staged.write_text(json.dumps(changed), encoding="utf-8")
+    os.replace(staged, config.path)
+    new_config = _load_fake_node_config(config.path)
+
+    command = [
+        "python3", "-m", "pytest", "-q", "tests/python/test_remote_ci.py",
+    ]
+    for _ in range(2):
+        clients.append(subprocess.Popen(
+            [
+                str(ROOT / "bin" / "goalflight-remote-run"),
+                "--config", str(config.path),
+                "--cmd-id", "goalflight-remote-ci",
+                "--", *command,
+            ],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        ))
+
+    try:
+        waiting = set()
+        wait_deadline = time.monotonic() + 30
+        while len(waiting) < len(clients) and time.monotonic() < wait_deadline:
+            for index, client in enumerate(clients):
+                if index in waiting:
+                    continue
+                if client.poll() is not None:
+                    pytest.fail(
+                        "remote-run client exited before waiting for config reload: "
+                        f"pid={client.pid} status={client.returncode}"
+                    )
+                readable, _, _ = select.select([client.stderr], [], [], 0)
+                if readable:
+                    line = client.stderr.readline()
+                    if "waiting for daemon config reload" in line:
+                        waiting.add(index)
+            if len(waiting) < len(clients):
+                time.sleep(0.01)
+        assert waiting == set(range(len(clients)))
+        held_before_restart = list(ci._drain_hold_dir(config).glob(".hold-*"))
+
+        monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([], []))
+        monkeypatch.setattr(ci, "_local_box_work", lambda *_args: (False, None))
+        monkeypatch.setattr(ci, "DRAIN_CHECK_INTERVAL_SECONDS", 0.1)
+        monkeypatch.setattr(ci, "DRAIN_KICKSTART_TIMEOUT_SECONDS", 0.25)
+        monkeypatch.setattr(ci, "DRAIN_SUCCESSOR_VERIFICATION_BUDGET_SECONDS", 1)
+        monkeypatch.setattr(ci, "DRAIN_SUCCESSOR_STABILITY_SECONDS", 0.001)
+
+        def restart(_command, **_kwargs):
+            old_daemon.terminate()
+            old_daemon.wait(timeout=5)
+            successor = start_fake_daemon()
+            successor_identity = ci.goalflight_compat.process_start_identity(successor.pid)
+            assert successor_identity and successor_identity.get("start_token")
+            ci._atomic_write_json(config.pid_file, {
+                "pid": successor.pid,
+                "start_token": successor_identity["start_token"],
+            })
+            ci._atomic_write_json(status_path, {
+                "pid": successor.pid,
+                "start_token": successor_identity["start_token"],
+                "status": "running",
+                "config_identity": new_config.config_identity.__dict__,
+            })
+
+        ci.drain_remote_ci(config, restart=True, timeout=5, runner=restart)
+
+        status = json.loads(status_path.read_text(encoding="utf-8"))
+        assert status["pid"] != old_daemon.pid
+        assert status["config_identity"] == new_config.config_identity.__dict__
+        assert len(held_before_restart) == len(clients)
+
+        request_paths = []
+        request_deadline = time.monotonic() + 10
+        while len(request_paths) < len(clients) and time.monotonic() < request_deadline:
+            request_paths = sorted(
+                path for path in config.queue_dir.glob("*.json")
+                if not path.name.startswith(".")
+            )
+            if len(request_paths) < len(clients):
+                time.sleep(0.01)
+        assert len(request_paths) == len(clients)
+        requests = [json.loads(path.read_text(encoding="utf-8")) for path in request_paths]
+        assert all(request["project_id"] == new_config.repo for request in requests)
+        assert all(request["box_set"] == sorted(new_config.boxes) for request in requests)
+        assert all(request["command"] == command for request in requests)
+    finally:
+        for client in clients:
+            if client.poll() is None:
+                client.terminate()
+            try:
+                client.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                client.kill()
+                client.communicate(timeout=5)
+        for process in fake_daemons:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+
+def test_dead_waiter_hold_does_not_block_or_confuse_in_flight_census(
+    tmp_path, monkeypatch,
+):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    waiter = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        cwd=ROOT,
+    )
+    try:
+        identity = ci.goalflight_compat.process_start_identity(waiter.pid)
+        assert identity and identity.get("start_token")
+        waiter.terminate()
+        waiter.wait(timeout=5)
+        marker = ci._drain_hold_dir(config) / f".hold-{waiter.pid}-dead-waiter"
+        ci._atomic_write_json(marker, {
+            "pid": waiter.pid, "start_token": identity["start_token"],
+        })
+
+        monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([], []))
+        monkeypatch.setattr(ci, "_local_box_work", lambda *_args: (False, None))
+        held, unknown = ci._held_client_pids(config)
+        report = ci.in_flight_report(config)
+
+        assert held == set()
+        assert unknown is False
+        assert report["count"] == 0
+        assert report["clients"] == []
+    finally:
+        if waiter.poll() is None:
+            waiter.kill()
+            waiter.wait(timeout=5)
+        if "marker" in locals():
+            marker.unlink(missing_ok=True)
+
+
+def test_final_census_after_suspend_blocks_restart_until_idle(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    config.pid_file.write_text(json.dumps({"pid": 10, "start_token": "old"}))
+    status_path = config.state_dir / "daemon.status.json"
+    status_path.write_text(json.dumps({"pid": 10, "status": "running"}))
+    destination = config.queue_dir / "resumed-submit.json"
+    counts = []
+    commands = []
+
+    def report(_config):
+        if len(counts) == 1:
+            # Simulate a submitter waking after the second zero check, as if
+            # the laptop resumed before the drainer reached its restart fence.
+            destination.write_text("{}", encoding="utf-8")
+        count = int(destination.exists()) if len(counts) >= 2 else 0
+        counts.append(count)
+        return {"count": count}
+
+    def sleeper(_seconds):
+        destination.unlink(missing_ok=True)
+
+    def fake_runner(command, **_kwargs):
+        commands.append(command)
+        config.pid_file.write_text(json.dumps({"pid": 11, "start_token": "successor"}))
+        status_path.write_text(json.dumps({"pid": 11, "status": "running"}))
+
+    monkeypatch.setattr(ci, "in_flight_report", report)
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    ci.drain_remote_ci(config, restart=True, timeout=120, runner=fake_runner, sleeper=sleeper)
+    assert counts[:3] == [0, 0, 1]
+    assert counts[-1] == 0
+    assert len(commands) == 1
+    assert not ci._drain_flag_path(config).exists()
+
+
+def test_queued_submitters_are_excluded_during_locked_final_census(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    config.pid_file.write_text(json.dumps({"pid": 10, "start_token": "old"}))
+    status_path = config.state_dir / "daemon.status.json"
+    status_path.write_text(json.dumps({"pid": 10, "status": "running"}))
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "client"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    report_calls = 0
+    clients = []
+    staged_sources = []
+    commands = []
+
+    def report(_config):
+        nonlocal report_calls
+        report_calls += 1
+        if report_calls == 3:
+            for index in range(4):
+                payload = {"request_id": f"stream-{index}"}
+                thread = threading.Thread(
+                    target=lambda value=payload: staged_sources.append(
+                        ci._create_client_request_source(value, config)
+                    ),
+                )
+                clients.append(thread)
+                thread.start()
+            deadline = time.monotonic() + 2
+            while len(list(config.queue_dir.glob(".hold-*"))) < len(clients):
+                if time.monotonic() >= deadline:
+                    raise AssertionError("submitter hold records were not published")
+                time.sleep(0.005)
+            held, unknown = ci._held_client_pids(config)
+            assert not unknown
+            return {"count": int(os.getpid() not in held)}
+        return {"count": 0}
+
+    def fake_runner(command, **_kwargs):
+        commands.append(command)
+        config.pid_file.write_text(json.dumps({"pid": 11, "start_token": "successor"}))
+        status_path.write_text(json.dumps({"pid": 11, "status": "running"}))
+
+    monkeypatch.setattr(ci, "in_flight_report", report)
+    ci.drain_remote_ci(
+        config, restart=True, timeout=120, runner=fake_runner,
+        sleeper=lambda _seconds: None,
+    )
+    for thread in clients:
+        thread.join(2)
+        assert not thread.is_alive()
+    assert len(staged_sources) == 4
+    for source in staged_sources:
+        source.unlink()
+    assert len(commands) == 1
+    assert not list(config.queue_dir.glob(".hold-*"))
+
+
+def test_unreadable_lease_and_unreadable_argv_count_as_busy(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    real_client_census = ci._remote_run_clients
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([
+        {"repo": config.repo, "state": "UNREADABLE"},
+    ], []))
+    assert ci.in_flight_report(config)["count"] == 1
+    monkeypatch.setattr(ci, "_remote_run_clients", real_client_census)
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([], []))
+    monkeypatch.setattr(ci, "_held_client_pids", lambda _config: (set(), False))
+    monkeypatch.setattr(ci.subprocess, "run", lambda *_args, **_kwargs: subprocess.CompletedProcess(
+        args="ps", returncode=0, stdout=f"{os.getpid()} S python3\n", stderr="",
+    ))
+    monkeypatch.setattr(ci.goalflight_compat, "process_argv", lambda _pid: None)
+    assert ci.in_flight_report(config)["count"] == 1
+
+
+def test_zombie_python_does_not_hide_live_remote_run_client(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    monkeypatch.setattr(ci, "_held_client_pids", lambda _config: (set(), False))
+    monkeypatch.setattr(ci.subprocess, "run", lambda *_args, **_kwargs: subprocess.CompletedProcess(
+        args="ps", returncode=0, stdout="456 Z+ (Python)\n789 S python3\n", stderr="",
+    ))
+    monkeypatch.setattr(
+        ci.goalflight_compat, "process_argv",
+        lambda pid: ["/usr/bin/python3", "/project/bin/goalflight-remote-run"]
+        if pid == 789 else None,
+    )
+    monkeypatch.setattr(ci, "_process_cwd", lambda _pid: tmp_path)
+    monkeypatch.setattr(ci, "_client_config_matches", lambda *_args: True)
+
+    clients, unknown = ci._remote_run_clients(config)
+
+    assert clients == [789]
+    assert unknown is False
+
+
+def test_empty_stat_with_multiword_comm_is_unknown(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    monkeypatch.setattr(ci, "_held_client_pids", lambda _config: (set(), False))
+    monkeypatch.setattr(ci.subprocess, "run", lambda *_args, **_kwargs: subprocess.CompletedProcess(
+        args="ps", returncode=0, stdout="456  (Python worker)\n", stderr="",
+    ))
+    monkeypatch.setattr(
+        ci.goalflight_compat, "process_argv",
+        lambda _pid: pytest.fail("ambiguous process row must fail closed before argv probing"),
+    )
+
+    clients, unknown = ci._remote_run_clients(config)
+
+    assert clients == []
+    assert unknown is True
+
+
+def test_unreadable_argv_for_exited_process_is_ignored(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([], []))
+    monkeypatch.setattr(ci, "_held_client_pids", lambda _config: (set(), False))
+    monkeypatch.setattr(ci.subprocess, "run", lambda *_args, **_kwargs: subprocess.CompletedProcess(
+        args="ps", returncode=0, stdout="456 S (Python)\n", stderr="",
+    ))
+    monkeypatch.setattr(ci.goalflight_compat, "process_argv", lambda _pid: None)
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity", lambda _pid: None)
+    monkeypatch.setattr(ci.goalflight_compat, "pid_alive", lambda _pid: False)
+
+    report = ci.in_flight_report(config)
+    assert report["unknown"] is False
+    assert report["clients"] == []
+    assert report["count"] == 0
+
+
+def test_unreadable_argv_for_reused_pid_is_ignored(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([], []))
+    monkeypatch.setattr(ci, "_held_client_pids", lambda _config: (set(), False))
+    monkeypatch.setattr(ci.subprocess, "run", lambda *_args, **_kwargs: subprocess.CompletedProcess(
+        args="ps", returncode=0, stdout="456 S (Python)\n", stderr="",
+    ))
+    monkeypatch.setattr(ci.goalflight_compat, "process_argv", lambda _pid: None)
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity", lambda _pid: {
+        "pid": 456, "start_token": "original",
+    })
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_args: False)
+
+    report = ci.in_flight_report(config)
+    assert report["unknown"] is False
+    assert report["clients"] == []
+    assert report["count"] == 0
+
+
+@pytest.mark.parametrize("comm", [
+    "(Python)",
+    "/opt/homebrew/Cellar/python@3.14/3.14.5/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python",
+])
+def test_unreadable_argv_for_same_python_process_stays_unknown(tmp_path, monkeypatch, comm):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([], []))
+    monkeypatch.setattr(ci, "_held_client_pids", lambda _config: (set(), False))
+    monkeypatch.setattr(ci.subprocess, "run", lambda *_args, **_kwargs: subprocess.CompletedProcess(
+        args="ps", returncode=0, stdout=f"456 S {comm}\n", stderr="",
+    ))
+    monkeypatch.setattr(ci.goalflight_compat, "process_argv", lambda _pid: None)
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity", lambda _pid: {
+        "pid": 456, "start_token": "same-process",
+    })
+    matches = []
+
+    def same_process(pid, token):
+        matches.append((pid, token))
+        return True
+
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", same_process)
+
+    report = ci.in_flight_report(config)
+    assert report["unknown"] is True
+    assert report["clients"] == []
+    assert report["count"] == 1
+    assert matches == [(456, "same-process")]
+
+
+@pytest.mark.parametrize("timed_out_command", ["ps", "lsof"])
+def test_process_census_timeout_is_bounded_and_busy(tmp_path, monkeypatch, timed_out_command):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([], []))
+    monkeypatch.setattr(ci.goalflight_compat, "process_argv", lambda _pid: [
+        "/usr/bin/python3", "/project/bin/goalflight-remote-run",
+    ])
+
+    def fake_run(command, **kwargs):
+        if command[0] == timed_out_command:
+            assert kwargs["timeout"] > 0
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return subprocess.CompletedProcess(command, 0, stdout=f"{os.getpid()} S python3\n", stderr="")
+
+    monkeypatch.setattr(ci.subprocess, "run", fake_run)
+    if timed_out_command == "lsof":
+        monkeypatch.setattr(ci, "_process_cwd", lambda _pid: subprocess.run(
+            ["lsof"], timeout=5,
+        ))
+    report = ci.in_flight_report(config)
+    assert report["count"] == 1
+    assert report["unknown"]
+
+def test_in_flight_counts_queued_and_unknown_repo_leases_but_ignores_other_repo(
+    tmp_path, monkeypatch,
+):
+    config = _config(tmp_path)
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: ([
+        {"repo": config.repo, "state": "queued", "lease_id": "queued"},
+        {"repo": "other", "state": "running", "lease_id": "other"},
+        {"state": "UNREADABLE", "lease_id": "unknown-repo"},
+    ], []))
+    report = ci.in_flight_report(config)
+    assert report["count"] == 2
+    assert [row["lease_id"] for row in report["executing_leases"]] == ["queued"]
+    assert report["unknown"]
+
+
+def test_failed_box_with_local_live_lease_blocks_even_if_other_box_is_empty(
+        tmp_path, monkeypatch):
+    raw = _raw_config(tmp_path)
+    second = dict(raw["boxes"]["box-a"])
+    second.update(
+        host="box-b.example.invalid",
+        expected_hostname="measured-b",
+        managed_run_directory=str(tmp_path / "node-b"),
+    )
+    raw["boxes"]["box-b"] = second
+    path = tmp_path / "two-boxes.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    config = _load_fake_node_config(path)
+    config.queue_dir.mkdir(parents=True)
+    (config.result_dir).mkdir(parents=True)
+    (config.result_dir / "active.json").write_text(json.dumps({
+        "status": "SUBMITTED", "box": "box-b", "repo": config.repo,
+    }), encoding="utf-8")
+    monkeypatch.setattr(ci, "_remote_run_clients", lambda _config: ([], False))
+    monkeypatch.setattr(ci, "_remote_lease_census", lambda _config: (
+        [], [("box-b", "lease census failed (offline)", True)],
+    ))
+
+    report = ci.in_flight_report(config)
+
+    assert report["count"] == 1
+    assert report["unknown"]
+    assert report["blocking_boxes"][0]["box"] == "box-b"
+
+
+def test_drain_rejects_zero_arriving_after_deadline_without_restart(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    reports = 0
+
+    def late_second_zero(_config):
+        nonlocal reports
+        reports += 1
+        if reports == 2:
+            time.sleep(0.02)
+        return {"count": 0}
+
+    monkeypatch.setattr(ci, "in_flight_report", late_second_zero)
+    commands = []
+    with pytest.raises(ci.RemoteCIError, match="timed out"):
+        ci.drain_remote_ci(config, restart=True, timeout=0.01,
+                           runner=lambda command, **_kwargs: commands.append(command),
+                           sleeper=lambda _seconds: None)
+    assert not commands
+    assert not ci._drain_flag_path(config).exists()
+
+
+def test_stale_flag_reclamation_is_serialized_between_drainers(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    flag = ci._drain_flag_path(config)
+    flag.parent.mkdir(parents=True, exist_ok=True)
+    flag.write_text(json.dumps({"set_at": ci._utc_now(), "max_age_s": 10800,
+                                "set_by_pid": 55, "start_token": "dead",
+                                "heartbeat_at": "2000-01-01T00:00:00+00:00"}))
+    stale_read_entered = threading.Event()
+    release_stale_read = threading.Event()
+    second_stale_read = threading.Event()
+    report_entered = threading.Event()
+    release_reports = threading.Event()
+    second_errors = []
+    first_errors = []
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches",
+                        lambda pid, _token: False if pid == 55 else True)
+    original_read = ci._read_fresh_drain_flag
+    stale_reads = 0
+
+    def pause_stale_read(path):
+        nonlocal stale_reads
+        value = original_read(path)
+        if path == flag and value is None and path.exists():
+            stale_reads += 1
+            if stale_reads == 1:
+                stale_read_entered.set()
+                assert release_stale_read.wait(5)
+            else:
+                second_stale_read.set()
+        return value
+
+    monkeypatch.setattr(ci, "_read_fresh_drain_flag", pause_stale_read)
+
+    def report(_config):
+        report_entered.set()
+        assert release_reports.wait(5)
+        return {"count": 0}
+
+    monkeypatch.setattr(ci, "in_flight_report", report)
+
+    def first_drain():
+        try:
+            ci.drain_remote_ci(config, timeout=5, sleeper=lambda _seconds: None)
+        except Exception as exc:
+            first_errors.append(exc)
+
+    first = threading.Thread(target=first_drain)
+    first.start()
+    assert stale_read_entered.wait(5)
+
+    def second_drain():
+        try:
+            ci.drain_remote_ci(config, timeout=5, sleeper=lambda _seconds: None)
+        except Exception as exc:
+            second_errors.append(exc)
+
+    second = threading.Thread(target=second_drain)
+    second.start()
+    time.sleep(0.02)
+    raced_stale_read = second_stale_read.is_set()
+    release_stale_read.set()
+    assert report_entered.wait(5)
+    second.join(5)
+    release_reports.set()
+    first.join(5)
+    assert not second.is_alive()
+    assert not first.is_alive()
+    assert not raced_stale_read
+    assert len(second_errors) == 1
+    assert "another live drainer" in str(second_errors[0])
+    assert not first_errors
+    assert not flag.exists()
+
+
+def test_old_heartbeat_does_not_stale_live_flag_and_missing_token_refuses(
+    tmp_path, monkeypatch,
+):
+    config = _config(tmp_path)
+    flag = ci._drain_flag_path(config)
+    flag.parent.mkdir(parents=True, exist_ok=True)
+    flag.write_text(json.dumps({"set_at": "2000-01-01T00:00:00+00:00",
+                                "heartbeat_at": "2000-01-01T00:00:00+00:00", "set_by_pid": 99,
+                                "start_token": "live", "nonce": "old"}))
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    assert ci._read_fresh_drain_flag(flag) is not None
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity", lambda _pid: None)
+    with pytest.raises(ci.RemoteCIError, match="start token"):
+        ci.drain_remote_ci(config)
+
+
+def test_drain_refreshes_heartbeat_while_waiting(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    timestamps = iter([
+        "2026-11-04T10:00:00+00:00", "2026-11-04T10:00:01+00:00",
+        "2026-11-04T10:00:02+00:00", "2026-11-04T10:00:03+00:00",
+    ])
+    monkeypatch.setattr(ci, "_utc_now", lambda: next(timestamps))
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_: True)
+    heartbeats = []
+
+    def report(_config):
+        value = json.loads(ci._drain_flag_path(config).read_text())
+        heartbeats.append(value["heartbeat_at"])
+        return {"count": 0}
+
+    monkeypatch.setattr(ci, "in_flight_report", report)
+    ci.drain_remote_ci(config, timeout=10, sleeper=lambda _seconds: None)
+    assert heartbeats == ["2026-11-04T10:00:02+00:00", "2026-11-04T10:00:03+00:00"]
+
+
+def test_restart_fails_if_successor_dies_during_stability_check(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    config.pid_file.write_text(json.dumps({"pid": 10, "start_token": "old"}))
+    status_path = config.state_dir / "daemon.status.json"
+    status_path.write_text(json.dumps({"pid": 10, "status": "running"}))
+    monkeypatch.setattr(ci, "in_flight_report", lambda _config: {"count": 0})
+    monkeypatch.setattr(ci.goalflight_compat, "process_start_identity",
+                        lambda _pid: {"pid": os.getpid(), "start_token": "drainer"})
+    identity_checks = iter([True, True, False])
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches",
+                        lambda *_: next(identity_checks))
+
+    def fake_runner(_command, **_kwargs):
+        config.pid_file.write_text(json.dumps({"pid": 11, "start_token": "successor"}))
+        status_path.write_text(json.dumps({"pid": 11, "status": "running"}))
+
+    with pytest.raises(ci.RemoteCIError, match="remain live"):
+        ci.drain_remote_ci(config, restart=True, timeout=120, runner=fake_runner,
+                           sleeper=lambda _seconds: None)
+    assert not ci._drain_flag_path(config).exists()
+
+
 def test_daemon_snapshots_complete_worktree_without_touching_worker_index(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
@@ -1134,6 +4888,331 @@ def test_daemon_snapshots_complete_worktree_without_touching_worker_index(tmp_pa
     finally:
         ci._release_snapshot(Path(snapshot["root"]), snapshot["ref"],
                              snapshot["snapshot_sha"], snapshot["bundle_path"])
+
+
+@pytest.mark.parametrize("dirty", [False, True], ids=["clean", "dirty"])
+def test_daemon_reprocesses_request_after_snapshot_ref_was_created(
+    tmp_path: Path, dirty: bool, monkeypatch,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "README").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "base")
+    if dirty:
+        (repo / "README").write_text("candidate\n", encoding="utf-8")
+
+    daemon_root = tmp_path / "daemon"
+    daemon_root.mkdir()
+    config = _config(daemon_root)
+    config.queue_dir.mkdir(parents=True)
+    daemon = GateDaemon(config)
+    original = {
+        "request_id": "restart-snapshot", "command_id": "full-gate",
+        "command": ["./tests/run.sh"], "kind": "gate",
+        "repo_root": str(repo), "cwd_relative": "", "caller_env": {},
+    }
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2001-01-01T00:00:00+00:00")
+    _, first_snapshot = daemon._snapshot_command_request(dict(original))
+    # A daemon restart loses in-memory request state, so admission starts with
+    # the original queued request while the request-owned Git ref remains.
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2002-01-01T00:00:00+00:00")
+    reprocessed, second_snapshot = daemon._snapshot_command_request(dict(original))
+    try:
+        assert reprocessed["snapshot_sha"] == first_snapshot["snapshot_sha"]
+        assert second_snapshot["snapshot_sha"] == first_snapshot["snapshot_sha"]
+        assert _git(repo, "rev-parse", second_snapshot["ref"]) == first_snapshot["snapshot_sha"]
+    finally:
+        ci._release_snapshot(
+            Path(second_snapshot["root"]), second_snapshot["ref"],
+            second_snapshot["snapshot_sha"], second_snapshot["bundle_path"],
+        )
+
+
+def test_daemon_accepts_clean_request_snapshot_commit_identity(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "README").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "base")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    daemon_root = tmp_path / "daemon"
+    daemon_root.mkdir()
+    config = _config(daemon_root)
+    config.queue_dir.mkdir(parents=True)
+    daemon = GateDaemon(config)
+
+    request, snapshot = daemon._snapshot_command_request({
+        "request_id": "clean-commit-identity", "command_id": "full-gate",
+        "command": ["./tests/run.sh"], "kind": "gate",
+        "repo_root": str(repo), "cwd_relative": "", "caller_env": {},
+        "head_sha": head, "snapshot_sha": head, "dirty": False,
+    })
+    try:
+        assert request["head_sha"] == head
+        assert request["snapshot_sha"] == head
+        assert snapshot["head_sha"] == head
+        assert snapshot["dirty"] is False
+    finally:
+        ci._release_snapshot(
+            Path(snapshot["root"]), snapshot["ref"],
+            snapshot["snapshot_sha"], snapshot["bundle_path"],
+        )
+
+
+def test_daemon_uses_submitted_clean_snapshot_after_worktree_changes(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "README").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "base")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    daemon_root = tmp_path / "daemon"
+    daemon_root.mkdir()
+    config = _config(daemon_root)
+    config.queue_dir.mkdir(parents=True)
+    daemon = GateDaemon(config)
+    expected_tree = _git(repo, "rev-parse", f"{head}^{{tree}}")
+    (repo / "README").write_text("changed\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "changed after submission")
+
+    request, snapshot = daemon._snapshot_command_request({
+        "request_id": "changed-clean-commit-identity", "command_id": "full-gate",
+        "command": ["./tests/run.sh"], "kind": "gate",
+        "repo_root": str(repo), "cwd_relative": "", "caller_env": {},
+        "head_sha": head, "snapshot_sha": head, "dirty": False,
+    })
+    try:
+        assert request["head_sha"] == head
+        assert snapshot["head_sha"] == head
+        assert snapshot["tree_sha"] == expected_tree
+        assert snapshot["snapshot_sha"] == head
+    finally:
+        ci._release_snapshot(
+            Path(snapshot["root"]), snapshot["ref"],
+            snapshot["snapshot_sha"], Path(snapshot["bundle_path"]),
+        )
+
+
+def test_daemon_revalidates_dirty_request_with_head_identity(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "README").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "base")
+    head = _git(repo, "rev-parse", "HEAD")
+    (repo / "README").write_text("dirty candidate\n", encoding="utf-8")
+    _, requested_snapshot, dirty = ci._worktree_snapshot_identity(repo)
+
+    daemon_root = tmp_path / "daemon"
+    daemon_root.mkdir()
+    config = _config(daemon_root)
+    config.queue_dir.mkdir(parents=True)
+    daemon = GateDaemon(config)
+    original = {
+        "request_id": "dirty-request-identity", "command_id": "full-gate",
+        "command": ["./tests/run.sh"], "kind": "gate",
+        "repo_root": str(repo), "cwd_relative": "", "caller_env": {},
+        "head_sha": head, "snapshot_sha": requested_snapshot, "dirty": dirty,
+    }
+
+    request, snapshot = daemon._snapshot_command_request(dict(original))
+    try:
+        assert request["head_sha"] == head
+        assert request["snapshot_sha"] == snapshot["snapshot_sha"]
+        reprocessed, repeated_snapshot = daemon._snapshot_command_request(dict(request))
+        assert reprocessed["snapshot_sha"] == snapshot["snapshot_sha"]
+        assert repeated_snapshot["snapshot_sha"] == snapshot["snapshot_sha"]
+    finally:
+        ci._release_snapshot(
+            Path(snapshot["root"]), snapshot["ref"],
+            snapshot["snapshot_sha"], snapshot["bundle_path"],
+        )
+
+
+def test_daemon_uses_submitted_dirty_snapshot_after_worktree_changes(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "README").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "base")
+    head = _git(repo, "rev-parse", "HEAD")
+    (repo / "README").write_text("dirty candidate\n", encoding="utf-8")
+    _, requested_snapshot, dirty = ci._worktree_snapshot_identity(repo)
+
+    daemon_root = tmp_path / "daemon"
+    daemon_root.mkdir()
+    config = _config(daemon_root)
+    config.queue_dir.mkdir(parents=True)
+    daemon = GateDaemon(config)
+    original = {
+        "request_id": "changed-dirty-request-identity", "command_id": "full-gate",
+        "command": ["./tests/run.sh"], "kind": "gate",
+        "repo_root": str(repo), "cwd_relative": "", "caller_env": {},
+        "head_sha": head, "snapshot_sha": requested_snapshot, "dirty": dirty,
+    }
+
+    requested_tree = requested_snapshot
+    (repo / "README").write_text("changed after submission\n", encoding="utf-8")
+    (repo / "report.md").write_text("late reviewer report\n", encoding="utf-8")
+    request, snapshot = daemon._snapshot_command_request(dict(original))
+    try:
+        assert request["head_sha"] == head
+        assert snapshot["head_sha"] == head
+        assert snapshot["tree_sha"] == requested_tree
+        assert _git(repo, "show", f"{snapshot['snapshot_sha']}:README") == "dirty candidate"
+        report_in_snapshot = subprocess.run(
+            ["git", "-C", str(repo), "cat-file", "-e", f"{snapshot['snapshot_sha']}:report.md"],
+            capture_output=True, text=True, check=False,
+        )
+        assert report_in_snapshot.returncode != 0
+    finally:
+        ci._release_snapshot(
+            Path(snapshot["root"]), snapshot["ref"],
+            snapshot["snapshot_sha"], snapshot["bundle_path"],
+        )
+
+
+def test_daemon_uses_submitted_tree_without_reading_live_worktree(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "README").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "base")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    daemon_root = tmp_path / "daemon"
+    daemon_root.mkdir()
+    config = _config(daemon_root)
+    config.queue_dir.mkdir(parents=True)
+    daemon = GateDaemon(config)
+    monkeypatch.setattr(
+        ci, "_snapshot_tree_sha",
+        lambda *_args, **_kwargs: pytest.fail("submitted snapshot re-read the live worktree"),
+    )
+    request, snapshot = daemon._snapshot_command_request({
+        "request_id": "clean-status-tree-race", "command_id": "full-gate",
+        "command": ["./tests/run.sh"], "kind": "gate",
+        "repo_root": str(repo), "cwd_relative": "", "caller_env": {},
+        "head_sha": head, "snapshot_sha": head, "dirty": False,
+    })
+    try:
+        assert request["head_sha"] == head
+        assert snapshot["tree_sha"] == _git(repo, "rev-parse", f"{head}^{{tree}}")
+        assert (repo / "README").read_text(encoding="utf-8") == "base\n"
+    finally:
+        ci._release_snapshot(
+            Path(snapshot["root"]), snapshot["ref"],
+            snapshot["snapshot_sha"], Path(snapshot["bundle_path"]),
+        )
+
+
+def test_clean_snapshot_rejects_dirty_snapshot_child_with_head_tree(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "README").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "base")
+
+    daemon_root = tmp_path / "daemon"
+    daemon_root.mkdir()
+    config = _config(daemon_root)
+    config.queue_dir.mkdir(parents=True)
+    daemon = GateDaemon(config)
+    original = {
+        "request_id": "clean-after-dirty-snapshot", "command_id": "full-gate",
+        "command": ["./tests/run.sh"], "kind": "gate",
+        "repo_root": str(repo), "cwd_relative": "", "caller_env": {},
+    }
+
+    # The index records a change, but restoring the worktree leaves the
+    # snapshot tree equal to HEAD while status still marks the request dirty.
+    (repo / "README").write_text("staged content\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    (repo / "README").write_text("base\n", encoding="utf-8")
+    _, dirty_snapshot = daemon._snapshot_command_request(dict(original))
+    try:
+        assert dirty_snapshot["dirty"] is True
+        assert dirty_snapshot["snapshot_sha"] != dirty_snapshot["head_sha"]
+        assert (
+            _git(repo, "show", "-s", "--format=%T", dirty_snapshot["snapshot_sha"])
+            == _git(repo, "show", "-s", "--format=%T", dirty_snapshot["head_sha"])
+        )
+
+        _git(repo, "reset", "--mixed", "HEAD")
+        with pytest.raises(ci.RemoteCIError, match="snapshot ref already points at a different commit"):
+            daemon._snapshot_command_request(dict(original))
+    finally:
+        ci._release_snapshot(
+            Path(dirty_snapshot["root"]), dirty_snapshot["ref"],
+            dirty_snapshot["snapshot_sha"], dirty_snapshot["bundle_path"],
+        )
+
+
+def test_daemon_rejects_snapshot_ref_owned_by_different_commit(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "README").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "base")
+    daemon_root = tmp_path / "daemon"
+    daemon_root.mkdir()
+    config = _config(daemon_root)
+    config.queue_dir.mkdir(parents=True)
+    daemon = GateDaemon(config)
+    ref = "refs/goalflight/remote-ci/conflicting-snapshot"
+    head = _git(repo, "rev-parse", "HEAD")
+    (repo / "README").write_text("different\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "different snapshot")
+    other = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "reset", "--hard", head)
+    _git(repo, "update-ref", ref, other)
+
+    with pytest.raises(ci.RemoteCIError, match="snapshot ref.*different|snapshot ref changed"):
+        daemon._snapshot_command_request({
+            "request_id": "conflicting-snapshot", "command_id": "full-gate",
+            "command": ["./tests/run.sh"], "kind": "gate",
+            "repo_root": str(repo), "cwd_relative": "", "caller_env": {},
+        })
+
+
+def test_daemon_pair_snapshot_uses_distinct_candidate_and_base_refs(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "README").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "README").write_text("candidate\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "candidate")
+    candidate = _git(repo, "rev-parse", "HEAD")
+
+    daemon_root = tmp_path / "daemon"
+    daemon_root.mkdir()
+    config = _config(daemon_root)
+    config.queue_dir.mkdir(parents=True)
+    daemon = GateDaemon(config)
+    request, snapshot = daemon._snapshot_commit_request({
+        "request_id": "pair-snapshot", "kind": "gate", "repo_root": str(repo),
+        "candidate_sha": candidate, "tip_sha": base,
+    })
+
+    assert request["snapshot_ref"] == "refs/goalflight/remote-ci/pair-snapshot/candidate"
+    assert request["base_snapshot_ref"] == "refs/goalflight/remote-ci/pair-snapshot/base"
+    assert _git(repo, "rev-parse", request["snapshot_ref"]) == candidate
+    assert _git(repo, "rev-parse", request["base_snapshot_ref"]) == base
+    assert snapshot["snapshot_sha"] == candidate
 
 
 def test_daemon_snapshot_includes_staged_only_new_file(tmp_path: Path) -> None:
@@ -1347,6 +5426,109 @@ def test_controller_owner_requires_its_process_start_token(tmp_path, monkeypatch
     assert runner._owner_alive(owner) is False
 
 
+def test_resident_lookup_ignores_an_unreadable_unrelated_run(tmp_path):
+    runner = RemoteRunner(_config(tmp_path), executor=lambda *_args, **_kwargs: None)
+    requested = spec("lookup-target")
+    target = {
+        "state": "released",
+        "repo": runner.config.repo,
+        "request_id": requested.request_id,
+        "arm": requested.arm,
+        "resident_submission": True,
+        "run_directory": "/managed/runs/target",
+        "lease_token": "target-token",
+    }
+
+    class ListedNode:
+        def call(self, operation, **kwargs):
+            assert operation == "list"
+            assert kwargs["repo"] == runner.config.repo
+            assert kwargs["request_id"] == requested.request_id
+            assert kwargs["arm"] == requested.arm
+            return [
+                {"state": "UNREADABLE", "run_directory": "/managed/runs/other",
+                 "request_id": "other-request", "arm": requested.arm,
+                 "resident_submission": True},
+                target,
+            ]
+
+    assert runner._lookup_resident_submission(ListedNode(), requested) == target
+
+    class MatchingUnreadableNode:
+        def call(self, operation, **_kwargs):
+            assert operation == "list"
+            return [{
+                "state": "UNREADABLE", "request_id": requested.request_id,
+                "arm": requested.arm, "resident_submission": True,
+            }]
+
+    with pytest.raises(ci.RemoteCIError, match="unreadable metadata"):
+        runner._lookup_resident_submission(MatchingUnreadableNode(), requested)
+
+    class UnidentifiedUnreadableNode:
+        def call(self, operation, **_kwargs):
+            assert operation == "list"
+            return [{"state": "UNREADABLE", "lease_id": "other-run"}]
+
+    with pytest.raises(ci.RemoteCIError, match="unidentified unreadable"):
+        runner._lookup_resident_submission(UnidentifiedUnreadableNode(), requested)
+
+
+def test_request_scoped_lists_keep_recent_release_for_cleanup_and_recovery(tmp_path):
+    runner = RemoteRunner(_config(tmp_path), executor=lambda *_args, **_kwargs: None)
+    node = runner.nodes["box-a"]
+    recent = {
+        "state": "released", "repo": runner.config.repo,
+        "request_id": "cleanup-request", "arm": "candidate",
+        "run_directory": "/managed/runs/recent", "lease_token": "recent-token",
+    }
+    unrelated = {
+        **recent, "request_id": "unrelated-request", "run_directory": "/managed/runs/other",
+        "lease_token": "other-token",
+    }
+    calls = []
+
+    def call(operation, **kwargs):
+        calls.append((operation, kwargs))
+        if operation == "list":
+            # An older helper ignores the new query fields and returns its full list.
+            return [unrelated, recent]
+        return {"status": "finished"}
+
+    node.call = call
+    runner._cancel_best_effort(
+        node, None, {}, request_id="cleanup-request", arm="candidate",
+    )
+    assert calls == [
+        ("list", {
+            "repo": runner.config.repo, "request_id": "cleanup-request",
+            "arm": "candidate", "_transport_timeout": 30.0,
+        }),
+        ("release", {
+            "run_dir": "/managed/runs/recent", "lease_token": "recent-token",
+            "expected_owner": {}, "_transport_timeout": 30.0,
+        }),
+    ]
+
+    live = {
+        **recent, "state": "running", "request_id": "forgotten-request",
+        "run_directory": "/managed/runs/live", "lease_token": "live-token",
+    }
+    calls.clear()
+    node.call = lambda operation, **kwargs: calls.append((operation, kwargs)) or [live, recent]
+    released = []
+    runner._owns = lambda _record: True
+    runner._release_forgotten = lambda _node, record, **_kwargs: released.append(record)
+    runner._recover_other_forgotten(node)
+    assert calls == [
+        ("list", {
+            "repo": runner.config.repo, "active_only": True,
+            "_transport_timeout": 30.0,
+        }),
+    ]
+    assert [record["lease_token"] for record in released] == ["live-token"]
+
+
 def test_config_requires_v2_remote_exec_and_preserves_node_paths(tmp_path):
     raw = _raw_config(tmp_path)
     del raw["boxes"]["box-a"]["remote_exec"]
@@ -1359,6 +5541,352 @@ def test_config_requires_v2_remote_exec_and_preserves_node_paths(tmp_path):
     raw["schema"] = "goalflight.remote-ci.config.v1"
     with pytest.raises(ci.ConfigError, match="schema"):
         DaemonConfig.from_mapping(raw, path=tmp_path / "config.json")
+
+
+def test_layered_project_environment_requires_explicit_interpreter(tmp_path):
+    raw = _raw_config(tmp_path)
+    raw["boxes"]["box-a"]["env"]["PROJECT_VENV"] = "/srv/project/.venv"
+    raw["environment"] = {
+        "project_file": "pyproject.toml",
+        "base_site_packages": "${PROJECT_VENV}/lib/python3.12/site-packages",
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+
+    with pytest.raises(ci.ConfigError, match="environment.interpreter is required") as error:
+        load_config(path)
+    assert "base environment's Python interpreter" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "admission",
+    [
+        pytest.param({"queue_wait_seconds": 0.01}, id="blocking-admission"),
+        pytest.param("box", id="box-admission"),
+    ],
+)
+def test_env_check_reports_each_box_through_real_snapshot_and_node_call(
+        tmp_path, monkeypatch, capsys, admission):
+    root = tmp_path / "candidate-repo"
+    _init_repo(root)
+    config_dir = root / ".goal-flight"
+    config_dir.mkdir()
+    (root / "tests").mkdir()
+    (root / "tests" / "test_collect.py").write_text(
+        "def test_collects(): pass\n", encoding="utf-8",
+    )
+    (root / "pyproject.toml").write_text(
+        "[project]\nname = 'candidate-fixture'\n", encoding="utf-8",
+    )
+
+    raw = _raw_config(root)
+    raw["admission"] = admission
+    raw["runner"]["command"] = ["python3", "-m", "pytest"]
+    raw["runner"]["env"] = {
+        "PYTHONPATH": "runner-relative" + os.pathsep + "/absolute/runner",
+    }
+    raw["environment"] = {
+        "project_file": "pyproject.toml",
+        "interpreter": sys.executable,
+    }
+    raw["checkout_basename"] = "candidate-checkout"
+    raw["boxes"]["box-a"]["env"] = {
+        "PYTHONPATH": "box-path-a" + os.pathsep + "box-path-b",
+    }
+    raw["boxes"]["box-b"] = {
+        **raw["boxes"]["box-a"],
+        "host": "box-b.example.invalid",
+        "expected_hostname": "measured-b",
+        "managed_run_directory": str(ROOT / "tests" / "fixtures" / "remote_ci" / "managed-b"),
+    }
+    path = config_dir / "candidate.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-m", "candidate env-check config")
+
+    class FakeTransport:
+        def __init__(self):
+            self.env_check_requests = []
+
+        def __call__(self, argv, _env, _timeout, input_data=None, input_stream=None):
+            shell = shlex.split(argv[2])
+            if input_stream is not None:
+                assert shell[-1] == "--stream-env-check"
+                body = bytearray()
+                while chunk := input_stream.read(64 * 1024):
+                    body.extend(chunk)
+                body = bytes(body)
+                magic = b"GFRCI-ENV-CHECK-STREAM/1\n"
+                assert body.startswith(magic)
+                header_size = int.from_bytes(body[len(magic):len(magic) + 8], "big")
+                start = len(magic) + 8
+                payload = json.loads(body[start:start + header_size])
+                self.env_check_requests.append(payload)
+                if payload["box"] == "box-b":
+                    return ci.CommandResult(
+                        1, "", "pytest collection failed: ImportError: broken plugin",
+                        input_bytes_sent=len(body),
+                    )
+                return ci.CommandResult(
+                    0,
+                    json.dumps({
+                        "protocol_version": ci.NODE_PROTOCOL_VERSION,
+                        "result": {"status": "ok"},
+                    }),
+                    input_bytes_sent=len(body),
+                )
+
+            payload = json.loads(base64.b64decode(shell[3]))
+            assert payload["operation"] == "health"
+            expected_hostname = (
+                "measured-b" if payload["box"] == "box-b" else "measured-node"
+            )
+            return ci.CommandResult(
+                0,
+                json.dumps({
+                    "protocol_version": ci.NODE_PROTOCOL_VERSION,
+                    "result": {
+                        "status": "healthy",
+                        "load": {"hostname": expected_hostname},
+                    },
+                }),
+            )
+
+    transport = FakeTransport()
+    real_runner = ci.RemoteRunner
+
+    class InjectedTransportRunner(real_runner):
+        def __init__(self, config, *, executor=None):
+            super().__init__(config, executor=transport)
+
+    monkeypatch.setattr(ci, "RemoteRunner", InjectedTransportRunner)
+    result = ci.main([
+        "env-check", "--config", str(path), "--collect", "tests/test_collect.py",
+    ])
+
+    assert result == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "OK box-a",
+        "FAIL box-b — node env-check failed: pytest collection failed: ImportError: broken plugin",
+    ]
+    assert len(transport.env_check_requests) == 2
+    for request in transport.env_check_requests:
+        assert request["environment_recipe"]["interpreter"] == sys.executable
+        assert request["test_file"] == "tests/test_collect.py"
+        if admission == "box":
+            assert request["runner_pythonpath"] == ""
+            assert request["box_pythonpath"] == "box-path-a" + os.pathsep + "box-path-b"
+        else:
+            assert request["runner_pythonpath"] == (
+                "runner-relative" + os.pathsep + "/absolute/runner"
+            )
+            assert request["box_pythonpath"] == "box-path-a" + os.pathsep + "box-path-b"
+
+
+def test_env_check_requires_candidate_config(monkeypatch):
+    monkeypatch.delenv("GOALFLIGHT_REMOTE_CI_CONFIG", raising=False)
+    monkeypatch.setattr(
+        ci, "load_config", lambda _path: pytest.fail("loaded a fallback live config"),
+    )
+    with pytest.raises(SystemExit) as error:
+        ci.main(["env-check"])
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("runner_pythonpath", "runner_entries"),
+    [
+        pytest.param("", [], id="box-admission"),
+        pytest.param(
+            "runner-relative" + os.pathsep + "/absolute/runner",
+            [("relative", "runner-relative"), ("absolute", "/absolute/runner")],
+            id="blocking-admission",
+        ),
+    ],
+)
+def test_env_check_fetches_the_candidate_ref_from_a_production_shaped_bundle(
+        tmp_path, monkeypatch, runner_pythonpath, runner_entries):
+    import goalflight_remote_ci_node as node
+
+    source = tmp_path / "source"
+    _init_repo(source)
+    tests = source / "tests"
+    tests.mkdir()
+    (tests / "test_collect.py").write_text("def test_collected(): pass\n", encoding="utf-8")
+    _git(source, "add", "-A")
+    _git(source, "commit", "-m", "candidate")
+    candidate_sha = _git(source, "rev-parse", "HEAD")
+    candidate_ref = "refs/goalflight/remote-ci/env-check-test"
+    _git(source, "update-ref", candidate_ref, candidate_sha)
+    bundle = tmp_path / "candidate.bundle"
+    _git(source, "bundle", "create", str(bundle), candidate_ref)
+    bundle_heads = [
+        tuple(line.split())
+        for line in _git(source, "bundle", "list-heads", str(bundle)).splitlines()
+    ]
+    assert bundle_heads == [(candidate_sha, candidate_ref)]
+
+    venv = tmp_path / "venv"
+    python = venv / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    python.chmod(0o755)
+    prepare_deadlines = []
+
+    def prepare_venv(*_args, **kwargs):
+        prepare_deadlines.append(kwargs.get("deadline"))
+        return venv, "digest"
+
+    monkeypatch.setattr(node, "prepare_venv", prepare_venv)
+    pytest_calls = []
+    setup_calls = []
+    clone_pairs = []
+    prove_clone = node._clone_sharing_proven
+
+    def record_clone_proof(source_path, destination):
+        proven = prove_clone(source_path, destination)
+        clone_pairs.append((Path(source_path), Path(destination), proven))
+        return proven
+
+    monkeypatch.setattr(node, "_clone_sharing_proven", record_clone_proof)
+
+    def setup(argv, **kwargs):
+        setup_calls.append([str(value) for value in argv])
+        if argv[0] == "git":
+            return subprocess.run(
+                argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"),
+                capture_output=True, text=True, check=False,
+            )
+        if argv[0] == "/bin/cp":
+            return subprocess.run(
+                argv, cwd=kwargs.get("cwd"), env=kwargs.get("env"),
+                capture_output=True, text=True, check=False,
+            )
+        if argv[0] == str(python) and argv[1:3] == ["-m", "pytest"]:
+            pytest_calls.append((list(argv), kwargs.get("cwd"), kwargs.get("env", {}).copy()))
+            if argv[3] == "--version":
+                return subprocess.CompletedProcess(argv, 0, "pytest 8.0\n", "")
+            assert (Path(kwargs["cwd"]) / argv[-1]).is_file()
+            return subprocess.CompletedProcess(argv, 0, "1 test collected\n", "")
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(node, "_run_setup", setup)
+    bundle_bytes = bundle.read_bytes()
+    check_started = time.monotonic()
+    response = node._env_check(tmp_path / "managed", {
+        "_candidate_bundle_stream": io.BytesIO(bundle_bytes),
+        "candidate_bundle_size": len(bundle_bytes),
+        "candidate_bundle_sha256": hashlib.sha256(bundle_bytes).hexdigest(),
+        "candidate_sha": candidate_sha,
+        "repo": "fixture",
+        "environment_recipe": {"requirements_file": "requirements-test.txt"},
+        "python_interpreter": sys.executable,
+        "test_file": "tests/test_collect.py",
+        "test_environment": {"PYTHONPATH": "runner-path"},
+        "profile_enabled": True,
+        "box_pythonpath": "box-path-a" + os.pathsep + "box-path-b",
+        "runner_pythonpath": runner_pythonpath,
+        "checkout_basename": "candidate-checkout",
+        "timeout": 3600,
+    })
+
+    assert response["status"] == "ok"
+    assert len(clone_pairs) == 1 and clone_pairs[0][2]
+    generation, cloned_checkout, _proven = clone_pairs[0]
+    assert generation.parent.name == candidate_sha
+    assert cloned_checkout.name.startswith(".slot.checkout-clone-")
+    assert any(command[:3] == ["/bin/cp", "-c", "-R"] for command in setup_calls)
+    assert not any(
+        command[0] == "git" and "checkout" in command
+        and "--detach" in command
+        for command in setup_calls
+    )
+    assert len(prepare_deadlines) == 1
+    assert 0 < prepare_deadlines[0] - check_started <= node.SETUP_TIMEOUT_SECONDS + 1
+    assert len(pytest_calls) == 2
+    _argv, checkout, test_env = pytest_calls[0]
+    expected = [str(Path(checkout).parent)]
+    expected.extend(
+        str(Path(checkout) / value) if kind == "relative" else value
+        for kind, value in runner_entries
+    )
+    expected.append("box-path-a" + os.pathsep + "box-path-b")
+    assert test_env["PYTHONPATH"] == os.pathsep.join(expected)
+
+
+def test_job_source_clones_a_generation_at_its_sha_without_checkout(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    source = tmp_path / "source"
+    _init_repo(source)
+    (source / "tracked.txt").write_text("base\n", encoding="utf-8")
+    _git(source, "add", "-A")
+    _git(source, "commit", "--quiet", "-m", "base")
+    base_sha = _git(source, "rev-parse", "HEAD").strip()
+    (source / "candidate.txt").write_text("candidate\n", encoding="utf-8")
+    _git(source, "add", "-A")
+    _git(source, "commit", "--quiet", "-m", "candidate")
+    candidate_sha = _git(source, "rev-parse", "HEAD").strip()
+
+    managed = tmp_path / "managed"
+    repo_root = managed / "repos" / "goal-flight"
+    mirror = repo_root / "mirror.git"
+    mirror.parent.mkdir(parents=True)
+    _git(tmp_path, "init", "--quiet", "--bare", str(mirror))
+    _git(source, "push", "--quiet", str(mirror),
+         f"{base_sha}:refs/heads/base", f"{candidate_sha}:refs/heads/candidate")
+    bases = repo_root / "bases"
+    bases.mkdir(parents=True)
+    node._build_base_generation(mirror, bases, base_sha, "checkout")
+    node._write_current_base(bases, base_sha)
+
+    lease_id = "a" * 32
+    run = managed / "admission" / "runs" / lease_id
+    run.mkdir(parents=True)
+    lease = {
+        "lease_id": lease_id, "lease_token": "token-job-source",
+        "repo": "goal-flight", "request_id": "job-sha-generation",
+        "arm": "candidate", "checkout_basename": "checkout",
+        "state": "admitted", "base_commit": base_sha,
+        "mint_base_commit": base_sha, "base_generation": str(bases / base_sha),
+    }
+    node.write_json(run / "lease.json", lease)
+    ref = f"refs/goalflight/jobs/{lease_id}"
+    request = {
+        "repo": "goal-flight", "request_id": lease["request_id"],
+        "arm": "candidate", "lease_token": lease["lease_token"],
+        "sha": candidate_sha, "candidate_sha": candidate_sha,
+        "candidate_overlay": False, "job_ref": ref, "reserve": True,
+    }
+    assert node.job_source_rpc(managed, run, request, "prepare-source") == {
+        "status": "reserved",
+    }
+    _git(source, "push", "--quiet", str(mirror), f"{candidate_sha}:{ref}")
+
+    setup_calls = []
+    run_setup = node._run_setup
+
+    def record_setup(argv, **kwargs):
+        setup_calls.append([str(value) for value in argv])
+        return run_setup(argv, **kwargs)
+
+    monkeypatch.setattr(node, "_run_setup", record_setup)
+    request.pop("reserve")
+    prepared = node.job_source_rpc(managed, run, request, "prepare-source")
+    assert prepared["status"] == "prepared"
+    checkout = Path(prepared["checkout_dir"])
+    generation = bases / candidate_sha / "checkout"
+    assert (bases / "current").read_text(encoding="ascii").strip() == base_sha
+    assert (generation / "candidate.txt").read_text(encoding="utf-8") == "candidate\n"
+    assert (checkout / "candidate.txt").read_text(encoding="utf-8") == "candidate\n"
+    assert node._clone_id(checkout / "candidate.txt") == node._clone_id(
+        generation / "candidate.txt",
+    )
+    assert _git(checkout, "rev-parse", "HEAD").strip() == candidate_sha
+    assert not any(
+        command[0] == "git" and "checkout" in command and "--detach" in command
+        for command in setup_calls
+    )
 
 
 def test_command_override_config_is_validated_without_echoing_values(tmp_path, capsys):
@@ -1390,7 +5918,7 @@ def test_command_override_rejects_invalid_environment_names(tmp_path):
     assert "do-not-print" not in str(error.value)
 
 
-def test_local_env_must_cover_box_environment_keys_across_boxes(tmp_path):
+def test_remote_execution_does_not_require_local_box_environment_equivalents(tmp_path):
     raw = _raw_config(tmp_path)
     raw["boxes"]["box-a"]["env"] = {"PATH": "/remote/bin", "PYTHONPATH": "/remote/python"}
     raw["boxes"]["box-b"] = {
@@ -1403,8 +5931,7 @@ def test_local_env_must_cover_box_environment_keys_across_boxes(tmp_path):
     path = tmp_path / "config.json"
     path.write_text(json.dumps(raw), encoding="utf-8")
 
-    with pytest.raises(ci.ConfigError, match=r"profile-env-unavailable-locally.*EXAMPLE_DEP_ROOT"):
-        _load_fake_node_config(path)
+    assert _load_fake_node_config(path).fallback == "queue"
 
     raw["local_env"]["EXAMPLE_DEP_ROOT"] = "/local/pm2"
     path.write_text(json.dumps(raw), encoding="utf-8")
@@ -1445,6 +5972,105 @@ def test_node_admission_never_creates_controller_paths(node_env, monkeypatch):
     assert Path(held["run_directory"]).parent == executor.root / "runs"
     assert health_census(config, executor=executor)["boxes"][0]["tokens"]["in_use"] == 1
     assert list_remote_leases(config, executor=executor)[0]["lease_id"] == held["lease_id"]
+
+
+@pytest.mark.usefixtures("no_leftover_remote_ci_job")
+def test_node_scrubs_inherited_credentials_from_workload_and_spec(node_env, tmp_path, monkeypatch):
+    _, _, _, node = node_env
+    setup_failure = wait_state(node, enqueue(node), {"admitted"})
+    broken_bundle_env = _source_bundle_env(setup_failure)
+    original_path = os.environ.get("PATH", "")
+    monkeypatch.setenv("FAKE_SERVICE_TOKEN", "not-a-real-value")
+    monkeypatch.setenv("FAKE_APIKEY", "not-a-real-value")
+    monkeypatch.setenv("FAKE_TOKENIZER_MODE", "kept")
+    monkeypatch.setenv("PATH", original_path)
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "remote-ci-test-author")
+    monkeypatch.setenv("GOALFLIGHT_REMOTE_CI_TEST_PROTOCOL", "kept")
+
+    Path(broken_bundle_env["GOALFLIGHT_REMOTE_CI_SOURCE_BUNDLE"]).write_text(
+        "invalid bundle", encoding="utf-8",
+    )
+    node.call("start", **key(setup_failure), command={
+        "argv": [sys.executable, "-c", "pass"],
+        "env": broken_bundle_env,
+        "timeout": 10,
+    })
+    failed = wait_state(node, setup_failure, {"released"})
+    setup_result = json.dumps(failed["result"], sort_keys=True)
+    assert failed["result"]["status"] == "setup-failed"
+    assert "not-a-real-value" not in setup_result
+
+    held = wait_state(node, enqueue(node), {"admitted"})
+    with monkeypatch.context() as source_environment:
+        source_environment.setenv("PATH", original_path)
+        workload_bundle_env = _source_bundle_env(held)
+    observation = tmp_path / "workload-environment.json"
+    code = (
+        "import json,os,sys; "
+        f"json.dump({{'credential_present':any(name in os.environ for name in "
+        f"('FAKE_SERVICE_TOKEN','FAKE_APIKEY')), "
+        f"'path_present':bool(os.environ.get('PATH')), "
+        f"'explicit_value':os.environ.get('EXPLICIT_CLIENT_TOKEN'), "
+        f"'tokenizer_mode':os.environ.get('FAKE_TOKENIZER_MODE'), "
+        f"'git_author':os.environ.get('GIT_AUTHOR_NAME'), "
+        f"'protocol_value':os.environ.get('GOALFLIGHT_REMOTE_CI_TEST_PROTOCOL')}}, "
+        f"open({str(observation)!r},'w'))"
+    )
+    node.call("start", **key(held), command={
+        "argv": [sys.executable, "-c", code],
+        "env": {**workload_bundle_env, "EXPLICIT_CLIENT_TOKEN": "present"},
+        "timeout": 10,
+    })
+    released = wait_state(node, held, {"released"})
+    assert released["result"]["status"] == "completed"
+    assert json.loads(observation.read_text(encoding="utf-8")) == {
+        "credential_present": False, "path_present": True, "explicit_value": "present",
+        "tokenizer_mode": "kept", "git_author": "remote-ci-test-author",
+        "protocol_value": "kept",
+    }
+    run_dir = Path(held["run_directory"])
+    spec_path = run_dir / "workload-spec.json"
+    spec_text = spec_path.read_text(encoding="utf-8")
+    assert "not-a-real-value" not in spec_text
+    stored_env = json.loads(spec_text)["env"]
+    assert "FAKE_SERVICE_TOKEN" not in stored_env
+    assert "FAKE_APIKEY" not in stored_env
+    assert stored_env["EXPLICIT_CLIENT_TOKEN"] == "present"
+    assert stored_env["GOALFLIGHT_REMOTE_CI_TEST_PROTOCOL"] == "kept"
+    assert stat.S_IMODE(spec_path.stat().st_mode) == 0o600
+
+    git_wrapper_dir = tmp_path / "git-wrapper"
+    git_wrapper_dir.mkdir()
+    git_probe = tmp_path / "git-environment-probe"
+    git_wrapper = git_wrapper_dir / "git"
+    git_wrapper.write_text(
+        "#!/bin/sh\n"
+        "credential_present=false\n"
+        "[ -n \"${FAKE_SERVICE_TOKEN:-}\" ] && credential_present=true\n"
+        "[ -n \"${FAKE_APIKEY:-}\" ] && credential_present=true\n"
+        "author_present=false\n"
+        "[ \"${GIT_AUTHOR_NAME:-}\" = remote-ci-test-author ] && author_present=true\n"
+        f"printf '%s %s\\n' \"$credential_present\" \"$author_present\" >> {str(git_probe)!r}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    git_wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(git_wrapper_dir) + os.pathsep + original_path)
+    probe_env = os.environ.copy()
+    probe_env["PYTHONPATH"] = str(ROOT / "scripts") + os.pathsep + probe_env.get("PYTHONPATH", "")
+    probe = subprocess.run(
+        [sys.executable, "-c",
+         "import os,goalflight_remote_ci_node as n; "
+         "n._scrub_process_environment(); "
+         "assert 'FAKE_SERVICE_TOKEN' not in os.environ; "
+         "assert 'FAKE_APIKEY' not in os.environ; "
+         "assert os.environ.get('GIT_AUTHOR_NAME') == 'remote-ci-test-author'; "
+         "assert os.environ.get('GOALFLIGHT_REMOTE_CI_TEST_PROTOCOL') == 'kept'; "
+         "raise SystemExit(n._run_setup(['git','--version']).returncode)"],
+        env=probe_env, capture_output=True, text=True,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert git_probe.read_text(encoding="utf-8").splitlines() == ["false true"]
 
 
 def test_flock_token_released_by_sigkill_of_node_holder(node_env):
@@ -1547,6 +6173,25 @@ def test_node_saturation_threshold_boundaries(node_env, load1, busy, should_admi
         assert node.call("status", **key(queued))["state"] == "queued"
         node.call("release", **key(queued))
         wait_state(node, queued, {"released"})
+
+
+def test_health_enqueue_and_holder_wait_spawn_no_hotpath_cli(node_env):
+    _config, executor, _runner, node = node_env
+    held = wait_state(node, enqueue(node, "hotpath-holder"), {"admitted"})
+    executor.forbid_hotpath_cli = True
+    try:
+        health = node.call("health")
+        assert health["status"] == "healthy"
+        waiting = enqueue(node, "hotpath-waiter")
+        assert wait_state(node, waiting, {"queued"})["state"] == "queued"
+        time.sleep(0.05)
+        assert node.call("status", **key(waiting))["state"] == "queued"
+    finally:
+        executor.forbid_hotpath_cli = False
+        cancel_admitted(node, held)
+        wait_state(node, held, {"released"})
+    node.call("release", **key(waiting))
+    wait_state(node, waiting, {"released"})
 
 
 def test_client_and_node_saturation_constants_match():
@@ -1711,9 +6356,9 @@ def test_post_enqueue_and_verification_status_use_full_transport_budget(
     assert result["candidate"]["status"] == "green"
     assert enqueue_waits == [pytest.approx(config.admission.max_wait_seconds)]
     assert enqueue_transport_timeouts == [pytest.approx(
-        enqueue_waits[0] + ci.REMOTE_TRANSPORT_ALLOWANCE_SECONDS,
+        enqueue_waits[0],
     )]
-    assert enqueue_transport_timeouts[0] > enqueue_waits[0]
+    assert enqueue_transport_timeouts[0] <= admission_deadline - 100.0
     assert status_transport_timeouts == [
         ci.REMOTE_STATUS_TIMEOUT_SECONDS,
         ci.REMOTE_STATUS_TIMEOUT_SECONDS,
@@ -1808,15 +6453,23 @@ def test_reaper_retains_unknown_owner(node_env, monkeypatch):
 
 @pytest.mark.usefixtures("no_leftover_remote_ci_job")
 @pytest.mark.usefixtures("requires_live_launchd")
-def test_receipt_with_alias_instead_of_measured_hostname_is_red(node_env):
+def test_receipt_with_alias_instead_of_measured_hostname_is_red(node_env, monkeypatch):
     config, executor, _, _ = node_env
+    clock = {"now": 0.0}
+    monkeypatch.setattr(ci, "time", SimpleNamespace(
+        monotonic=lambda: clock["now"],
+        time=lambda: 1_000.0 + clock["now"],
+        sleep=lambda seconds: clock.__setitem__("now", clock["now"] + seconds),
+    ))
     encoded = base64.b64encode((FIXTURES / "receipt-pass.json").read_bytes()).decode()
     config = replace(config, runner=replace(config.runner, command=(
         sys.executable, "-c", "import base64;print(base64.b64decode(" + repr(encoded) + ").decode())")))
-    outcome = RemoteRunner(config, executor=executor).run_arm(pool_spec())
-    # A hostname mismatch is an unverified remote run, so the daemon falls
-    # back locally and never treats the receipt as a remote test verdict.
-    assert outcome.status == "setup-failed"
+    outcome = RemoteRunner(
+        config, executor=executor,
+        sleeper=lambda seconds: clock.__setitem__("now", clock["now"] + seconds),
+    ).run_arm(pool_spec())
+    assert outcome.status == "red"
+    assert "receipt invalid" in outcome.error
     assert "measured node" in outcome.error
 
 
@@ -1860,6 +6513,339 @@ def test_box_choice_uses_headroom_then_spreads_ties(tmp_path, monkeypatch):
     assert runner.choose_box() == "box-b"
 
 
+@pytest.mark.parametrize("fallback", ["local", "queue"])
+def test_box_choice_prefers_free_project_seats_over_lower_load(
+    tmp_path, monkeypatch, fallback,
+):
+    raw = _raw_config(tmp_path, token_pool_size=2)
+    template = dict(raw["boxes"].pop("box-a"))
+    raw["fallback"] = fallback
+    box_inputs = (
+        ("example-gate", "example-measured", 1),
+        ("studio-one", "studio-one-measured", 2),
+        ("studio-two", "studio-two-measured", 2),
+    )
+    for name, hostname, max_seats in box_inputs:
+        box = dict(template)
+        box.update(
+            host=f"{name}.example.invalid",
+            expected_hostname=hostname,
+            managed_run_directory=str(tmp_path / name),
+            max_concurrent_seats=max_seats,
+        )
+        raw["boxes"][name] = box
+    path = tmp_path / "project-seat-placement.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    config = _load_fake_node_config(path)
+    samples = {
+        "example-gate": {"hostname": "example-measured", "load1": 0.1,
+                     "cpu_busy_fraction": 0.1},
+        "studio-one": {"hostname": "studio-one-measured", "load1": 2.0,
+                       "cpu_busy_fraction": 0.34},
+        "studio-two": {"hostname": "studio-two-measured", "load1": 3.0,
+                       "cpu_busy_fraction": 0.66},
+    }
+    leases = {
+        "example-gate": [
+            {"repo": config.repo, "state": "running", "token_index": 0},
+            *({"repo": config.repo, "state": "queued"} for _ in range(6)),
+        ],
+        "studio-one": [],
+        "studio-two": [],
+    }
+
+    def call(node, operation, **kwargs):
+        if operation == "health":
+            return {
+                "status": "healthy",
+                "load": samples[node.box.name],
+                "tokens": {"free": 27},
+            }
+        if operation == "list":
+            assert kwargs["repo"] == config.repo
+            assert kwargs["active_only"] is True
+            return leases[node.box.name]
+        raise AssertionError(f"unexpected remote operation: {operation}")
+
+    monkeypatch.setattr(ci.RemoteNode, "call", call)
+    runner = RemoteRunner(config, executor=lambda *_args, **_kwargs: None)
+
+    assert runner.choose_box() == "studio-one"
+
+
+@pytest.mark.parametrize("fallback", ["local", "queue"])
+def test_box_choice_skips_low_disk_and_rechecks_for_readmission(
+    tmp_path, monkeypatch, fallback,
+):
+    raw = _raw_config(tmp_path, token_pool_size=2)
+    template = dict(raw["boxes"].pop("box-a"))
+    raw["fallback"] = fallback
+    for name, hostname in (("box-a", "measured-a"), ("box-b", "measured-b")):
+        box = dict(template)
+        box.update(
+            host=f"{name}.example.invalid",
+            expected_hostname=hostname,
+            managed_run_directory=str(tmp_path / name),
+        )
+        raw["boxes"][name] = box
+    raw["boxes"]["box-a"]["min_free_gib"] = 55
+    path = tmp_path / "disk-floor-placement.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    config = _load_fake_node_config(path)
+    disk = {"box-a": 54.9, "box-b": 20.0}
+    load = {"box-a": 0.1, "box-b": 2.0}
+
+    def call(node, operation, **_kwargs):
+        if operation == "health":
+            return {
+                "status": "healthy",
+                "free_disk_gib": disk[node.box.name],
+                "load": {
+                    "hostname": node.box.expected_hostname,
+                    "load1": load[node.box.name],
+                    "cpu_busy_fraction": 0.1,
+                },
+                "tokens": {"free": 1},
+            }
+        if operation == "list":
+            return []
+        raise AssertionError(f"unexpected remote operation: {operation}")
+
+    monkeypatch.setattr(ci.RemoteNode, "call", call)
+    runner = RemoteRunner(config, executor=lambda *_args, **_kwargs: None)
+
+    assert runner.choose_box() == "box-b"
+    disk["box-a"] = 55
+    assert runner.choose_box() == "box-a"
+
+
+@pytest.mark.parametrize("fallback", ["local", "queue"])
+def test_box_choice_without_disk_floor_keeps_low_disk_box_eligible(
+    tmp_path, monkeypatch, fallback,
+):
+    raw = _raw_config(tmp_path)
+    raw["fallback"] = fallback
+    path = tmp_path / "default-disk-floor.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    config = _load_fake_node_config(path)
+    assert config.boxes["box-a"].min_free_gib is None
+
+    def call(_node, operation, **_kwargs):
+        if operation == "health":
+            return {
+                "status": "healthy",
+                "free_disk_gib": 0.01,
+                "load": {
+                    "hostname": "measured-node", "load1": 0.1,
+                    "cpu_busy_fraction": 0.1,
+                },
+                "tokens": {"free": 1},
+            }
+        if operation == "list":
+            return []
+        raise AssertionError(f"unexpected remote operation: {operation}")
+
+    monkeypatch.setattr(ci.RemoteNode, "call", call)
+    runner = RemoteRunner(config, executor=lambda *_args, **_kwargs: None)
+
+    assert runner.choose_box() == "box-a"
+
+
+@pytest.mark.parametrize("fallback", ["local", "queue"])
+@pytest.mark.parametrize("with_host", [False, True])
+def test_box_choice_checks_health_through_the_run_pin(
+    tmp_path, monkeypatch, fallback, with_host,
+):
+    raw = _raw_config(tmp_path)
+    raw["boxes"]["box-a"]["remote_exec"] = ["ssh", "{host}", "{script}"]
+    raw["fallback"] = fallback
+    path = tmp_path / "pinned-health.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    config = _load_fake_node_config(path)
+    runner = RemoteRunner(config, executor=lambda *_args, **_kwargs: None)
+    calls = []
+
+    def health(node, operation, **_kwargs):
+        assert operation == "health"
+        calls.append(node.pinned_host)
+        return {
+            "status": "healthy",
+            "peer_address": "192.0.2.44",
+            "load": {"hostname": "measured-node", "load1": 0.0,
+                     "cpu_busy_fraction": 0.0},
+            "tokens": {"free": 1},
+        }
+
+    monkeypatch.setattr(ci.RemoteNode, "call", health)
+
+    placement = runner.choose_box(_with_host=with_host)
+
+    if with_host:
+        assert placement == ci.BoxPlacement("box-a", "measured-node", "192.0.2.44")
+    else:
+        assert placement == "box-a"
+    assert calls == [None, "192.0.2.44"]
+
+
+@pytest.mark.parametrize("fallback", ["local", "queue"])
+def test_box_choice_rejects_unreachable_run_pin_without_host_result(
+    tmp_path, monkeypatch, fallback,
+):
+    raw = _raw_config(tmp_path)
+    raw["boxes"]["box-a"]["remote_exec"] = ["ssh", "{host}", "{script}"]
+    raw["fallback"] = fallback
+    path = tmp_path / "unreachable-pinned-health.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    runner = RemoteRunner(_load_fake_node_config(path), executor=lambda *_args: None)
+
+    def health(node, operation, **_kwargs):
+        assert operation == "health"
+        if node.pinned_host is not None:
+            raise ci.RemoteTransportError("pinned route is unreachable")
+        return {
+            "status": "healthy",
+            "peer_address": "192.0.2.44",
+            "load": {"hostname": "measured-node", "load1": 0.0,
+                     "cpu_busy_fraction": 0.0},
+            "tokens": {"free": 1},
+        }
+
+    monkeypatch.setattr(ci.RemoteNode, "call", health)
+
+    with pytest.raises(ci.HealthProbeUnknown, match="pinned route is unreachable"):
+        runner.choose_box()
+
+
+def test_health_census_checks_health_through_the_run_pin(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    box = replace(config.boxes["box-a"], remote_exec=("ssh", "{host}", "{script}"))
+    node = type("Node", (), {
+        "box": box,
+        "call": lambda self, operation: {"peer_address": "192.0.2.44"},
+        "with_pinned_host": lambda self, address: type("Pinned", (), {
+            "call": lambda _self, operation: (_ for _ in ()).throw(
+                ci.RemoteTransportError("pinned route failed")
+            ),
+        })(),
+    })()
+    monkeypatch.setattr(ci, "RemoteRunner", lambda *_args, **_kwargs: type(
+        "Runner", (), {"nodes": {"box-a": node}},
+    )())
+
+    report = health_census(config)
+
+    assert report["boxes"][0]["status"] == "unknown"
+    assert "pinned route failed" in report["boxes"][0]["error"]
+
+
+def test_box_choice_accepts_node_without_gui_session(tmp_path, monkeypatch):
+    raw = _raw_config(tmp_path)
+    path = tmp_path / "headless-box.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    config = _load_fake_node_config(path)
+    runner = RemoteRunner(config, executor=lambda *args, **kwargs: None)
+    calls = []
+
+    def health(node, operation, **_kwargs):
+        assert operation == "health"
+        calls.append(node.box.name)
+        return {
+            "status": "healthy", "gui_session_exists": None,
+            "load": {"hostname": "measured-node", "load1": 0.0,
+                     "cpu_busy_fraction": 0.0},
+            "tokens": {"free": 1},
+        }
+
+    for node in runner.nodes.values():
+        monkeypatch.setattr(node, "call", lambda operation, _node=node, **kwargs:
+                            health(_node, operation, **kwargs))
+
+    assert runner.choose_box() == "box-a"
+    assert calls == ["box-a"]
+
+
+def test_box_choice_uses_saturation_when_another_box_health_is_unknown(
+    tmp_path, monkeypatch,
+):
+    raw = _raw_config(tmp_path)
+    template = dict(raw["boxes"]["box-a"])
+    for name in ("box-b", "box-c"):
+        box = dict(template)
+        box.update(
+            host=f"{name}.example.invalid",
+            expected_hostname=f"measured-{name}",
+            managed_run_directory=str(tmp_path / name),
+        )
+        raw["boxes"][name] = box
+    path = tmp_path / "mixed-health.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    config = _load_fake_node_config(path)
+    runner = RemoteRunner(config, executor=lambda *_: None)
+
+    def health(node, _operation, **_kwargs):
+        if node.box.name == "box-a":
+            return {"status": "unknown", "reason": "probe-unreachable"}
+        return {
+            "status": "healthy",
+            "load": {
+                "hostname": node.box.expected_hostname,
+                "load1": 100.0,
+                "cpu_busy_fraction": 0.99,
+            },
+            "tokens": {"free": 1},
+        }
+
+    for node in runner.nodes.values():
+        monkeypatch.setattr(node, "call", lambda operation, _node=node, **kwargs:
+                            health(_node, operation, **kwargs))
+
+    with pytest.raises(ci.HealthProbeUnknown, match="box-b: saturated") as raised:
+        runner.choose_box()
+    assert "box-a: health-unknown (probe-unreachable)" in str(raised.value)
+
+
+def test_box_choice_treats_reached_unhealthy_box_as_known_with_unknown_sibling(
+    tmp_path, monkeypatch,
+):
+    raw = _raw_config(tmp_path)
+    second = dict(raw["boxes"]["box-a"])
+    second.update(
+        host="box-b.example.invalid",
+        expected_hostname="measured-b",
+        managed_run_directory=str(tmp_path / "box-b"),
+    )
+    raw["boxes"]["box-b"] = second
+    path = tmp_path / "unknown-and-unhealthy.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    config = _load_fake_node_config(path)
+    runner = RemoteRunner(config, executor=lambda *_: None)
+
+    def health(node, _operation, **_kwargs):
+        if node.box.name == "box-a":
+            return {"status": "unknown", "reason": "probe-unreachable"}
+        return {"status": "unhealthy", "reason": "missing-node-tools"}
+
+    for node in runner.nodes.values():
+        monkeypatch.setattr(node, "call", lambda operation, _node=node, **kwargs:
+                            health(_node, operation, **kwargs))
+
+    with pytest.raises(ci.HealthProbeUnknown, match="box-b: unhealthy") as raised:
+        runner.choose_box()
+    assert "box-a: health-unknown (probe-unreachable)" in str(raised.value)
+
+
+def test_box_choice_does_not_treat_missing_gui_domain_as_unknown(node_env, monkeypatch):
+    _config_value, _executor, runner, node = node_env
+    monkeypatch.setattr(node, "call", lambda *_args, **_kwargs: {
+        "status": "healthy", "gui_session_exists": None,
+        "load": {"hostname": "measured-node", "load1": 0.0,
+                 "cpu_busy_fraction": 0.0},
+        "tokens": {"free": 1},
+    })
+
+    assert runner.choose_box() == "box-a"
+
+
 @pytest.mark.usefixtures("no_leftover_remote_ci_job")
 @pytest.mark.usefixtures("requires_live_launchd")
 def test_lost_launch_response_requires_local_fallback_and_cancels_best_effort(node_env):
@@ -1867,9 +6853,16 @@ def test_lost_launch_response_requires_local_fallback_and_cancels_best_effort(no
     config, executor, _, node = node_env
     config = replace(config, runner=replace(config.runner,
         command=(sys.executable, "-c", "import time;time.sleep(.3)")))
-    def losing_executor(argv, env, timeout, input_data=None):
-        result = executor(argv, env, timeout, input_data=input_data)
-        if input_data is None and executor.calls and executor.calls[-1] == "start":
+    def losing_executor(argv, env, timeout, input_data=None, input_stream=None):
+        result = executor(
+            argv, env, timeout, input_data=input_data, input_stream=input_stream
+        )
+        if (
+            input_data is None
+            and input_stream is None
+            and executor.calls
+            and executor.calls[-1] == "start"
+        ):
             return CommandResult(2, stderr="lost response")
         return result
     runner = RemoteRunner(config, executor=losing_executor)
@@ -1907,6 +6900,163 @@ def test_release_on_admitted_lease_withdraws_before_start(node_env):
     assert (Path(held["run_directory"]) / "release.json").exists()
     assert not (Path(held["run_directory"]) / "command.json").exists()
     assert wait_state(node, held, {"released"})["state"] == "released"
+
+
+def test_cordon_refuses_new_admission_without_withdrawing_existing_lease(node_env):
+    _config_value, _executor, _runner, node = node_env
+    admitted = wait_state(node, enqueue(node, "before-cordon"), {"admitted"})
+
+    cordon = node.call(
+        "cordon", reason="maintenance", by="test-owner",
+        expected_hostname=node.box.expected_hostname,
+    )
+    assert cordon["status"] == "cordoned"
+    refused = enqueue(node, "after-cordon")
+    assert refused["result"]["status"] == "capacity-refused"
+    assert refused["result"]["reason"] == "cordoned"
+
+    still_admitted = node.call("status", **key(admitted))
+    assert still_admitted["state"] == "admitted"
+    assert still_admitted.get("result") is None
+
+
+def test_admitted_work_finishes_with_cordon_marker(tmp_path, monkeypatch):
+    """A completed workload can release its seat while the box stays cordoned."""
+    import builtins
+    import goalflight_remote_ci_node as node
+
+    node, managed, run, _remote = _launch_failed_empty_run(tmp_path, monkeypatch)
+    marker_file = tmp_path / "home" / ".goal-flight" / "remote-ci-cordon.json"
+    monkeypatch.setattr(
+        builtins, "_GOALFLIGHT_REMOTE_CI_CORDON_FILE", str(marker_file), raising=False,
+    )
+    node._write_cordon_marker({
+        "schema": "goalflight.remote-ci.cordon.v1",
+        "reason": "maintenance", "by": "test-owner", "at": "2026-11-11T00:00:00Z",
+    })
+
+    completed = subprocess.run(
+        [sys.executable, "-c", "print('finished')"],
+        capture_output=True, text=True, check=False, timeout=5,
+    )
+    assert completed.returncode == 0
+    (run / "stdout").write_text(completed.stdout, encoding="utf-8")
+    (run / "stderr").write_text(completed.stderr, encoding="utf-8")
+    result = {
+        "returncode": completed.returncode, "timed_out": False,
+        "status": "completed", "command_started": True,
+    }
+    state = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    state.update(
+        state="running", release_reason="completed", pending_result=result,
+        command_started=True, launch_submitted=False, launch_label="",
+        workload_pid=None, token_index=0,
+    )
+    state.pop("holder_coalition_id", None)
+    state.pop("holder_coalition_boot_session", None)
+    state.pop("identity_status", None)
+    (run / "command-started").touch()
+    (run / "result.json").unlink()
+    (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(node, "cwd_snapshot", lambda: [])
+
+    node._release_holder(managed / "admission", run, state, token=None)
+
+    final_lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    final_result = json.loads((run / "result.json").read_text(encoding="utf-8"))
+    assert final_lease["state"] == "released"
+    assert final_result["status"] == "completed"
+    assert final_result["returncode"] == 0
+    assert marker_file.is_file()
+    assert json.loads(marker_file.read_text(encoding="utf-8"))["reason"] == "maintenance"
+
+
+def test_cordon_status_includes_work_from_multiple_projects(node_env):
+    config, executor, _runner, node = node_env
+    other_project = replace(config, repo="pm2")
+    other_node = RemoteRunner(other_project, executor=executor).nodes["box-a"]
+    managed = node.box.managed_run_directory
+    rows = []
+    for lease_id, repo, state in (
+        ("goal-flight-run", "goal-flight", "running"),
+        ("pm2-run", "pm2", "draining"),
+    ):
+        run = managed / "runs" / lease_id
+        run.mkdir(parents=True)
+        row = {
+            "lease_id": lease_id, "lease_token": lease_id,
+            "box": "box-a", "managed_run_directory": str(managed),
+            "run_directory": str(run), "request_id": lease_id,
+            "arm": "candidate", "repo": repo, "state": state,
+        }
+        (run / "lease.json").write_text(json.dumps(row), encoding="utf-8")
+        rows.append(row)
+
+    node.call(
+        "cordon", reason="maintenance", by="test-owner",
+        expected_hostname=node.box.expected_hostname,
+    )
+    status = other_node.call("cordon-status")
+
+    assert status["status"] == "cordoned"
+    assert status["reason"] == "maintenance"
+    assert status["empty"] is False
+    assert status["in_flight_count"] == 2
+    assert {row["repo"] for row in status["in_flight"]} == {"goal-flight", "pm2"}
+
+
+def test_cordon_marker_survives_restart_and_uncordon_restores_admission(node_env):
+    config, executor, _runner, node = node_env
+    node.call(
+        "cordon", reason="maintenance", by="test-owner",
+        expected_hostname=node.box.expected_hostname,
+    )
+    restarted_node = RemoteRunner(config, executor=executor).nodes["box-a"]
+
+    assert executor.cordon_file.is_file()
+    cordoned_health = restarted_node.call("health")
+    assert cordoned_health["cordoned"] is True
+    assert cordoned_health["status"] == "unknown"
+    assert cordoned_health["reason"] == "cordoned"
+    assert health_census(config, executor=executor)["boxes"][0]["status"] == "cordoned"
+    assert restarted_node.call("cordon-status")["reason"] == "maintenance"
+
+    restored = ci.uncordon_box(config, "box-a", executor=executor)
+    assert restored["status"] == "uncordoned"
+    assert not executor.cordon_file.exists()
+    admitted = wait_state(restarted_node, enqueue(restarted_node, "after-uncordon"),
+                          {"admitted"})
+    assert admitted["state"] == "admitted"
+    restarted_node.call("release", **key(admitted))
+    assert wait_state(restarted_node, admitted, {"released"})["state"] == "released"
+
+
+def test_cordon_cli_refuses_hostname_mismatch(node_env):
+    config, executor, _runner, _node = node_env
+    executor.hostname = "wrong-studio"
+
+    with pytest.raises(ci.RemoteCIError, match="hostname mismatch"):
+        ci.cordon_box(config, "box-a", "maintenance", executor=executor)
+
+    assert not executor.cordon_file.exists()
+    assert "cordon" not in executor.calls
+
+
+def test_cordon_and_uncordon_do_not_wait_for_a_project_drain(node_env, monkeypatch):
+    config, executor, _runner, _node = node_env
+    other_project = replace(config, repo="pm2")
+    monkeypatch.setattr(ci, "DRAIN_CLIENT_WAIT_TIMEOUT_SECONDS", 0.05)
+
+    with ci._drain_file_lock(
+        config, exclusive=True, deadline=time.monotonic() + 1,
+    ):
+        cordoned = ci.cordon_box(
+            other_project, "box-a", "maintenance", executor=executor,
+        )
+        restored = ci.uncordon_box(other_project, "box-a", executor=executor)
+
+    assert cordoned["status"] == "cordoned"
+    assert restored["status"] == "uncordoned"
 
 
 @pytest.mark.usefixtures("no_leftover_remote_ci_job")
@@ -2060,13 +7210,23 @@ def test_runner_routes_command_override_by_id_and_receipt(node_env, monkeypatch)
 
 
 @pytest.mark.usefixtures("no_leftover_remote_ci_job")
-@pytest.mark.usefixtures("requires_live_launchd")
-def test_timeout_cancels_node_group_and_frees_token(node_env):
+def test_timeout_cancels_node_group_and_frees_token(node_env, tmp_path, monkeypatch):
     config, executor, runner, node = node_env
+    monkeypatch.setattr(ci, "_command_queue_wait_seconds", lambda *_args: 3.0)
+    pidfile = tmp_path / "timeout-setsid.pid"
+    command = (
+        "import subprocess, time\n"
+        "child = subprocess.Popen(['/bin/sleep', '20'], start_new_session=True,"
+        " cwd='/', close_fds=True)\n"
+        f"open({str(pidfile)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(20)\n"
+    )
     config = replace(config, runner=replace(config.runner, timeout_seconds=.2,
-        command=(sys.executable, "-c", "import time;time.sleep(20)")))
+        command=(sys.executable, "-c", command)))
     result = RemoteRunner(config, executor=executor).run_arm(pool_spec())
     assert result.timed_out and result.cancelled
+    child = _child_pid(pidfile)
+    _wait_dead(child, node, result.lease)
     deadline = time.monotonic() + 5
     while node.call("health")["tokens"]["in_use"] and time.monotonic() < deadline:
         time.sleep(.01)
@@ -2077,9 +7237,17 @@ def test_cap_policy_mismatch_fails_closed(node_env):
     config, executor, _, node = node_env
     node.call("health")
     box = replace(config.boxes["box-a"], token_pool_size=2)
-    other = RemoteRunner(replace(config, boxes={"box-a": box}), executor=executor).nodes["box-a"]
-    with pytest.raises(ci.RemoteCIError, match="policy differs"):
+    other_runner = RemoteRunner(replace(config, boxes={"box-a": box}), executor=executor)
+    other = other_runner.nodes["box-a"]
+    with pytest.raises(ci.RemoteCIError, match="policy differs") as raised:
         enqueue(other)
+    message = str(raised.value)
+    assert "p_cores" in message and "token_pool_size" in message
+    assert "box policy={'p_cores': 20, 'token_pool_size': 1}" in message
+    assert "request={'p_cores': 20, 'token_pool_size': 2}" in message
+    assert str(config.path) in message and "box-a" in message
+    assert "max_concurrent_seats is the per-project limit" in message
+    assert node.call("health")["tokens"]["in_use"] == 0
 
 
 def test_corrected_cap_can_list_and_reap(node_env, monkeypatch):
@@ -2133,6 +7301,7 @@ def test_matched_pair_pins_both_arms_to_one_box(tmp_path):
         def choose_box(self, requested=None, *, excluding=(), deadline=None):
             assert not excluding
             assert deadline is not None
+            assert "box" not in json.loads(queued.read_text(encoding="utf-8"))
             return "box-a"
 
         def run_arm(self, arm, *, admission_deadline=None):
@@ -2148,7 +7317,336 @@ def test_matched_pair_pins_both_arms_to_one_box(tmp_path):
     }, runner)
     assert result["status"] == "GREEN"
     assert runner.boxes == ["box-a", "box-a"]
-    assert json.loads(queued.read_text())["box"] == "box-a"
+    assert "box" not in json.loads(queued.read_text())
+
+
+def _pair_placement_fixture(tmp_path, monkeypatch, health_for, outcomes=None, on_enqueue=None):
+    raw = _raw_config(tmp_path)
+    second = dict(raw["boxes"]["box-a"])
+    second.update(
+        host="worker-b.example.invalid", expected_hostname="measured-b",
+        managed_run_directory=str(tmp_path / "node-b"),
+    )
+    raw["boxes"]["box-b"] = second
+    path = tmp_path / "two-boxes.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    config = replace(_load_fake_node_config(path), admission_mode="blocking")
+    config.queue_dir.mkdir(parents=True, exist_ok=True)
+    runner = RemoteRunner(config, executor=lambda *_args, **_kwargs: None)
+    calls = []
+    health_counts = {name: 0 for name in runner.nodes}
+    enqueue_counts = {name: 0 for name in runner.nodes}
+
+    def make_record(name, arm):
+        number = enqueue_counts[name]
+        node = runner.nodes[name]
+        return {
+            "run_directory": str(tmp_path / f"run-{name}-{arm}-{number}"),
+            "lease_token": f"token-{name}-{arm}-{number}",
+            "lease_id": f"lease-{name}-{arm}-{number}",
+            "measured_hostname": node.box.expected_hostname,
+            "destination_address": "192.0.2.10" if name == "box-a" else "192.0.2.11",
+            "owner_identity": "owner", "state": "admitted",
+            "sample": {"hostname": node.box.expected_hostname, "self_cap": 4},
+            "slot": str(tmp_path / f"slot-{name}-{arm}-{number}"),
+            "checkout_dir": str(tmp_path / f"slot-{name}-{arm}-{number}"),
+            "token_index": "0",
+        }
+
+    for name, node in runner.nodes.items():
+        def call(operation, _name=name, _node=node, **kwargs):
+            calls.append((_name, operation, kwargs))
+            if operation == "health":
+                health_counts[_name] += 1
+                return health_for(_name, health_counts[_name], _node)
+            if operation == "list":
+                assert kwargs["repo"] == config.repo
+                assert kwargs["active_only"] is True
+                return []
+            if operation == "enqueue":
+                enqueue_counts[_name] += 1
+                if on_enqueue is not None:
+                    on_enqueue(_name, kwargs)
+                return make_record(_name, kwargs["arm"])
+            if operation == "start":
+                return {"status": "started"}
+            raise AssertionError(f"unexpected node operation: {operation}")
+        monkeypatch.setattr(node, "call", call)
+
+    receipt = parse_receipt(FIXTURES / "receipt-pass.json")
+    outcome_calls = [0]
+
+    def watch(spec, *_args):
+        outcome_calls[0] += 1
+        outcome = outcomes(spec, outcome_calls[0]) if outcomes else ("green", receipt)
+        status, arm_receipt = outcome
+        return ArmOutcome(spec.arm, status, 0 if status == "green" else 1, arm_receipt)
+
+    monkeypatch.setattr(runner, "_watch", watch)
+    return config, runner, calls, health_counts, enqueue_counts
+
+
+def _placement_health(name, _count, node, *, saturated=()):
+    if name in saturated:
+        load, busy = 100.0, 0.99
+    else:
+        load, busy = (0.1, 0.1) if name == "box-a" else (10.0, 0.8)
+    return {
+        "status": "healthy",
+        "load": {"hostname": node.box.expected_hostname,
+                 "load1": load, "cpu_busy_fraction": busy},
+        "tokens": {"free": 1},
+        "peer_address": "192.0.2.10" if name == "box-a" else "192.0.2.11",
+    }
+
+
+@pytest.mark.parametrize("fallback", ["local", "queue"])
+def test_blocking_unhealthy_studio_matches_saturated_wait_timeout(
+    tmp_path, monkeypatch, fallback,
+):
+    outcomes = {}
+    messages = {}
+    sleep_sequences = {}
+    deadline = 2.5
+    expected_sleep_sequence = None
+
+    for condition in ("unhealthy", "saturated"):
+        case_dir = tmp_path / condition
+        case_dir.mkdir()
+
+        def health(name, count, node, *, _condition=condition):
+            if name == "box-a" and _condition == "unhealthy":
+                return {"status": "unhealthy", "reason": "probe-failed"}
+            return _placement_health(
+                name, count, node,
+                saturated=("box-a",) if _condition == "saturated" else (),
+            )
+
+        config, runner, _calls, _counts, _enqueues = _pair_placement_fixture(
+            case_dir, monkeypatch, health,
+        )
+        runner.config = replace(config, fallback=fallback)
+        if expected_sleep_sequence is None:
+            remaining = deadline
+            retry_delay = max(0.005, config.poll_seconds)
+            expected = []
+            while remaining > 0:
+                delay = min(retry_delay, remaining)
+                expected.append(delay)
+                remaining -= delay
+                retry_delay = min(retry_delay * 2, 1.0)
+            expected_sleep_sequence = tuple(expected)
+            assert 1.0 in expected_sleep_sequence
+
+        now = [0.0]
+        sleeps = []
+
+        def sleeper(delay):
+            sleeps.append(delay)
+            now[0] += delay
+
+        monkeypatch.setattr(ci, "time", SimpleNamespace(
+            monotonic=lambda: now[0],
+            sleep=lambda delay: now.__setitem__(0, now[0] + delay),
+            time=time.time,
+        ))
+        runner.sleeper = sleeper
+        request_id = f"{condition}-until-deadline"
+
+        with pytest.raises(
+            ci.NoCapacityAvailable, match="timed out waiting for Studio capacity",
+        ) as raised:
+            ci._run_arm_with_placement_retries(
+                {"request_id": request_id, "box_set": ["box-a"]},
+                runner, spec(request_id), deadline=deadline,
+            )
+
+        message = str(raised.value)
+        messages[condition] = message
+        sleep_sequences[condition] = tuple(sleeps)
+        outcomes[condition] = (
+            type(raised.value), now[0], message.split(";", 1)[0],
+        )
+
+    assert outcomes["unhealthy"] == outcomes["saturated"]
+    assert outcomes["unhealthy"][1] == pytest.approx(deadline)
+    assert "box-a: unhealthy (probe-failed)" in messages["unhealthy"]
+    assert "box-a: saturated" in messages["saturated"]
+    assert sleep_sequences["unhealthy"] == sleep_sequences["saturated"]
+    assert sleep_sequences["unhealthy"] == pytest.approx(expected_sleep_sequence)
+
+
+@pytest.mark.parametrize("fallback", ["local", "queue"])
+def test_health_probe_unknown_formats_denied_box_name_exactly(
+    tmp_path, monkeypatch, fallback,
+):
+    names = ("s-1", "node-s-1")
+    raw = _raw_config(tmp_path)
+    template = raw["boxes"].pop("box-a")
+    raw["boxes"] = {}
+    for name in names:
+        box = dict(template)
+        box.update(
+            host=f"{name}.example.invalid",
+            expected_hostname=f"measured-{name}",
+            managed_run_directory=str(tmp_path / f"managed-{name}"),
+        )
+        raw["boxes"][name] = box
+    raw["deny_boxes"] = ["s-1"]
+    raw["fallback"] = fallback
+    path = tmp_path / "unknown-exact-box-reasons.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    config = replace(_load_fake_node_config(path), admission_mode="blocking")
+    runner = RemoteRunner(config, executor=lambda *_args, **_kwargs: None)
+
+    def timeout(operation, **_kwargs):
+        assert operation == "health"
+        raise ci.RemoteTransportTimeoutError(
+            "simulated health timeout; s-1: appears in required-path diagnostic"
+        )
+
+    monkeypatch.setattr(runner.nodes["node-s-1"], "call", timeout)
+
+    with pytest.raises(ci.HealthProbeUnknown) as raised:
+        runner.choose_box(box_set=names)
+
+    message = str(raised.value)
+    assert message.count("s-1: denied") == 1
+    assert message.count(
+        "node-s-1: timeout (simulated health timeout; "
+        "s-1: appears in required-path diagnostic)"
+    ) == 1
+    assert raised.value.denied_box_names == frozenset({"s-1"})
+
+
+def _pair_placement_request(config, request_id, path, *, box=None, recheck=0):
+    request = {
+        "schema": ci.REQUEST_SCHEMA, "request_id": request_id,
+        "project_id": config.repo, "kind": "gate",
+        "tip_sha": "a" * 40, "candidate_sha": "b" * 40,
+        "test_files": ["tests/test_one.py"],
+        "selection": ["tests/test_one.py", "-q"], "recheck": recheck,
+    }
+    if box is not None:
+        request["box"] = box
+    path.write_text(json.dumps(request), encoding="utf-8")
+    request["_spool_path"] = path
+    return request
+
+
+def test_pair_replaces_uncommitted_box_refused_at_base_start(tmp_path, monkeypatch):
+    def health(name, count, node):
+        return _placement_health(name, count, node,
+                                 saturated=("box-a",) if name == "box-a" and count == 2 else ())
+
+    config, runner, calls, _counts, _enqueues = _pair_placement_fixture(
+        tmp_path, monkeypatch, health,
+    )
+    path = config.queue_dir / "pair-before-first-enqueue.json"
+    request = _pair_placement_request(config, "pair-before-first-enqueue", path)
+    result = ci.run_matched_pair(request, runner)
+    assert result["status"] == "GREEN"
+    assert [(name, kwargs["arm"]) for name, operation, kwargs in calls
+            if operation == "enqueue"] == [
+                ("box-b", "base"), ("box-b", "candidate"),
+            ]
+
+
+def test_pair_persists_box_at_first_enqueue(tmp_path, monkeypatch):
+    path = tmp_path / "queue" / "pair-commit-point.json"
+    first_enqueue = [False]
+
+    def on_enqueue(name, _kwargs):
+        assert json.loads(path.read_text(encoding="utf-8"))["box"] == name
+        first_enqueue[0] = True
+
+    config, runner, calls, _counts, _enqueues = _pair_placement_fixture(
+        tmp_path, monkeypatch,
+        lambda name, count, node: _placement_health(name, count, node),
+        on_enqueue=on_enqueue,
+    )
+    original_choose_box = runner.choose_box
+
+    def choose_box(*args, **kwargs):
+        if not first_enqueue[0]:
+            assert "box" not in json.loads(path.read_text(encoding="utf-8"))
+        return original_choose_box(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "choose_box", choose_box)
+    request = _pair_placement_request(config, "pair-commit-point", path)
+    result = ci.run_matched_pair(request, runner)
+    assert result["status"] == "GREEN"
+    assert [name for name, operation, _kwargs in calls if operation == "enqueue"] == [
+        "box-a", "box-a",
+    ]
+
+
+def test_queued_box_refused_at_start_is_not_replaced(tmp_path, monkeypatch):
+    def health(name, count, node):
+        return _placement_health(name, count, node, saturated=("box-a",))
+
+    config, runner, calls, _counts, enqueues = _pair_placement_fixture(
+        tmp_path, monkeypatch, health,
+    )
+    now = [0.0]
+    sleeps = []
+
+    def sleeper(delay):
+        sleeps.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(ci, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    runner.sleeper = sleeper
+    path = config.queue_dir / "pair-persisted-box.json"
+    request = _pair_placement_request(config, "pair-persisted-box", path, box="box-a")
+    request["_admission_deadline"] = 0.1
+    with pytest.raises(ci.NoCapacityAvailable, match="timed out waiting for Studio capacity"):
+        ci.run_matched_pair(request, runner)
+    assert enqueues == {"box-a": 0, "box-b": 0}
+    assert now[0] == pytest.approx(0.1)
+    assert sleeps and len(calls) > 2
+    assert all(name == "box-a" and operation in {"health", "list"}
+               for name, operation, _kwargs in calls)
+
+
+def test_explicit_client_box_remains_pinned(tmp_path, monkeypatch):
+    config, runner, calls, _counts, _enqueues = _pair_placement_fixture(
+        tmp_path, monkeypatch,
+        lambda name, count, node: _placement_health(name, count, node),
+    )
+    path = config.queue_dir / "pair-explicit-box.json"
+    request = _pair_placement_request(config, "pair-explicit-box", path, box="box-b")
+    result = ci.run_matched_pair(request, runner)
+    assert result["status"] == "GREEN"
+    assert [(name, kwargs["arm"]) for name, operation, kwargs in calls
+            if operation == "enqueue"] == [
+                ("box-b", "base"), ("box-b", "candidate"),
+            ]
+
+
+def test_pair_rechecks_keep_the_committed_box(tmp_path, monkeypatch):
+    red = parse_receipt({
+        "hostname": "ci-worker.example.invalid", "status": "fail", "returncode": 1,
+        "passed": 0, "failed": 1, "errors": 0,
+        "failing_node_ids": ["tests/test_one.py::test_failure"],
+        "collection_import_errors": [], "first_error_lines": [],
+    })
+
+    def outcomes(spec, number):
+        return ("red", red) if number == 2 and spec.arm == "candidate" else (
+            "green", parse_receipt(FIXTURES / "receipt-pass.json"),
+        )
+
+    config, runner, calls, _counts, _enqueues = _pair_placement_fixture(
+        tmp_path, monkeypatch,
+        lambda name, count, node: _placement_health(name, count, node), outcomes,
+    )
+    path = config.queue_dir / "pair-rechecks.json"
+    request = _pair_placement_request(config, "pair-rechecks", path, recheck=1)
+    ci.run_matched_pair(request, runner)
+    enqueued_boxes = [name for name, operation, _kwargs in calls if operation == "enqueue"]
+    assert len(enqueued_boxes) == 4
+    assert set(enqueued_boxes) == {"box-a"}
 
 
 def test_queue_order_is_stable(tmp_path):
@@ -2157,6 +7655,24 @@ def test_queue_order_is_stable(tmp_path):
     for name in ("request-002", "request-001"):
         (config.queue_dir / f"{name}.json").write_text("{}")
     assert [p.stem for p in GateDaemon(config).pending_paths()] == ["request-001", "request-002"]
+
+
+def test_daemon_never_processes_future_marker_as_a_request(tmp_path):
+    config = _config(tmp_path)
+    config.queue_dir.mkdir(parents=True)
+    request_path = config.queue_dir / "queued.json"
+    marker_path = ci._daemon_future_marker_path(config, request_path)
+    marker_path.write_text(json.dumps({
+        "pid": os.getpid(), "start_token": "live-daemon",
+    }), encoding="utf-8")
+    daemon = GateDaemon(config)
+    processed = []
+    daemon._process_request = lambda path: processed.append(path)
+
+    assert daemon.pending_paths() == []
+    assert daemon.poll_once() is None
+    assert processed == []
+    assert marker_path.is_file()
 
 
 def _green_config(config):
@@ -2184,9 +7700,16 @@ def test_dropped_enqueue_response_does_not_stick_the_token(node_env):
     config, executor, _, node = node_env
     config = _green_config(config)
 
-    def transport(argv, env, timeout, input_data=None):
-        result = executor(argv, env, timeout, input_data=input_data)
-        if input_data is None and executor.calls and executor.calls[-1] == "enqueue":
+    def transport(argv, env, timeout, input_data=None, input_stream=None):
+        result = executor(
+            argv, env, timeout, input_data=input_data, input_stream=input_stream
+        )
+        if (
+            input_data is None
+            and input_stream is None
+            and executor.calls
+            and executor.calls[-1] == "enqueue"
+        ):
             return CommandResult(255, stdout=result.stdout, stderr="connection reset by peer")
         return result
 
@@ -2227,13 +7750,17 @@ def test_next_arm_recovers_a_forgotten_token(node_env):
     node.call("health")  # Exercise lost calls after the first install handshake.
     drop = {"on": True}
 
-    def transport(argv, env, timeout, input_data=None):
-        if input_data is not None:
-            return executor(argv, env, timeout, input_data=input_data)
+    def transport(argv, env, timeout, input_data=None, input_stream=None):
+        if input_data is not None or input_stream is not None:
+            return executor(
+                argv, env, timeout, input_data=input_data, input_stream=input_stream
+            )
         payload = json.loads(base64.b64decode(shlex.split(argv[2])[3]))
         if drop["on"] and payload["operation"] in {"status", "release", "cancel"}:
             return CommandResult(255, stderr="no route to host")
-        result = executor(argv, env, timeout, input_data=input_data)
+        result = executor(
+            argv, env, timeout, input_data=input_data, input_stream=input_stream
+        )
         if drop["on"] and payload["operation"] == "enqueue":
             wait_state(node, json.loads(result.stdout)["result"], {"admitted"})
         return result
@@ -2337,6 +7864,7 @@ def test_sigkill_of_holder_keeps_the_token_while_the_workload_runs(node_env, tmp
 @pytest.mark.usefixtures("requires_live_launchd")
 def test_admission_poll_does_not_park_for_the_queue_wait(tmp_path, non_tmp_managed_base):
     raw = _raw_config(tmp_path, token_pool_size=1)
+    raw["fallback"] = "local"
     raw["boxes"]["box-a"]["managed_run_directory"] = str(non_tmp_managed_base / "fake-node")
     raw["admission"]["queue_wait_seconds"] = 30
     raw["daemon"]["poll_seconds"] = 0.05
@@ -2538,8 +8066,12 @@ def test_released_run_bodies_are_pruned(node_env):
     assert not any(row.get("class") == "ELIGIBLE" and row["path"] == finished["run_directory"]
                    for row in dry)
     assert Path(finished["run_directory"]).exists()
-    # The retention floor is measured from terminal completion (59ae8ea9),
-    # so age the result row only after verifying a fresh completion is kept.
+    # The per-run lease marker is the durable finish source, so age both it
+    # and the bounded index row only after verifying fresh completion is kept.
+    lease_path = Path(finished["run_directory"]) / "lease.json"
+    lease = json.loads(lease_path.read_text(encoding="utf-8"))
+    lease["released_at"] = 0
+    lease_path.write_text(json.dumps(lease), encoding="utf-8")
     result_index = executor.root / "results" / "index.jsonl"
     aged_rows = []
     for raw in result_index.read_text(encoding="utf-8").splitlines():
@@ -2632,6 +8164,16 @@ def test_cancel_kills_background_grandchildren_before_releasing_the_token(node_e
           "procs = [subprocess.Popen(['sleep', '30']) for _ in range(2)]\n"
           "out.write_text('\\n'.join(str(p.pid) for p in procs))\n"
           "time.sleep(30)\n")
+    running = wait_state(node, held, {"running"})
+    deadline = time.monotonic() + 60
+    while not running.get("process_group_id") and time.monotonic() < deadline:
+        time.sleep(0.05)
+        running = node.call("status", **key(held))
+    if not running.get("process_group_id"):
+        raise AssertionError(
+            "process group was not recorded\n" + _diagnose_launch(node, held))
+    group_id = running["process_group_id"]
+    assert group_id == int(running["workload_pid"])
     deadline = time.monotonic() + 60
     pids = []
     while time.monotonic() < deadline:
@@ -2645,6 +8187,7 @@ def test_cancel_kills_background_grandchildren_before_releasing_the_token(node_e
             "workload pids were not written\n" + _diagnose_launch(node, held))
     for pid in pids:
         os.kill(pid, 0)
+        assert os.getpgid(pid) == group_id
     assert _cancel(node, held)["status"] == "cancelled"
     for pid in pids:
         _wait_dead(pid, node, held)
@@ -2652,7 +8195,6 @@ def test_cancel_kills_background_grandchildren_before_releasing_the_token(node_e
 
 
 @pytest.mark.usefixtures("no_leftover_remote_ci_job")
-@pytest.mark.usefixtures("requires_live_launchd")
 def test_cancel_kills_a_setsid_descendant_before_releasing_the_token(node_env, tmp_path):
     _, _, _, node = node_env
     held = wait_state(node, enqueue(node), {"admitted"})
@@ -2662,6 +8204,7 @@ def test_cancel_kills_a_setsid_descendant_before_releasing_the_token(node_env, t
           "pid = os.fork()\n"
           "if pid == 0:\n"
           "    os.setsid()\n"
+          "    os.chdir('/')\n"
           f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
           "    time.sleep(60)\n"
           "    os._exit(0)\n"
@@ -2703,7 +8246,6 @@ def _wait_dead(pid, node=None, record=None):
 
 
 @pytest.mark.usefixtures("no_leftover_remote_ci_job")
-@pytest.mark.usefixtures("requires_live_launchd")
 def test_cancel_kills_a_child_that_setsid_chdirs_and_closes_fds(node_env, tmp_path):
     _, _, _, node = node_env
     held = wait_state(node, enqueue(node), {"admitted"})
@@ -2722,7 +8264,6 @@ def test_cancel_kills_a_child_that_setsid_chdirs_and_closes_fds(node_env, tmp_pa
 
 
 @pytest.mark.usefixtures("no_leftover_remote_ci_job")
-@pytest.mark.usefixtures("requires_live_launchd")
 def test_reap_holds_capacity_until_the_escaped_child_is_dead(node_env, tmp_path):
     _, _, runner, node = node_env
     held = wait_state(node, enqueue(node), {"admitted"})
@@ -2877,22 +8418,19 @@ def test_stale_clear_does_not_signal_the_slots_current_occupant(tmp_path, non_tm
 
 @pytest.mark.usefixtures("no_leftover_remote_ci_job")
 @pytest.mark.usefixtures("requires_live_launchd")
-def test_seat_is_recloned_from_base_between_runs(node_env):
+def test_seat_persists_and_cleans_outputs_between_runs(node_env):
     _, executor, _, node = node_env
     held = wait_state(node, enqueue(node, "init"), {"admitted"})
     start(node, held,
-          "import pathlib, subprocess\n"
-          "subprocess.check_call(['git', 'init'])\n"
-          "pathlib.Path('README').write_text('x')\n"
-          "pathlib.Path('run-residue').write_text('dirty')\n"
-          "subprocess.check_call(['git', 'add', 'README'])\n"
-          "subprocess.check_call(['git', '-c', 'user.email=t@example.com',"
-          " '-c', 'user.name=t', 'commit', '-m', 'init'])\n")
+          "import pathlib\n"
+          "pathlib.Path('README').write_text('run one changed it')\n"
+          "pathlib.Path('run-residue').write_text('dirty')\n")
     released = wait_state(node, held, {"released"})
     slot = Path(released["slot"])
     assert (slot / ".git").is_dir()
     assert not (slot / "SLOT.json").exists()
     assert not (slot / "slot.lock").exists()
+    git_dir_inode = (slot / ".git").stat().st_ino
     again = wait_state(node, enqueue(node, "reuse"), {"admitted"})
     start(node, again,
           "import pathlib, sys\n"
@@ -2901,7 +8439,8 @@ def test_seat_is_recloned_from_base_between_runs(node_env):
           "pathlib.Path('README').read_text() == 'source snapshot\\n') else 3)\n")
     done = wait_state(node, again, {"released"})
     assert done["result"]["returncode"] == 0
-    assert (Path(again["slot"]) / ".git").is_dir()
+    assert Path(again["slot"]) == slot
+    assert (slot / ".git").stat().st_ino != git_dir_inode
 
 
 def test_result_index_is_fsynced_before_a_body_can_be_collected(tmp_path, monkeypatch):
@@ -2991,13 +8530,13 @@ def test_controller_repo_reaches_the_slot_and_the_result(tmp_path, non_tmp_manag
         wait_state(runner.nodes["box-a"], outcome.lease, {"released"})
         line = json.loads((root / "results" / "index.jsonl").read_text(encoding="utf-8").splitlines()[-1])
         assert line["repo"] == "goal-flight"
-        kiln = replace(config, repo="kiln")
+        sample_repo = replace(config, repo="sample-repo")
         executor.before = None
-        kiln_runner = RemoteRunner(kiln, executor=executor)
-        second = kiln_runner.run_arm(pool_spec("request-2"))
-        assert second.lease["slot"].endswith("/repos/kiln/seats/s-01")
-        wait_state(kiln_runner.nodes["box-a"], second.lease, {"released"})
-        assert '"repo": "kiln"' in (root / "results" / "index.jsonl").read_text(encoding="utf-8")
+        sample_repo_runner = RemoteRunner(sample_repo, executor=executor)
+        second = sample_repo_runner.run_arm(pool_spec("request-2"))
+        assert second.lease["slot"].endswith("/repos/sample-repo/seats/s-01")
+        wait_state(sample_repo_runner.nodes["box-a"], second.lease, {"released"})
+        assert '"repo": "sample-repo"' in (root / "results" / "index.jsonl").read_text(encoding="utf-8")
     finally:
         executor.close(config)
 
@@ -3039,9 +8578,8 @@ def test_unreachable_keep_machinery_is_gone():
 
 
 @pytest.mark.usefixtures("no_leftover_remote_ci_job")
-@pytest.mark.usefixtures("requires_live_launchd")
 def test_reap_kills_a_setsid_orphan_after_its_parent_exits(node_env, tmp_path):
-    """Parent exit reparents the child to launchd. The coalition still names it."""
+    """Parent exit reparents the child; the lease marker still names it."""
     _, _, runner, node = node_env
     held = wait_state(node, enqueue(node), {"admitted"})
     pidfile = tmp_path / "orphan-sleep.pid"
@@ -3059,12 +8597,12 @@ def test_reap_kills_a_setsid_orphan_after_its_parent_exits(node_env, tmp_path):
     try:
         running = wait_state(node, held, {"running"})
         deadline = time.monotonic() + 60
-        while not running.get("coalition_id") and time.monotonic() < deadline:
+        while not running.get("process_group_id") and time.monotonic() < deadline:
             time.sleep(0.05)
             running = node.call("status", **key(held))
-        if not running.get("coalition_id"):
+        if not running.get("process_group_id"):
             raise AssertionError(
-                "coalition was not recorded\n" + _diagnose_launch(node, held))
+                "process group was not recorded\n" + _diagnose_launch(node, held))
         assert running.get("workload_start")
         os.kill(int(running["remote_run"]["pid"]), signal.SIGKILL)
         os.kill(int(running["workload_pid"]), signal.SIGKILL)
@@ -3087,9 +8625,52 @@ def test_reap_kills_a_setsid_orphan_after_its_parent_exits(node_env, tmp_path):
 
 
 @pytest.mark.usefixtures("no_leftover_remote_ci_job")
-@pytest.mark.usefixtures("requires_live_launchd")
-def test_sigterm_grandchild_is_killed_with_the_coalition(node_env, tmp_path):
+def test_health_reaps_launch_interrupted_before_parent_identity_without_agent(
+        node_env):
+    """A headless health call reaps a marked spawn after its holder is gone."""
     _, _, _, node = node_env
+    held = wait_state(node, enqueue(node), {"admitted"})
+    holder_pid = int(held["remote_run"]["pid"])
+    os.kill(holder_pid, signal.SIGKILL)
+    _wait_dead(holder_pid, node, held)
+
+    run = Path(held["run_directory"])
+    lease_path = run / "lease.json"
+    lease = json.loads(lease_path.read_text(encoding="utf-8"))
+    lease.update(state="running", launch_method="process-group",
+                 command_started=False, launch_intent_at=time.time())
+    lease_path.write_text(json.dumps(lease), encoding="utf-8")
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        env={"GOALFLIGHT_REMOTE_CI_LEASE": held["lease_id"]},
+        cwd="/", start_new_session=True, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 20
+        status = None
+        while time.monotonic() < deadline:
+            node.call("health")
+            status = node.call("status", **key(held))
+            if status["state"] == "released":
+                break
+            time.sleep(0.1)
+        assert status is not None and status["state"] == "released"
+        _wait_dead(child.pid, node, held)
+        child.wait(timeout=5)
+        assert node.call("health")["tokens"]["in_use"] == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
+@pytest.mark.usefixtures("no_leftover_remote_ci_job")
+def test_sigterm_grandchild_is_killed_with_the_lease_marker(node_env, tmp_path):
+    _, executor, _, node = node_env
+    # The handler forks a setsid child; allow it time to do so even when the
+    # test worker is under load. Production retains its normal 0.3 s grace.
+    executor.use_tree_grace(5.0)
     held = wait_state(node, enqueue(node), {"admitted"})
     pidfile = tmp_path / "grand.pid"
     ready = tmp_path / "handler-ready"
@@ -3101,6 +8682,7 @@ def test_sigterm_grandchild_is_killed_with_the_coalition(node_env, tmp_path):
           "    if pid == 0:\n"
           "        signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
           "        os.setsid()\n"
+          "        os.chdir('/')\n"
           "        time.sleep(60)\n"
           "        os._exit(0)\n"
           f"    open({str(pidfile)!r}, 'w').write(str(pid))\n"
@@ -3110,20 +8692,31 @@ def test_sigterm_grandchild_is_killed_with_the_coalition(node_env, tmp_path):
           "time.sleep(60)\n")
     running = wait_state(node, held, {"running"})
     deadline = time.monotonic() + 60
-    while not running.get("coalition_id") and time.monotonic() < deadline:
+    while not running.get("process_group_id") and time.monotonic() < deadline:
         time.sleep(0.05)
         running = node.call("status", **key(held))
-    if not running.get("coalition_id"):
-        raise AssertionError("coalition was not recorded\n" + _diagnose_launch(node, held))
-    # Do not cancel on a command-line check. That races the handler install
-    # when launchd is slow, and the grandchild pid is never written.
+    if not running.get("process_group_id"):
+        raise AssertionError("process group was not recorded\n" + _diagnose_launch(node, held))
+    # Wait for the handler and pid file before canceling to avoid racing setup.
     ready_deadline = time.monotonic() + 60
     while not ready.is_file() and time.monotonic() < ready_deadline:
         time.sleep(0.05)
     if not ready.is_file():
         raise AssertionError(
             "handler was not installed\n" + _diagnose_launch(node, held))
-    assert _cancel(node, held)["status"] == "cancelled"
+    cancel_result = _cancel(node, held)
+    # Cancellation may need another bounded reap pass when the remote process
+    # census is slow; require release of the seat before accepting the outcome.
+    release_deadline = time.monotonic() + 120
+    status = node.call("status", **key(held))
+    while status["state"] != "released" and time.monotonic() < release_deadline:
+        node.call("health")
+        status = node.call("status", **key(held))
+        if status["state"] != "released":
+            time.sleep(0.1)
+    assert status["state"] == "released", (
+        f"cancellation did not release the seat within 120 seconds: {cancel_result!r}"
+    )
     child = _child_pid(pidfile, node, held)
     try:
         # getpgid, not kill(pid, 0): a zombie is not a live grandchild, and
@@ -3220,6 +8813,108 @@ def test_stale_coalition_boot_session_is_not_proven_private(tmp_path, monkeypatc
     assert node._private_tree_proof(state, 100, run=run) is False
 
 
+def test_previous_boot_absent_job_releases_but_present_job_stays_held(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    run = tmp_path / "run"
+    run.mkdir()
+    state = {
+        "lease_id": "abc", "state": "draining",
+        "launch_label": "com.goalflight.remote-ci.abc",
+        "coalition_boot_session": "boot-old",
+    }
+    (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(node, "_boot_session_id", lambda: "boot-new")
+    monkeypatch.setattr(node, "_launchctl_jobs", lambda: {})
+    monkeypatch.setattr(node, "cwd_snapshot", lambda: [])
+    assert node.clear_tree(tmp_path, state, run) is True
+    assert state["identity_status"] == "previous-boot"
+    assert state["job_remove_pending"] is False
+
+    monkeypatch.setattr(
+        node, "_launchctl_jobs",
+        lambda: {state["launch_label"]: (4242, None)},
+    )
+    assert node.clear_tree(tmp_path, state, run) is False
+
+
+@pytest.mark.parametrize(
+    ("recorded_boot", "current_boot"),
+    [("boot-new", "boot-new"), (None, "boot-new"), ("boot-old", None)],
+)
+def test_same_or_missing_boot_does_not_prove_dead_job(
+        tmp_path, monkeypatch, recorded_boot, current_boot):
+    import goalflight_remote_ci_node as node
+
+    run = tmp_path / "run"
+    run.mkdir()
+    state = {
+        "lease_id": "abc", "state": "draining",
+        "launch_label": "com.goalflight.remote-ci.abc",
+    }
+    if recorded_boot is not None:
+        state["coalition_boot_session"] = recorded_boot
+    (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(node, "_boot_session_id", lambda: current_boot)
+    monkeypatch.setattr(node, "_launchctl_jobs", lambda: {})
+    assert node.clear_tree(tmp_path, state, run) is False
+
+
+def test_previous_boot_dead_holder_reaper_requires_absent_job(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    run = tmp_path / "run"
+    run.mkdir()
+    state = {
+        "launch_label": "com.goalflight.remote-ci.abc",
+        "coalition_id": 100,
+    }
+    (run / "wrapper-identity.json").write_text(json.dumps({
+        "pid": 4242, "start": [1, 2], "coalition_id": 100,
+        "boot_session": "boot-old",
+    }), encoding="utf-8")
+    monkeypatch.setattr(node, "_boot_session_id", lambda: "boot-new")
+    monkeypatch.setattr(node, "_launchctl_jobs", lambda: {})
+    monkeypatch.setattr(node, "cwd_snapshot", lambda: [])
+    assert node._workload_identity_is_gone(run, state) is True
+    assert node._identity_allows_release(run, state) is True
+    monkeypatch.setattr(
+        node, "_launchctl_jobs",
+        lambda: {state["launch_label"]: (4242, None)},
+    )
+    assert node._workload_identity_is_gone(run, state) is False
+
+
+def test_operator_clear_releases_previous_boot_lease(tmp_path, monkeypatch):
+    node, managed, run, remote = _launch_failed_empty_run(tmp_path, monkeypatch)
+    state = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    state.update(
+        workload_pid="4242", workload_start=[1, 2],
+        coalition_id=100, coalition_boot_session="boot-old",
+        holder_coalition_id=5, holder_coalition_boot_session="boot-old",
+    )
+    state.pop("pending_result", None)
+    state.pop("identity_status", None)
+    (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
+    (run / "result.json").unlink()
+    (run / "wrapper-identity.json").write_text(json.dumps({
+        "pid": 4242, "start": [1, 2], "coalition_id": 100,
+        "boot_session": "boot-old",
+    }), encoding="utf-8")
+    (run / "command-started").touch()
+    monkeypatch.setattr(node, "_boot_session_id", lambda: "boot-new")
+    monkeypatch.setattr(node, "_launchctl_jobs", lambda: {})
+    monkeypatch.setattr(node, "cwd_snapshot", lambda: [])
+    result = _clear_launch_failed(
+        node, managed, run, remote,
+        operator={"owner_host": "controller", "owner_pid": 123},
+    )
+    assert result["status"] == "cleared"
+    released = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert released["state"] == "released"
+    assert released["release_reason"] == "previous-boot"
+
+
 def test_kill_escalation_rechecks_coalition_before_sigkill(monkeypatch):
     import goalflight_remote_ci_node as node
 
@@ -3303,6 +8998,236 @@ def test_directory_fsync_is_repeated_after_an_interrupted_append(tmp_path, monke
     assert (managed / "results" / "index.jsonl").exists()
 
 
+def test_result_index_append_is_durable_for_each_release_outcome(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    managed = tmp_path / "managed"
+    run = managed / "runs" / "lease-outcomes"
+    run.mkdir(parents=True)
+    result_path = run / "result.json"
+    result_path.write_text(json.dumps({"returncode": 0, "status": "completed"}))
+    state = {"lease_id": run.name, "release_reason": "completed"}
+    fsync_kinds = []
+    real_fsync = node.os.fsync
+
+    def record_fsync(fd):
+        fsync_kinds.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        return real_fsync(fd)
+
+    monkeypatch.setattr(node.os, "fsync", record_fsync)
+    node.append_result(managed, state, run)
+    state["release_reason"] = "different-reason"
+    node.append_result(managed, state, run)
+    state["release_reason"] = "completed"
+    node.append_result(managed, state, run)
+    result_path.write_text(json.dumps({"returncode": 1, "status": "completed"}))
+    node.append_result(managed, state, run)
+
+    assert fsync_kinds == [False, True] * 4
+    rows = [json.loads(raw) for raw in (
+        managed / "results" / "index.jsonl"
+    ).read_text().splitlines()]
+    assert [row["status"] for row in rows] == [
+        "completed", "different-reason", "completed", "completed",
+    ]
+    assert [row["exit_code"] for row in rows] == [0, 0, 0, 1]
+    assert len(rows) == 4
+    assert node.archived_run(managed, run.name) == rows[-1]
+
+
+def test_result_index_append_separates_torn_tail_and_completes_short_writes(
+        tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    managed = tmp_path / "managed"
+    run = managed / "runs" / "lease-short-write"
+    index = managed / "results" / "index.jsonl"
+    run.mkdir(parents=True)
+    index.parent.mkdir(parents=True)
+    torn = b'{"run_id":"interrupted"'
+    index.write_bytes(torn)
+    real_write = node.os.write
+    written_chunks = []
+    offered_chunks = []
+
+    def short_write(fd, data):
+        offered = bytes(data)
+        offered_chunks.append(offered)
+        chunk = offered if offered == b"\n" else offered[:max(1, len(offered) // 2)]
+        written_chunks.append(chunk)
+        return real_write(fd, chunk)
+
+    monkeypatch.setattr(node.os, "write", short_write)
+    node.append_result(managed, {"lease_id": run.name}, run)
+
+    assert offered_chunks[0] == b"\n"
+    assert len(offered_chunks) > 2
+    assert index.read_bytes().startswith(torn + b"\n")
+    row_bytes = b"".join(written_chunks[1:])
+    assert row_bytes.endswith(b"\n")
+    assert json.loads(row_bytes)["run_id"] == run.name
+
+
+def test_result_index_timestamps_are_taken_after_lock_acquisition(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    managed = tmp_path / "managed"
+    run = managed / "runs" / "lease-locked-time"
+    run.mkdir(parents=True)
+    lock_acquired = []
+    real_flock = node.fcntl.flock
+
+    def record_flock(fd, operation):
+        result = real_flock(fd, operation)
+        if operation == node.fcntl.LOCK_EX:
+            lock_acquired.append(True)
+        return result
+
+    def locked_time():
+        assert lock_acquired
+        return 1234.5
+
+    monkeypatch.setattr(node.fcntl, "flock", record_flock)
+    monkeypatch.setattr(node.time, "time", locked_time)
+    finish = node.append_result(
+        managed, {"lease_id": run.name, "release_reason": "completed"}, run,
+    )
+    row = node.archived_run(managed, run.name)
+
+    assert finish == 1234.5
+    assert row["finish"] == finish
+    assert "lease" not in row
+
+
+def test_release_proof_failure_does_not_append_result(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    managed = tmp_path / "managed"
+    run = managed / "runs" / ("a" * 32)
+    slot = managed / "repos" / "test-repo" / "seats" / "s-01"
+    scratch = managed / "tmp" / run.name
+    run.mkdir(parents=True)
+    slot.mkdir(parents=True)
+    scratch.mkdir(parents=True)
+    lease = {
+        "lease_id": run.name, "state": "draining", "token_index": 0,
+        "slot": str(slot),
+    }
+    node.write_json(run / "lease.json", lease)
+    snapshots = iter(([(os.getpid(), str(slot))],))
+    monkeypatch.setattr(node, "cwd_snapshot", lambda: next(snapshots))
+    calls = []
+    append = node.append_result
+
+    def record_append(*args, **kwargs):
+        calls.append("append")
+        return append(*args, **kwargs)
+
+    monkeypatch.setattr(node, "append_result", record_append)
+    assert node._mark_released(managed, run, lease, "completed") is None
+    assert calls == []
+    assert scratch.is_dir()
+    assert not (managed / "results" / "index.jsonl").exists()
+
+    events = []
+
+    def ordered_append(*args, **kwargs):
+        events.append("append")
+        return append(*args, **kwargs)
+
+    publish = node._publish_staged_json
+
+    def ordered_publish(*args, **kwargs):
+        events.append("publish")
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(node, "cwd_snapshot", lambda: [])
+    monkeypatch.setattr(node, "append_result", ordered_append)
+    monkeypatch.setattr(node, "_publish_staged_json", ordered_publish)
+    released = node._mark_released(managed, run, lease, "completed")
+    assert released["state"] == "released"
+    row = node.archived_run(managed, run.name)
+    assert row["finish"] == released["released_at"]
+    assert "lease" not in row
+    assert events[0] == "append" and events[1:] == ["publish"]
+
+
+def test_result_readers_skip_bad_lines_and_match_valid_row_semantics(tmp_path):
+    import goalflight_remote_ci_node as node
+
+    managed = tmp_path / "managed"
+    index = managed / "results" / "index.jsonl"
+    index.parent.mkdir(parents=True)
+    first = {"run_id": "duplicate", "finish": 1.0, "payload": "x" * 120_000}
+    other = {"run_id": "other", "finish": 2.0}
+    missing_keys = {"unrelated": True}
+    latest = {"run_id": "duplicate", "finish": 3.0, "payload": "y" * 120_000}
+    index.write_bytes(
+        b"\n".join(json.dumps(row).encode() for row in (
+            first, other, missing_keys, [], latest,
+        )) + b"\n\n{\"run_id\":\"torn\"\n\xff\n"
+    )
+
+    # On valid dict rows these are the original readers' results. The candidate
+    # also skips blank, torn, invalid UTF-8, and non-dict rows individually.
+    ids, finish_times = node._result_index_summary(managed)
+    assert ids == {"duplicate", "other"}
+    assert finish_times == {"duplicate": 3.0, "other": 2.0}
+    assert node.archived_run(managed, "duplicate") == latest
+    print("MIXED-FILE: PASS; valid rows match and malformed lines are skipped")
+
+
+def test_result_id_and_finish_readers_open_index_once(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    managed = tmp_path / "managed"
+    index = managed / "results" / "index.jsonl"
+    index.parent.mkdir(parents=True)
+    index.write_text('{"run_id":"same","finish":1}\n')
+    real_open = Path.open
+    opened = []
+
+    def count_index_open(path, *args, **kwargs):
+        if path == index:
+            opened.append(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", count_index_open)
+    assert node._result_index_summary(managed) == ({"same"}, {"same": 1})
+    assert len(opened) == 1
+
+
+def test_result_readers_stream_a_300mb_index_under_64mb(tmp_path):
+    import goalflight_remote_ci_node as node
+
+    managed = tmp_path / "managed"
+    index = managed / "results" / "index.jsonl"
+    index.parent.mkdir(parents=True)
+    row = b'{"run_id":"same","finish":1,"padding":"' + b"x" * 12_000 + b'"}\n'
+    target_bytes = 300 * 1024 * 1024
+    with index.open("wb") as output:
+        for _ in range((target_bytes + len(row) - 1) // len(row)):
+            output.write(row)
+    assert index.stat().st_size >= target_bytes
+
+    reader = (
+        "import pathlib,sys,tracemalloc; "
+        "sys.path.insert(0,sys.argv[1]); "
+        "import goalflight_remote_ci_node as node; "
+        "tracemalloc.start(); "
+        "node._result_index_summary(pathlib.Path(sys.argv[2])); "
+        "node.archived_run(pathlib.Path(sys.argv[2]),'same'); "
+        "print(tracemalloc.get_traced_memory()[1])"
+    )
+    measured = subprocess.run(
+        [sys.executable, "-c", reader, str(Path(node.__file__).parent),
+         str(managed)], capture_output=True, text=True, timeout=180, check=True,
+    )
+    peak = int(measured.stdout.strip())
+    assert peak < 64 * 1024 * 1024
+    print(f"MEMORY: PASS peak={peak} bytes; limit={64 * 1024 * 1024} bytes")
+
+
 def _lease_run(tmp_path, **fields):
     import goalflight_remote_ci_node as node
 
@@ -3314,95 +9239,335 @@ def _lease_run(tmp_path, **fields):
     return node, run, state
 
 
-def test_job_label_is_durable_before_launchctl_submit(tmp_path, monkeypatch):
+def test_workload_wrapper_replaces_environment_before_command(tmp_path):
     import goalflight_remote_ci_node as node
 
     run = tmp_path / "run"
     run.mkdir()
-    state = {"lease_id": "abc", "state": "running"}
-    (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
+    workload_probe = tmp_path / "workload-credential-presence.json"
+    workload_code = (
+        "import json,os,sys; "
+        f"json.dump({{'credential_present':'FAKE_SERVICE_TOKEN' in os.environ}}, "
+        "open(sys.argv[1], 'w'))"
+    )
+    env = {
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+    }
+    spec_path = run / "workload-spec.json"
+    spec_path.write_text(json.dumps({
+        "argv": [sys.executable, "-c", workload_code, str(workload_probe)],
+        "cwd": "",
+        "env": env,
+        "emit_receipt": False,
+    }), encoding="utf-8")
+    (run / "lease.json").write_text(json.dumps({
+        "deadline_epoch": time.time() + 10,
+        "started_at": time.time(),
+    }), encoding="utf-8")
+    gate = run / "workload-go"
+    gate.touch()
+
+    inherited_env = os.environ.copy()
+    inherited_env["FAKE_SERVICE_TOKEN"] = "not-a-real-value"
+    result = subprocess.run(
+        [sys.executable, "-c", node._WORKLOAD_WRAPPER, str(spec_path), str(gate)],
+        env=inherited_env, capture_output=True, text=True, timeout=10,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(workload_probe.read_text(encoding="utf-8")) == {
+        "credential_present": False,
+    }
+
+
+def test_spawn_detached_uses_a_new_session_and_redirected_streams(monkeypatch):
+    import goalflight_remote_ci_node as node
+
     seen = {}
+    sentinel = object()
 
-    def fake_run(argv, **kwargs):
-        del kwargs
-        if argv[:2] == ["launchctl", "list"]:
-            class Result:
-                returncode = 0
-                stderr = ""
-                stdout = ""
+    def fake_popen(argv, **kwargs):
+        seen["argv"] = argv
+        seen.update(kwargs)
+        return sentinel
 
-            return Result()
-        if argv[:2] == ["sysctl", "-n"]:
-            class Result:
-                returncode = 0
-                stderr = ""
-                stdout = "boot-a\n"
-
-            return Result()
-        if argv[:2] == ["launchctl", "submit"]:
-            lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
-            seen["label"] = lease.get("launch_label")
-            seen["submitted"] = lease.get("launch_submitted")
-            seen["gate"] = (run / "workload-go").exists()
-
-            class Result:
-                returncode = 1
-                stderr = "submit refused"
-                stdout = ""
-
-            return Result()
-        raise AssertionError(argv)
-
-    monkeypatch.setattr(node.subprocess, "run", fake_run)
-    assert node._submit_workload(run, state, ["/bin/true"], {}, "") == "submit refused"
-    assert seen["label"] == "com.goalflight.remote-ci.abc"
-    assert seen["submitted"] is True
-    assert seen["gate"] is False
+    monkeypatch.setattr(node.subprocess, "Popen", fake_popen)
+    assert node._spawn_detached(["/bin/sleep", "1"]) is sentinel
+    assert seen["start_new_session"] is True
+    assert seen["stdin"] == node.subprocess.DEVNULL
+    assert seen["stdout"] == node.subprocess.DEVNULL
+    assert seen["stderr"] == node.subprocess.DEVNULL
 
 
-def test_gate_opens_only_after_the_coalition_is_recorded(tmp_path, monkeypatch):
+def test_detached_launch_persists_pid_start_and_group_before_opening_gate(
+        tmp_path, monkeypatch):
     import goalflight_remote_ci_node as node
 
     run = tmp_path / "run"
     run.mkdir()
-    state = {"lease_id": "abc", "state": "running"}
+    state = {"lease_id": "a" * 32, "state": "running"}
+    (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
+    seen = {"spawned": False, "fsyncs": 0}
+
+    class Process:
+        pid = 4242
+
+        def poll(self):
+            return None
+
+    process = Process()
+
+    def spawn(argv, **kwargs):
+        seen["spawned"] = True
+        assert kwargs["stdin"] == node.subprocess.DEVNULL
+        assert kwargs["env"] == {
+            node._LEASE_ENV_MARKER: state["lease_id"],
+        }
+        assert Path(argv[2]).name == "workload-spec.json"
+        return process
+
+    original_fsync = node._fsync_file
+
+    def fsync(path):
+        if Path(path).name == "lease.json":
+            seen["fsyncs"] += 1
+            if seen["fsyncs"] == 2:
+                lease = json.loads(Path(path).read_text(encoding="utf-8"))
+                assert lease["workload_pid"] == str(process.pid)
+                assert lease["workload_start"] == [10, 20]
+                assert lease["process_group_id"] == process.pid
+        return original_fsync(path)
+
+    monkeypatch.setattr(node, "_spawn_detached", spawn)
+    monkeypatch.setattr(
+        node, "_process_group_identity", lambda pid: (pid, (10, 20)),
+    )
+    monkeypatch.setattr(node, "_verify_incarnation", lambda pid, started: True)
+    monkeypatch.setattr(node, "_fsync_file", fsync)
+    launched = node._submit_workload(
+        run, state, [sys.executable, "-c", "pass"], {}, str(tmp_path),
+    )
+
+    assert seen["spawned"] is True
+    assert launched == (4242, (10, 20), 4242, process)
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["launch_method"] == "process-group"
+    assert lease["workload_pid"] == "4242"
+    assert lease["workload_start"] == [10, 20]
+    assert lease["process_group_id"] == 4242
+    assert "launch_label" not in lease
+    assert "launch_submitted" not in lease
+    assert (run / "workload-go").is_file()
+
+
+def test_detached_launch_kills_child_when_lease_identity_is_not_durable(
+        tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    run = tmp_path / "run"
+    run.mkdir()
+    state = {"lease_id": "b" * 32, "state": "running"}
     (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
 
-    def fake_run(argv, **kwargs):
+    class Process:
+        pid = 4242
+        alive = True
+
+        def poll(self):
+            return None if self.alive else 0
+
+        def terminate(self):
+            self.alive = False
+
+        def kill(self):
+            self.alive = False
+
+        def wait(self, timeout=None):
+            self.alive = False
+            return 0
+
+    process = Process()
+
+    def spawn(argv, **kwargs):
         del argv, kwargs
+        return process
 
-        class Result:
-            returncode = 0
-            stderr = ""
-            stdout = ""
+    fsyncs = {"lease": 0}
 
-        return Result()
+    def fsync(path):
+        if Path(path).name == "lease.json":
+            fsyncs["lease"] += 1
+            return fsyncs["lease"] < 2
+        return True
 
-    original = node._remember_identity
+    monkeypatch.setattr(node, "_spawn_detached", spawn)
+    monkeypatch.setattr(
+        node, "_process_group_identity", lambda pid: (pid, (10, 20)),
+    )
+    monkeypatch.setattr(
+        node, "_verify_incarnation", lambda _pid, _started: process.alive,
+    )
+    monkeypatch.setattr(node, "_fsync_file", fsync)
+    error = node._submit_workload(
+        run, state, [sys.executable, "-c", "pass"], {}, str(tmp_path),
+    )
+    assert error == "lease process identity could not be made durable"
+    assert state["launch_failed"] is True
+    assert process.alive is False
+    assert not (run / "workload-go").exists()
 
-    def remember(target, current):
-        if current.get("coalition_id") and (target / "workload-go").exists():
-            raise AssertionError("gate opened before the coalition was durable")
-        original(target, current)
 
-    (run / "wrapper-identity.json").write_text(json.dumps(
-        {"pid": 42, "start": [10, 20], "coalition_id": 100,
-         "boot_session": "boot-a"}), encoding="utf-8")
-    monkeypatch.setattr(node.subprocess, "run", fake_run)
-    monkeypatch.setattr(node, "_job_view", lambda label: ("running", 42, None))
-    monkeypatch.setattr(node, "_stable_identity", lambda pid: ((10, 20), 100, "boot-a"))
-    monkeypatch.setattr(node, "_same_process", lambda pid, started: True)
-    monkeypatch.setattr(node, "_coalition_id", lambda pid: 5)
-    monkeypatch.setattr(node, "_boot_session_id", lambda: "boot-a")
-    monkeypatch.setattr(node, "_remember_identity", remember)
-    launched = node._submit_workload(run, state, ["/bin/sleep", "1"], {}, "")
-    assert launched[0] == 42
-    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
-    assert lease["coalition_id"] == 100
-    assert lease["coalition_boot_session"] == "boot-a"
-    assert lease["holder_coalition_boot_session"] == "boot-a"
-    assert lease["launch_label"] == "com.goalflight.remote-ci.abc"
-    assert (run / "workload-go").is_file()
+def test_unreadable_unmarked_process_keeps_census_unknown(monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    state = {"lease_id": "d" * 32, "acquired_at": 2_000.0}
+    monkeypatch.setattr(node, "_all_pids", lambda: [20])
+    monkeypatch.setattr(node, "_process_info", lambda _pid: None)
+    monkeypatch.setattr(node, "_kinfo_effective_uid", lambda _pid: os.getuid())
+    monkeypatch.setattr(node, "_pid_exists", lambda _pid: True)
+    monkeypatch.setattr(node.os, "kill", lambda *_args: None)
+    monkeypatch.setattr(node, "_process_has_lease_marker", lambda *_args, **_kwargs: None)
+    assert node._lease_process_members("d" * 32, state=state) is None
+
+
+def test_cancel_kills_the_complete_detached_process_group(tmp_path):
+    import goalflight_remote_ci_node as node
+
+    run = tmp_path / "run"
+    run.mkdir()
+    child_pid_path = tmp_path / "child.pid"
+    child_code = "import time; time.sleep(60)"
+    launcher_code = (
+        "import subprocess,sys,time; "
+        f"child=subprocess.Popen([sys.executable,'-c',{child_code!r}]); "
+        f"open({str(child_pid_path)!r},'w').write(str(child.pid)); "
+        "time.sleep(60)"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", launcher_code], start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    group_id = process.pid
+    try:
+        deadline = time.monotonic() + 5
+        while not child_pid_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert child_pid_path.exists(), "workload child did not start"
+        child_pid = int(child_pid_path.read_text(encoding="utf-8"))
+        identity = None
+        while time.monotonic() < deadline:
+            identity = node._process_group_identity(process.pid)
+            if identity is not None:
+                break
+            time.sleep(0.02)
+        assert identity is not None
+        assert identity[0] == process.pid == os.getpgid(child_pid)
+
+        state = {
+            "lease_id": "f" * 32, "state": "draining",
+            "launch_method": "process-group",
+            "workload_pid": str(process.pid),
+            "workload_start": list(identity[1]),
+            "process_group_id": identity[0],
+        }
+        (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
+        (run / "wrapper-identity.json").write_text(json.dumps({
+            "pid": process.pid, "start": list(identity[1]),
+            "process_group_id": identity[0],
+        }), encoding="utf-8")
+
+        assert node.clear_tree(tmp_path, state, run) is True
+        process.wait(timeout=5)
+        deadline = time.monotonic() + 5
+        while node._pid_exists(child_pid) is not False and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert node._pid_exists(child_pid) is False
+    finally:
+        if process.poll() is None:
+            try:
+                os.killpg(group_id, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=5)
+
+
+def test_survival_test_confirms_receipt_after_launcher_exits(tmp_path):
+    node_script = ROOT / "scripts" / "goalflight_remote_ci_node.py"
+    managed = tmp_path / "managed"
+    base = [sys.executable, str(node_script), "survival-test",
+            "--managed-root", str(managed)]
+    launched = subprocess.run(
+        [*base, "launch"], capture_output=True, text=True, timeout=10,
+    )
+    assert launched.returncode == 0, launched.stderr
+    test_id = json.loads(launched.stdout)["test_id"]
+
+    verified = subprocess.run(
+        [*base, "verify", test_id], capture_output=True, text=True, timeout=25,
+    )
+    assert verified.returncode == 0, verified.stderr
+    assert json.loads(verified.stdout) == {
+        "status": "completed", "test_id": test_id,
+        "pid": json.loads(launched.stdout)["pid"], "receipt_written": True,
+    }
+
+
+def test_detached_workload_survives_sighup_to_its_old_session(tmp_path):
+    import goalflight_remote_ci_node as node
+
+    node_script_dir = ROOT / "scripts"
+    managed = tmp_path / "managed"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(node_script_dir) + os.pathsep + env.get("PYTHONPATH", "")
+    launcher = (
+        "import json,time,goalflight_remote_ci_node as n; "
+        f"print(json.dumps(n._survival_test_launch({str(managed)!r})),flush=True); "
+        "time.sleep(30)"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", launcher], env=env, start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    test_id = None
+    try:
+        ready, _, _ = select.select([process.stdout], [], [], 10)
+        assert ready, "detached test launcher did not report its id"
+        launched = json.loads(process.stdout.readline())
+        test_id = launched["test_id"]
+        os.killpg(process.pid, signal.SIGHUP)
+        process.wait(timeout=10)
+        assert process.returncode == -signal.SIGHUP
+
+        node_script = ROOT / "scripts" / "goalflight_remote_ci_node.py"
+        verified = subprocess.run(
+            [sys.executable, str(node_script), "survival-test",
+             "--managed-root", str(managed), "verify", test_id],
+            capture_output=True, text=True, timeout=25,
+        )
+        assert verified.returncode == 0, verified.stderr
+        assert json.loads(verified.stdout)["receipt_written"] is True
+    finally:
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=5)
+        if test_id:
+            record_path = managed / "survival-tests" / test_id / "launch.json"
+            if record_path.exists():
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                pid = int(record["pid"])
+                started = node._as_start(record["start"])
+                identity = node._process_group_identity(pid)
+                if (identity == (int(record["process_group_id"]), started)
+                        and node._verify_incarnation(pid, started) is True):
+                    try:
+                        os.killpg(identity[0], signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
 
 def test_exited_job_without_holder_proof_can_release_an_empty_tree(tmp_path, monkeypatch):
@@ -3418,9 +9583,9 @@ def test_exited_job_without_holder_proof_can_release_an_empty_tree(tmp_path, mon
     (run / "wrapper-identity.json").write_text(json.dumps({
         "pid": 42, "start": [10, 20],
     }), encoding="utf-8")
-    monkeypatch.setattr(node, "_job_view", lambda label: ("exited", None, 19))
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: ("exited", None, 19))
     removed = []
-    monkeypatch.setattr(node, "_remove_job", lambda label: removed.append(label) or True)
+    monkeypatch.setattr(node, "_remove_job", lambda label, **_kwargs: removed.append(label) or True)
     # The launcher exited before command-started, so there is no workload tree.
     assert not node._workload_released(run, state)
     assert node.clear_tree(tmp_path, state, run) is True
@@ -3444,43 +9609,43 @@ def test_exited_job_without_holder_proof_can_release_an_empty_tree(tmp_path, mon
     assert removed == [state["launch_label"]]
 
 
-def test_gate_stays_closed_without_a_durable_coalition_id(tmp_path, monkeypatch):
+def test_detached_launch_rejects_an_unexpected_process_group(tmp_path, monkeypatch):
     import goalflight_remote_ci_node as node
 
     run = tmp_path / "run"
     run.mkdir()
-    state = {"lease_id": "abc", "state": "running"}
+    state = {"lease_id": "c" * 32, "state": "running"}
     (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
-    original = node._remember_identity
+    class Process:
+        pid = 42
+        alive = True
 
-    def remember(target, current):
-        if current.get("coalition_id"):
-            return
-        original(target, current)
+        def poll(self):
+            return None if self.alive else 0
 
-    (run / "wrapper-identity.json").write_text(json.dumps(
-        {"pid": 42, "start": [10, 20], "coalition_id": 100,
-         "boot_session": "boot-a"}), encoding="utf-8")
-    monkeypatch.setattr(node.subprocess, "run", lambda argv, **kwargs: type("R", (), {
-        "returncode": 0, "stderr": "", "stdout": ""})())
-    monkeypatch.setattr(node, "_job_view", lambda label: ("running", 42, None))
-    monkeypatch.setattr(node, "_stable_identity", lambda pid: ((10, 20), 100, "boot-a"))
-    monkeypatch.setattr(node, "_same_process", lambda pid, started: True)
-    monkeypatch.setattr(node, "_coalition_id", lambda pid: 5)
-    monkeypatch.setattr(node, "_boot_session_id", lambda: "boot-a")
-    monkeypatch.setattr(node, "_remember_identity", remember)
+        def terminate(self):
+            self.alive = False
+
+        def wait(self, timeout=None):
+            self.alive = False
+            return 0
+
+    process = Process()
+    monkeypatch.setattr(node, "_spawn_detached", lambda *_args, **_kwargs: process)
+    monkeypatch.setattr(node, "_process_group_identity", lambda _pid: (99, (10, 20)))
+    monkeypatch.setattr(node, "_verify_incarnation", lambda *_args: process.alive)
     launched = node._submit_workload(run, state, ["/bin/sleep", "1"], {}, "")
-    assert isinstance(launched, str)
+    assert launched == "workload process identity could not be recorded"
+    assert process.alive is False
     assert not (run / "workload-go").exists()
-    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
-    assert "coalition_id" not in lease
-    assert state.get("coalition_id") == 100
+    assert state["launch_method"] == "process-group"
+    assert state["launch_failed"] is True
 
 
 def test_unrecorded_coalition_does_not_count_as_an_empty_tree(tmp_path, monkeypatch):
     node, run, state = _lease_run(
         tmp_path, launch_label="com.goalflight.remote-ci.abc")
-    monkeypatch.setattr(node, "_job_view", lambda label: ("running", 40, None))
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: ("running", 40, None))
     monkeypatch.setattr(node, "_stable_identity", lambda pid: None)
     assert node.clear_tree(tmp_path, state, run) is False
     lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
@@ -3641,7 +9806,7 @@ def test_exit_status_is_stored_before_the_job_is_removed(tmp_path, monkeypatch):
     monkeypatch.setattr(node, "_coalition_members", lambda _cid: [])
     removed = []
 
-    def remove(label):
+    def remove(label, **_kwargs):
         lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
         assert (run / "exit.json").is_file()
         assert lease["exit_known"] is True
@@ -3685,16 +9850,16 @@ def test_failed_job_removal_stays_tracked_for_reap(tmp_path, monkeypatch):
     monkeypatch.setattr(node, "_boot_session_id", lambda: "boot-a")
     monkeypatch.setattr(node, "_coalition_id", lambda pid: 5)
     monkeypatch.setattr(node, "_coalition_members", lambda cid: [])
-    monkeypatch.setattr(node, "_job_view", lambda label: ("exited", None, 3))
-    monkeypatch.setattr(node, "_remove_job", lambda label: False)
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: ("exited", None, 3))
+    monkeypatch.setattr(node, "_remove_job", lambda label, **_kwargs: False)
     first = node.finish_dead_workload(root, run, dict(state), "deadline")
     assert first["status"] == "unknown"
     lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
     assert lease["state"] == "draining"
     assert lease["launch_label"] == "com.goalflight.remote-ci.abc"
     assert lease["job_remove_pending"] is True
-    monkeypatch.setattr(node, "_remove_job", lambda label: True)
-    monkeypatch.setattr(node, "_job_view", lambda label: "absent")
+    monkeypatch.setattr(node, "_remove_job", lambda label, **_kwargs: True)
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: "absent")
     second = node.finish_dead_workload(root, run, lease, "deadline")
     assert second["status"] == "cancelled"
     assert json.loads((run / "lease.json").read_text(encoding="utf-8"))["state"] == "released"
@@ -3716,7 +9881,7 @@ def test_capacity_is_not_released_before_the_job_is_gone(tmp_path, monkeypatch):
     }
     (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
     monkeypatch.setattr(node, "clear_tree", lambda *args, **kwargs: True)
-    monkeypatch.setattr(node, "_remove_job", lambda label: False)
+    monkeypatch.setattr(node, "_remove_job", lambda label, **_kwargs: False)
     token = (run / "token-standin").open("a+")
     try:
         node._release_holder(root, run, dict(state), token)
@@ -3726,7 +9891,7 @@ def test_capacity_is_not_released_before_the_job_is_gone(tmp_path, monkeypatch):
     assert lease["state"] == "draining"
     assert lease["job_remove_pending"] is True
     assert not (managed / "results" / "index.jsonl").exists()
-    monkeypatch.setattr(node, "_remove_job", lambda label: True)
+    monkeypatch.setattr(node, "_remove_job", lambda label, **_kwargs: True)
     token = (run / "token-standin").open("a+")
     try:
         node._release_holder(root, run, lease, token)
@@ -3778,14 +9943,14 @@ def test_draining_lease_retries_removal_before_the_deadline(tmp_path, monkeypatc
         tmp_path, monkeypatch, state_name="draining", deadline_offset=3600)
     removes = {"n": 0}
 
-    def remove(label):
+    def remove(label, **_kwargs):
         del label
         removes["n"] += 1
         return False
 
     monkeypatch.setattr(node, "_remove_job", remove)
     monkeypatch.setattr(node, "_coalition_members", lambda cid: [])
-    monkeypatch.setattr(node, "_job_view", lambda label: "absent")
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: "absent")
     result = node.dispatch({
         "operation": "cancel", "managed_root": str(managed), "box": "b",
         "p_cores": 4, "token_pool_size": 1, "run_dir": str(run),
@@ -3944,7 +10109,7 @@ def test_absent_launch_with_a_live_cwd_is_not_empty(tmp_path, monkeypatch):
         "slot": str(run),
     }
     (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
-    monkeypatch.setattr(node, "_job_view", lambda label: "absent")
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: "absent")
     proc = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30)"], cwd=run)
     try:
@@ -3980,12 +10145,12 @@ def test_live_wrapper_outside_an_empty_cwd_keeps_the_slot(tmp_path, monkeypatch)
     (run / "wrapper-identity.json").write_text(json.dumps(
         {"pid": 4242, "start": [1, 2], "coalition_id": 100,
          "boot_session": "boot-a"}), encoding="utf-8")
-    monkeypatch.setattr(node, "_job_view", lambda label: "absent")
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: "absent")
     monkeypatch.setattr(node, "cwd_intruders", lambda paths, **_kwargs: [])
     monkeypatch.setattr(node, "cwd_snapshot", lambda: [])
     monkeypatch.setattr(node, "_same_process", lambda pid, started: True)
     monkeypatch.setattr(node, "_coalition_members", lambda cid: [])
-    monkeypatch.setattr(node, "_remove_job", lambda label: True)
+    monkeypatch.setattr(node, "_remove_job", lambda label, **_kwargs: True)
     assert node.clear_tree(tmp_path, state, run) is False
 
 
@@ -4002,7 +10167,7 @@ def test_absent_submit_without_a_wrapper_identity_is_not_released(tmp_path, monk
         "slot": str(run),
     }
     (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
-    monkeypatch.setattr(node, "_job_view", lambda label: "absent")
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: "absent")
     monkeypatch.setattr(node, "cwd_intruders", lambda paths, **_kwargs: [])
     monkeypatch.setattr(node, "cwd_snapshot", lambda: [])
     assert node.clear_tree(tmp_path, state, run) is False
@@ -4026,7 +10191,7 @@ def test_ambiguous_launch_failure_is_not_an_empty_tree(tmp_path, monkeypatch):
         "slot": str(run),
     }
     (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
-    monkeypatch.setattr(node, "_job_view", lambda label: "absent")
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: "absent")
     monkeypatch.setattr(node, "cwd_intruders", lambda paths, **_kwargs: [])
     monkeypatch.setattr(node, "cwd_snapshot", lambda: [])
     assert node.clear_tree(tmp_path, state, run) is False
@@ -4035,23 +10200,833 @@ def test_ambiguous_launch_failure_is_not_an_empty_tree(tmp_path, monkeypatch):
     assert lease.get("state") != "released"
 
 
-def test_not_loaded_submit_can_release_when_the_label_was_never_present(tmp_path, monkeypatch):
+def _launch_failed_empty_run(tmp_path, monkeypatch):
+    """The 2026-10-29 draining lease: submit failed before any workload existed.
+
+    ``launch_label`` is the durable job name. The lease has no ``label`` or
+    ``job_label`` field. There is no wrapper identity, command-started marker,
+    or exit record, and holder.lock is free.
+    """
+    import builtins
+    import goalflight_remote_ci_node as node
+
+    lease_id = "f8b61f189c614d088ee3de966f8dd14f"
+    managed = tmp_path / "managed"
+    run = managed / "runs" / lease_id
+    run.mkdir(parents=True)
+    (managed / "admission").mkdir()
+    (managed / "admission" / "queue.lock").write_text("", encoding="utf-8")
+    pending = {
+        "returncode": 2,
+        "status": "setup-failed",
+        "command_started": False,
+        "error": "launchctl submit failed",
+    }
+    remote = {
+        "host": "studio-1.example",
+        "pid": "354",
+        "start_token": "start-token",
+        "run_dir": str(run),
+        "lease_id": lease_id,
+        "lease_token": "lease-token",
+    }
+    owner = {
+        "owner_host": "laptop",
+        "owner_pid": 3278,
+        "owner_start_token": "owner-start",
+        "owner_identity": "owner",
+    }
+    lease = {
+        "schema": "goalflight.remote-ci.lease.v1",
+        "lease_id": lease_id,
+        "lease_token": "lease-token",
+        "box": "studio-3.example",
+        "repo": "sample-project-analysis",
+        "state": "draining",
+        "release_reason": "launch-failed",
+        "job_remove_pending": True,
+        "identity_status": "unproven",
+        "workload_pid": None,
+        "holder_coalition_id": 16077,
+        "holder_coalition_boot_session": "boot-a",
+        "launch_label": "com.goalflight.remote-ci." + lease_id,
+        "launch_submitted": True,
+        "launch_intent_at": time.time() - 3600,
+        "token_index": 0,
+        "pending_result": pending,
+        "remote_run": remote,
+        "run_directory": str(run),
+    }
+    assert "label" not in lease and "job_label" not in lease
+    (run / "lease.json").write_text(json.dumps(lease), encoding="utf-8")
+    (run / "owner.json").write_text(json.dumps(owner), encoding="utf-8")
+    (run / "result.json").write_text(json.dumps(pending), encoding="utf-8")
+    (run / "command.json").write_text("{}", encoding="utf-8")
+    (run / "command.lock").write_text("", encoding="utf-8")
+    (run / "holder.lock").write_text("", encoding="utf-8")
+    (run / "stderr").write_text("", encoding="utf-8")
+    (run / "stdout").write_text("", encoding="utf-8")
+    (run / "workload-launch.py").write_text("", encoding="utf-8")
+    (run / "workload-spec.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        builtins, "_GOALFLIGHT_REMOTE_CI_AUTHORITY",
+        str(tmp_path / "auth.json"), raising=False)
+    return node, managed, run, remote
+
+
+def _clear_launch_failed(
+        node, managed, run, remote, *, identity=True, operator=None):
+    request = {
+        "operation": "clear",
+        "managed_root": str(managed),
+        "box": "studio-3.example",
+        "p_cores": 8,
+        "token_pool_size": 8,
+        "run_dir": str(run),
+        "lease_token": "lease-token",
+    }
+    if identity:
+        request["identity"] = {
+            "pid": remote["pid"],
+            "start_token": remote["start_token"],
+            "run_dir": remote["run_dir"],
+        }
+    if operator is not None:
+        request["operator"] = operator
+    return node.dispatch(request)
+
+
+def test_launch_failed_absent_label_returns_the_token(tmp_path, monkeypatch):
+    node, managed, run, remote = _launch_failed_empty_run(tmp_path, monkeypatch)
+    monkeypatch.setattr(node, "_launchctl_jobs", lambda: {})
+    monkeypatch.setattr(node, "_coalition_members", lambda cid: [])
+    reserved, reason = node.reserved_token_indexes(managed, token_pool_size=8)
+    assert reason is None and reserved == {0}
+    result = _clear_launch_failed(node, managed, run, remote)
+    assert result["status"] == "cleared"
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["state"] == "released"
+    assert lease["job_remove_pending"] is False
+    reserved, reason = node.reserved_token_indexes(managed, token_pool_size=8)
+    assert reason is None and reserved == set()
+    assert not (run / "wrapper-identity.json").exists()
+    assert not (run / "command-started").exists()
+
+
+def test_clear_without_identity_requires_unlaunched_empty_proof(tmp_path, monkeypatch):
+    node, managed, run, remote = _launch_failed_empty_run(tmp_path, monkeypatch)
+    monkeypatch.setattr(node, "_launchctl_jobs", lambda: {})
+    monkeypatch.setattr(node, "_coalition_members", lambda cid: [])
+    operator = {
+        "owner_host": "controller", "owner_pid": 123,
+        "owner_start_token": "controller-start", "owner_identity": "controller:123",
+    }
+    result = _clear_launch_failed(
+        node, managed, run, remote, identity=False, operator=operator,
+    )
+    assert result["status"] == "cleared"
+    event = json.loads((managed / "admission" / "audit.log").read_text().splitlines()[-1])
+    assert event["identity_absent"] is True
+    assert event["caller"] == operator
+
+
+def test_clear_without_identity_keeps_lease_when_unlaunched_proof_fails(
+        tmp_path, monkeypatch):
+    node, managed, run, remote = _launch_failed_empty_run(tmp_path, monkeypatch)
+    monkeypatch.setattr(node, "_launchctl_jobs", lambda: None)
+    monkeypatch.setattr(node, "_coalition_members", lambda cid: [])
+    with pytest.raises(ValueError, match="unknown identity"):
+        _clear_launch_failed(
+            node, managed, run, remote, identity=False,
+            operator={"owner_host": "controller", "owner_pid": 123},
+        )
+    assert node.read_json(run / "lease.json")["state"] == "draining"
+    event = json.loads((managed / "admission" / "audit.log").read_text().splitlines()[-1])
+    assert event["action"] == "operator-clear"
+    assert event["result"] == "refused"
+    assert event["identity_absent"] is True
+    assert event["caller"] == {"owner_host": "controller", "owner_pid": 123}
+
+
+def test_clear_cli_allows_identity_free_operator_request(monkeypatch, capsys):
+    calls = []
+
+    class Node:
+        def call(self, operation, **values):
+            calls.append((operation, values))
+            if operation == "list":
+                return [{"run_directory": "/managed/run", "lease_token": "lease"}]
+            return {"status": "cleared"}
+
+    node = Node()
+
+    class Runner:
+        def __init__(self, _config):
+            self.nodes = {"box-a": node}
+
+        def _node_for_lease(self, _configured, _lease):
+            return node
+
+        @staticmethod
+        def _owner():
+            return {"owner_host": "controller", "owner_pid": 123}
+
+    monkeypatch.setattr(ci, "load_config", lambda _path: object())
+    monkeypatch.setattr(ci, "RemoteRunner", Runner)
+
+    assert ci.main([
+        "--config", "unused.json", "clear", "--box", "box-a",
+        "--run-dir", "/managed/run", "--lease-token", "lease",
+    ]) == 0
+    assert calls[0] == ("list", {"lease_id": "run"})
+    assert calls[1][0] == "clear"
+    assert calls[1][1]["identity"] is None
+    assert calls[1][1]["operator"] == {"owner_host": "controller", "owner_pid": 123}
+    assert json.loads(capsys.readouterr().out) == {"status": "cleared"}
+
+
+def test_gc_cli_reports_all_boxes_and_fails_when_one_box_times_out(
+        monkeypatch, capsys):
+    class Node:
+        def __init__(self, result=None, error=None):
+            self.result, self.error = result, error
+
+        def call(self, operation, **_values):
+            assert operation == "gc"
+            if self.error is not None:
+                raise self.error
+            return self.result
+
+    class Runner:
+        def __init__(self, _config):
+            self.nodes = {
+                "healthy": Node([{"class": "ELIGIBLE", "path": "/runs/old"}]),
+                "slow": Node(error=ci.RemoteTransportTimeoutError(
+                    "command timed out after 30s",
+                )),
+            }
+
+    monkeypatch.setattr(ci, "load_config", lambda _path: object())
+    monkeypatch.setattr(ci, "RemoteRunner", Runner)
+
+    exit_code = ci.main(["--config", "unused.json", "gc"])
+
+    output = capsys.readouterr().out
+    report = json.loads(output)
+    assert exit_code != 0
+    assert report == [
+        {"box": "healthy", "rows": [{"class": "ELIGIBLE", "path": "/runs/old"}]},
+        {"box": "slow", "error": "command timed out after 30s"},
+    ]
+
+
+def test_setup_failed_unstarted_lease_frees_its_seat(tmp_path, monkeypatch):
+    """launchctl submit failed and the command never started: nothing to drain.
+
+    An unreadable launchd listing used to leave this lease draining, and the
+    seat stayed reserved for as long as the owner daemon lived.
+    """
+    node, managed, run, remote = _launch_failed_empty_run(tmp_path, monkeypatch)
+    monkeypatch.setattr(node, "_launchctl_jobs", lambda: None)
+    monkeypatch.setattr(node, "_coalition_members", lambda cid: [])
+    reserved, reason = node.reserved_token_indexes(managed, token_pool_size=8)
+    assert reason is None and reserved == {0}
+    result = _clear_launch_failed(node, managed, run, remote)
+    assert result["status"] == "cleared"
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["state"] == "released"
+    assert lease["job_remove_pending"] is False
+    reserved, reason = node.reserved_token_indexes(managed, token_pool_size=8)
+    assert reason is None and reserved == set()
+    body = json.loads((run / "result.json").read_text(encoding="utf-8"))
+    assert body["status"] == "setup-failed"
+    assert body["command_started"] is False
+
+
+def test_holder_releases_unstarted_setup_failure_without_draining(
+        tmp_path, monkeypatch):
+    node, managed, run, _remote = _launch_failed_empty_run(tmp_path, monkeypatch)
+    monkeypatch.setattr(node, "_launchctl_jobs", lambda: None)
+    monkeypatch.setattr(node, "_coalition_members", lambda cid: [(os.getpid(), (1, 1))])
+    state = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    state["state"] = "running"
+    (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
+    states = []
+    original = node._stage_json
+
+    def spy(path, value):
+        if Path(path).name == "lease.json" and isinstance(value, dict):
+            states.append(value.get("state"))
+        return original(path, value)
+
+    monkeypatch.setattr(node, "_stage_json", spy)
+    token = (run / "token-standin").open("a+")
+    try:
+        node._release_holder(managed / "admission", run, state, token)
+    finally:
+        if not token.closed:
+            token.close()
+    assert states == ["released"]
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["state"] == "released"
+    reserved, reason = node.reserved_token_indexes(managed, token_pool_size=8)
+    assert reason is None and reserved == set()
+
+
+def test_command_started_marker_keeps_a_setup_failed_seat(tmp_path, monkeypatch):
+    node, managed, run, remote = _launch_failed_empty_run(tmp_path, monkeypatch)
+    (run / "command-started").write_text("1", encoding="utf-8")
+    monkeypatch.setattr(node, "_launchctl_jobs", lambda: None)
+    monkeypatch.setattr(node, "_coalition_members", lambda cid: [])
+    result = _clear_launch_failed(node, managed, run, remote)
+    assert result["status"] == "unknown"
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["state"] == "draining"
+    reserved, reason = node.reserved_token_indexes(managed, token_pool_size=8)
+    assert reason is None and reserved == {0}
+
+
+def test_deadline_recheck_of_a_kept_lease_appends_one_line(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    managed = tmp_path / "managed"
+    root = managed / "admission"
+    run = managed / "runs" / "abc"
+    root.mkdir(parents=True)
+    run.mkdir(parents=True)
+    (root / "queue.lock").write_text("", encoding="utf-8")
+    state = {
+        "lease_id": "abc", "lease_token": "tok", "state": "running",
+        "token_index": 0, "launch_label": "com.goalflight.remote-ci.abc",
+        "command_started": True, "workload_pid": "40",
+        "deadline_epoch": time.time() - 10,
+    }
+    (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
+    (run / "command-started").write_text("1", encoding="utf-8")
+    (run / "result.json").write_text(json.dumps({
+        "returncode": 2, "timed_out": False, "status": "setup-failed",
+        "command_started": True, "error": "workload still live",
+    }), encoding="utf-8")
+    monkeypatch.setattr(node, "clear_tree", lambda *args, **kwargs: False)
+
+    def kept_lines():
+        text = (root / "audit.log").read_text(encoding="utf-8")
+        return [json.loads(line) for line in text.splitlines()
+                if json.loads(line).get("action") == "deadline"
+                and json.loads(line).get("result") == "kept"]
+
+    first = node.finish_dead_workload(root, run, dict(state), "deadline")
+    second = node.finish_dead_workload(root, run, dict(state), "deadline")
+    assert first["status"] == "unknown"
+    assert second["status"] == "unknown"
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["state"] == "draining"
+    assert lease["command_started"] is True
+    lines = kept_lines()
+    assert len(lines) == 1
+    assert lines[0]["lease_id"] == "abc"
+    lease["identity_status"] = "unproven"
+    (run / "lease.json").write_text(json.dumps(lease), encoding="utf-8")
+    third = node.finish_dead_workload(root, run, dict(state), "deadline")
+    assert third["status"] == "unknown"
+    assert len(kept_lines()) == 2
+
+
+@pytest.mark.parametrize(
+    ("action", "marker"),
+    [("deadline", "deadline_kept"), ("workload-lost", "workload_lost_kept")],
+)
+def test_duplicate_kept_audit_clears_transient_blocking_pids(
+        tmp_path, monkeypatch, action, marker):
+    import goalflight_remote_ci_node as node
+
+    current = {
+        "lease_id": "abc", "state": "draining",
+        "_census_unknown_pids": [9101],
+    }
+    current[marker] = node._kept_lease_signature(current)
+    events = []
+    monkeypatch.setattr(node, "audit", lambda _root, event: events.append(dict(event)))
+
+    node._audit_kept_lease(tmp_path, current, action, None)
+    node.write_json(tmp_path / "lease.json", current)
+
+    assert events == []
+    assert "_census_unknown_pids" not in json.loads(
+        (tmp_path / "lease.json").read_text(encoding="utf-8"),
+    )
+
+
+def _workload_lost_run(tmp_path, monkeypatch, *, lost_since=None, run_id="abc"):
+    import goalflight_remote_ci_node as node
+
+    managed = tmp_path / "managed"
+    root = managed / "admission"
+    run = managed / "runs" / run_id
+    root.mkdir(parents=True)
+    run.mkdir(parents=True)
+    (root / "queue.lock").touch()
+    lease = {
+        "lease_id": run_id, "lease_token": "tok", "state": "draining",
+        "token_index": 0, "command_started": True, "workload_pid": "40",
+        "workload_start": [1, 2], "launch_label": f"com.goalflight.remote-ci.{run_id}",
+        "coalition_id": 100, "coalition_boot_session": "boot-a",
+        "members": [{"pid": 40, "start": [1, 2]}],
+        "holder_coalition_id": 5, "holder_coalition_boot_session": "boot-a",
+    }
+    if lost_since is not None:
+        lease["workload_lost_since"] = lost_since
+    node.write_json(run / "lease.json", lease)
+    node.write_json(run / "owner.json", {})
+    node.write_json(run / "wrapper-identity.json", {
+        "pid": 40, "start": [1, 2], "coalition_id": 100,
+        "boot_session": "boot-a",
+    })
+    (run / "command-started").touch()
+    (run / "command.json").write_text("{}", encoding="utf-8")
+    (run / "stdout").touch()
+    (run / "stderr").touch()
+    monkeypatch.setattr(node, "_boot_session_id", lambda: "boot-a")
+    return node, managed, run, lease
+
+
+def _patch_dead_workload(monkeypatch, node):
+    monkeypatch.setattr(node, "_pid_exists", lambda _pid: False)
+    monkeypatch.setattr(node, "_verify_incarnation", lambda *_args: False)
+    monkeypatch.setattr(node, "_coalition_members", lambda _cid: [])
+
+
+def _patch_workload_lost_release(monkeypatch, node):
+    monkeypatch.setattr(node, "cwd_snapshot", lambda: [])
+    monkeypatch.setattr(node, "cwd_intruders", lambda paths, **kwargs: [])
+
+
+def test_dead_started_workload_publishes_result_then_releases_after_harvest_grace(
+        tmp_path, monkeypatch):
+    node, managed, run, _lease = _workload_lost_run(tmp_path, monkeypatch)
+    _patch_dead_workload(monkeypatch, node)
+    _patch_workload_lost_release(monkeypatch, node)
+
+    assert node.reap_workload_lost(managed, now=1000) == [(None, "workload-lost-grace")]
+    assert node.reap_workload_lost(managed, now=1061) == [(None, "workload-lost-result")]
+    result = node.read_json(run / "result.json")
+    assert result["status"] == "workload-lost"
+    assert result["command_started"] is True
+    assert result["exit_known"] is False
+    assert node.read_json(run / "lease.json")["state"] == "draining"
+
+    before_expiry = 1061 + node.WORKLOAD_LOST_HARVEST_GRACE_SECONDS - 1
+    assert node.reap_workload_lost(managed, now=before_expiry) == []
+    assert node.read_json(run / "lease.json")["state"] == "draining"
+    assert node.reap_workload_lost(
+        managed, now=1061 + node.WORKLOAD_LOST_HARVEST_GRACE_SECONDS,
+    ) == [(None, "workload-lost-released")]
+    assert node.read_json(run / "lease.json")["state"] == "released"
+    assert node.read_json(run / "result.json")["status"] == "workload-lost"
+
+
+def test_finalization_bound_result_reaper_waits_for_empty_process_tree(
+        tmp_path, monkeypatch):
+    lease_id = "b" * 32
+    node, managed, run, _lease = _workload_lost_run(
+        tmp_path, monkeypatch, run_id=lease_id,
+    )
+    lease = node.read_json(run / "lease.json")
+    lease.update(
+        release_reason="cancelled", finalization_bound_exceeded=True,
+        phase="finalization",
+        phase_deadline_epoch=1000,
+        launch_method="process-group", process_group_id=4242,
+        workload_pid="4242", workload_start=[1, 2],
+    )
+    node.write_json(run / "lease.json", lease)
+    node.write_json(run / "wrapper-identity.json", {
+        "pid": 4242, "start": [1, 2], "process_group_id": 4242,
+    })
+    holder = node.try_lock(run / "holder.lock")
+    assert holder is not None
+    node.write_json(run / "result.json", {
+        "returncode": 130, "timed_out": False, "status": "cancelled",
+        "reason": "finalization-bound-exceeded",
+        "finalization_bound_exceeded": True,
+    })
+    _patch_workload_lost_release(monkeypatch, node)
+    proofs = []
+    monkeypatch.setattr(
+        node, "_workload_identity_is_gone",
+        lambda *_args, **_kwargs: proofs.append(True) or True,
+    )
+
+    try:
+        assert node.reap_workload_lost(
+            managed, now=1000 + node.WORKLOAD_LOST_HARVEST_GRACE_SECONDS,
+        ) == []
+        assert proofs == [], "a live holder must prevent reaping before the tree proof"
+    finally:
+        holder.close()
+
+    assert node.reap_workload_lost(
+        managed, now=1000 + node.WORKLOAD_LOST_HARVEST_GRACE_SECONDS,
+    ) == [(None, "finalization-bound-exceeded-released")]
+    released = node.read_json(run / "lease.json")
+    assert released["state"] == "released"
+    assert released["release_reason"] == "cancelled"
+    assert released["finalization_bound_exceeded"] is True
+    assert len(proofs) == 2, "reaper must re-prove the tree under the queue lock"
+
+
+def test_finalization_bound_reaper_keeps_real_sessioned_grandchild_and_token(
+        tmp_path, monkeypatch):
+    lease_id = "c" * 32
+    node, managed, run, _lease = _workload_lost_run(
+        tmp_path, monkeypatch, run_id=lease_id,
+    )
+    acquired_at = time.time()
+    grandchild_pid_path = tmp_path / "grandchild.pid"
+    env = dict(os.environ)
+    env[node._LEASE_ENV_MARKER] = lease_id
+    launch_grandchild = (
+        "import subprocess,sys,time; from pathlib import Path; "
+        "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)',"
+        "],start_new_session=True); "
+        "Path(sys.argv[1]).write_text(str(child.pid)); time.sleep(0.2)"
+    )
+    wrapper = subprocess.Popen(
+        [sys.executable, "-c", launch_grandchild, str(grandchild_pid_path)],
+        env=env, start_new_session=True,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        wrapper_identity = None
+        identity_deadline = time.monotonic() + 5
+        while time.monotonic() < identity_deadline:
+            wrapper_identity = node._process_group_identity(wrapper.pid)
+            if wrapper_identity is not None:
+                break
+            time.sleep(0.01)
+        assert wrapper_identity is not None
+        wrapper.wait(timeout=5)
+        grandchild_pid = int(grandchild_pid_path.read_text(encoding="ascii"))
+        start = wrapper_identity[1]
+
+        lease = node.read_json(run / "lease.json")
+        lease.update(
+            state="draining", release_reason="cancelled",
+            finalization_bound_exceeded=True, phase="finalization",
+            phase_deadline_epoch=1000, acquired_at=acquired_at,
+            launch_method="process-group",
+            process_group_id=wrapper.pid, workload_pid=str(wrapper.pid),
+            workload_start=[start[0], start[1]], token_index=0,
+            members=[{"pid": wrapper.pid, "start": [start[0], start[1]]}],
+        )
+        node.write_json(run / "lease.json", lease)
+        node.write_json(run / "wrapper-identity.json", {
+            "pid": wrapper.pid, "start": [start[0], start[1]],
+            "process_group_id": wrapper.pid,
+        })
+        (run / "holder.lock").touch()
+        node.write_json(run / "result.json", {
+            "returncode": 17, "timed_out": False, "status": "died",
+            "reason": "finalization-bound-exceeded",
+            "finalization_bound_exceeded": True,
+        })
+
+        _patch_workload_lost_release(monkeypatch, node)
+        assert node.reap_workload_lost(
+            managed, now=1000 + node.WORKLOAD_LOST_HARVEST_GRACE_SECONDS,
+        ) == []
+        assert node.read_json(run / "lease.json")["state"] == "draining"
+        assert node.reserved_token_indexes(managed, token_pool_size=1) == ({0}, None)
+
+        os.kill(grandchild_pid, signal.SIGTERM)
+        child_deadline = time.monotonic() + 5
+        while time.monotonic() < child_deadline:
+            if node._pid_exists(grandchild_pid) is False:
+                break
+            time.sleep(0.02)
+        assert node._pid_exists(grandchild_pid) is False
+        assert node.reap_workload_lost(
+            managed, now=1000 + node.WORKLOAD_LOST_HARVEST_GRACE_SECONDS,
+        ) == [(None, "finalization-bound-exceeded-released")]
+        assert node.read_json(run / "lease.json")["state"] == "released"
+        assert node.reserved_token_indexes(managed, token_pool_size=1) == (set(), None)
+    finally:
+        if wrapper.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(wrapper.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.SubprocessError):
+                wrapper.wait(timeout=2)
+        try:
+            pid = int(grandchild_pid_path.read_text(encoding="ascii"))
+        except (OSError, ValueError):
+            pid = None
+        if pid is not None and node._pid_exists(pid) is not False:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("captured_from", ["pending-result", "exit-json"])
+def test_dead_started_workload_preserves_captured_exit(
+        tmp_path, monkeypatch, captured_from):
+    import builtins
+
+    node, managed, run, _lease = _workload_lost_run(tmp_path, monkeypatch)
+    _patch_dead_workload(monkeypatch, node)
+    monkeypatch.setattr(
+        builtins, "_GOALFLIGHT_REMOTE_CI_AUTHORITY",
+        str(tmp_path / "authority.json"), raising=False,
+    )
+    lease = node.read_json(run / "lease.json")
+    expected = {
+        "returncode": 0, "timed_out": False, "status": "completed",
+        "command_started": True, "exit_known": True,
+        "peak_footprint_bytes": None,
+    }
+    if captured_from == "pending-result":
+        lease["pending_result"] = expected
+        node.write_json(run / "lease.json", lease)
+    else:
+        node.write_json(run / "exit.json", {"pid": 40, "returncode": 0, "signal": None})
+
+    assert node.reap_workload_lost(managed, now=1000) == [
+        (None, "workload-lost-grace"),
+    ]
+    assert node.reap_workload_lost(managed, now=1061) == [
+        (None, "workload-result-recovered"),
+    ]
+    assert node.read_json(run / "result.json") == expected
+    recovered = node.read_json(run / "lease.json")
+    assert recovered["state"] == "draining"
+    assert recovered["release_reason"] == "workload-lost"
+    assert recovered["workload_lost_since"] == 1061
+
+    status = node.dispatch({
+        "operation": "status", "managed_root": str(managed), "box": "b",
+        "p_cores": 4, "token_pool_size": 1, "run_dir": str(run),
+        "lease_token": "tok",
+    })
+    assert status["result"]["status"] == "completed"
+    assert isinstance(
+        node.read_json(run / "lease.json")["workload_lost_harvested_at"],
+        (int, float),
+    )
+
+
+@pytest.mark.parametrize("reused", [False, True], ids=["live", "pid-reused"])
+def test_live_or_reused_workload_identity_is_untouched(tmp_path, monkeypatch, reused):
+    node, managed, run, _lease = _workload_lost_run(tmp_path, monkeypatch, lost_since=0)
+    before = node.read_json(run / "lease.json")
+    monkeypatch.setattr(node, "_pid_exists", lambda _pid: True)
+    monkeypatch.setattr(node, "_start_time", lambda _pid: (9, 9) if reused else (1, 2))
+
+    assert node.reap_workload_lost(managed, now=1000) == []
+    assert node.read_json(run / "lease.json") == before
+    assert not (run / "result.json").exists()
+
+
+def test_dead_wrapper_with_live_child_does_not_publish_or_signal(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    node, managed, run, _lease = _workload_lost_run(
+        tmp_path, monkeypatch, lost_since=1000,
+    )
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    signals = []
+    child_start = [3, 4]
+    monkeypatch.setattr(
+        node, "_pid_exists", lambda pid: pid == child.pid,
+    )
+    monkeypatch.setattr(
+        node, "_verify_incarnation",
+        lambda pid, _start: pid == child.pid,
+    )
+    monkeypatch.setattr(
+        node, "_coalition_members", lambda _cid: [(child.pid, tuple(child_start))],
+    )
+    monkeypatch.setattr(
+        node, "_signal_incarnation", lambda *args, **kwargs: signals.append(args),
+    )
+    try:
+        assert node.reap_workload_lost(managed, now=1061) == []
+        lease = node.read_json(run / "lease.json")
+        assert lease["members"] == [
+            {"pid": child.pid, "start": child_start},
+        ]
+        assert not (run / "result.json").exists()
+        assert signals == []
+        assert child.poll() is None
+    finally:
+        child.terminate()
+        child.wait(timeout=5)
+
+
+@pytest.mark.parametrize("identity", ["missing", "unreadable"])
+def test_missing_or_unreadable_wrapper_identity_keeps_started_lease(
+        tmp_path, monkeypatch, identity):
+    node, managed, run, _lease = _workload_lost_run(
+        tmp_path, monkeypatch, lost_since=0,
+    )
+    path = run / "wrapper-identity.json"
+    if identity == "missing":
+        path.unlink()
+    else:
+        path.write_text("{", encoding="utf-8")
+    before = node.read_json(run / "lease.json")
+    _patch_dead_workload(monkeypatch, node)
+
+    assert node.reap_workload_lost(managed, now=1000) == []
+    assert node.read_json(run / "lease.json") == before
+    assert not (run / "result.json").exists()
+
+
+def test_unknown_workload_coalition_keeps_started_lease(tmp_path, monkeypatch):
+    node, managed, run, _lease = _workload_lost_run(
+        tmp_path, monkeypatch, lost_since=0,
+    )
+    before = node.read_json(run / "lease.json")
+    _patch_dead_workload(monkeypatch, node)
+    monkeypatch.setattr(node, "_coalition_members", lambda _cid: None)
+
+    assert node.reap_workload_lost(managed, now=1000) == []
+    assert node.read_json(run / "lease.json") == before
+    assert not (run / "result.json").exists()
+
+
+def test_existing_result_is_untouched_by_workload_lost_reaper(tmp_path, monkeypatch):
+    node, managed, run, _lease = _workload_lost_run(tmp_path, monkeypatch, lost_since=0)
+    original = {"status": "completed", "returncode": 0, "exit_known": True}
+    node.write_json(run / "result.json", original)
+    original["peak_footprint_bytes"] = None
+    before = node.read_json(run / "lease.json")
+    _patch_dead_workload(monkeypatch, node)
+
+    assert node.reap_workload_lost(managed, now=1000) == []
+    assert node.read_json(run / "lease.json") == before
+    assert node.read_json(run / "result.json") == original
+
+
+def test_real_result_arriving_during_workload_lost_grace_is_preserved(
+        tmp_path, monkeypatch):
+    node, managed, run, _lease = _workload_lost_run(tmp_path, monkeypatch)
+    _patch_dead_workload(monkeypatch, node)
+
+    assert node.reap_workload_lost(managed, now=1000) == [
+        (None, "workload-lost-grace"),
+    ]
+    original = {"status": "completed", "returncode": 0, "exit_known": True}
+    node.write_json(run / "result.json", original)
+    original["peak_footprint_bytes"] = None
+    before = node.read_json(run / "lease.json")
+
+    assert node.reap_workload_lost(managed, now=1061) == []
+    assert node.read_json(run / "lease.json") == before
+    assert node.read_json(run / "result.json") == original
+
+
+def test_owner_status_harvests_workload_lost_result_before_release(
+        tmp_path, monkeypatch):
+    import builtins
+    import goalflight_remote_ci_node as node
+
+    node, managed, run, _lease = _workload_lost_run(
+        tmp_path, monkeypatch, lost_since=1000,
+    )
+    _patch_dead_workload(monkeypatch, node)
+    _patch_workload_lost_release(monkeypatch, node)
+    monkeypatch.setattr(
+        builtins, "_GOALFLIGHT_REMOTE_CI_AUTHORITY",
+        str(tmp_path / "authority.json"), raising=False,
+    )
+    assert node.reap_workload_lost(managed, now=1061) == [(None, "workload-lost-result")]
+
+    status = node.dispatch({
+        "operation": "status", "managed_root": str(managed), "box": "b",
+        "p_cores": 4, "token_pool_size": 1, "run_dir": str(run),
+        "lease_token": "tok",
+    })
+    assert status["result"]["status"] == "workload-lost"
+    harvested_at = node.read_json(run / "lease.json")["workload_lost_harvested_at"]
+
+    assert node.reap_workload_lost(
+        managed, now=harvested_at + node.WORKLOAD_LOST_HARVEST_GRACE_SECONDS - 1,
+    ) == []
+    assert node.read_json(run / "lease.json")["state"] == "draining"
+    assert node.reap_workload_lost(
+        managed, now=harvested_at + node.WORKLOAD_LOST_HARVEST_GRACE_SECONDS,
+    ) == [
+        (None, "workload-lost-released"),
+    ]
+    assert node.read_json(run / "lease.json")["state"] == "released"
+    assert node.read_json(run / "result.json")["status"] == "workload-lost"
+
+
+def test_reap_cancels_a_proven_dead_owner_instead_of_reporting_owned(tmp_path, monkeypatch):
+    """A gone owner pid, or a mismatched start token, is not still owned.
+
+    Reap cancels through the node. It does not require this process to be the
+    original owner. An unknown owner probe still does not cancel.
+    """
+    runner = RemoteRunner(_config(tmp_path), executor=lambda argv, env, timeout: None)
+    record = {
+        "state": "draining",
+        "lease_id": "f8b61f189c614d088ee3de966f8dd14f",
+        "lease_token": "lease-token",
+        "run_directory": "/managed/runs/f8b61f189c614d088ee3de966f8dd14f",
+        "owner_host": socket.gethostname(),
+        "owner_pid": 3278,
+        "owner_start_token": "owner-start",
+        "owner_identity": "owner",
+        "remote_run": {
+            "host": "studio-1.example",
+            "pid": "354",
+            "start_token": "start-token",
+            "run_dir": "/managed/runs/f8b61f189c614d088ee3de966f8dd14f",
+        },
+    }
+    calls = []
+
+    class Node:
+        def call(self, operation, **kwargs):
+            calls.append(operation)
+            if operation == "list":
+                return [dict(record)]
+            if operation == "cancel":
+                return {"status": "cleared"}
+            raise AssertionError(operation)
+
+    runner.nodes = {"box-a": Node()}
+    monkeypatch.setattr(runner, "_node_for_lease", lambda node, record: node)
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_args: False)
+    assert runner.reap() == [{
+        "box": "box-a",
+        "lease_id": record["lease_id"],
+        "status": "cleared",
+    }]
+    assert calls == ["list", "cancel"]
+    calls.clear()
+    monkeypatch.setattr(ci.goalflight_compat, "process_identity_matches", lambda *_args: None)
+    assert runner.reap() == [{
+        "box": "box-a",
+        "lease_id": record["lease_id"],
+        "status": "unknown",
+    }]
+    assert calls == ["list"]
+
+
+def test_failed_detached_spawn_can_release_without_a_workload(tmp_path, monkeypatch):
     import goalflight_remote_ci_node as node
 
     run = tmp_path / "run"
     run.mkdir()
-    state = {"lease_id": "abc", "state": "running"}
+    state = {"lease_id": "d" * 32, "state": "running"}
     (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
 
-    def submit(argv, **kwargs):
-        del kwargs
-        if argv[:2] == ["launchctl", "list"]:
-            return type("R", (), {"returncode": 0, "stderr": "", "stdout": ""})()
-        return type("R", (), {
-            "returncode": 1, "stderr": "service is not loaded\n", "stdout": ""})()
+    def fail_spawn(*_args, **_kwargs):
+        raise OSError("spawn refused")
 
-    monkeypatch.setattr(node.subprocess, "run", submit)
-    assert "not loaded" in node._submit_workload(run, state, ["/bin/true"], {}, "")
+    monkeypatch.setattr(node, "_spawn_detached", fail_spawn)
+    monkeypatch.setattr(node, "_all_pids", lambda: [])
+    assert node._submit_workload(run, state, ["/bin/true"], {}, "") == "spawn refused"
     assert state.get("launch_rejected") is True
     assert node.clear_tree(tmp_path, state, run) is True
 
@@ -4072,12 +11047,12 @@ def test_missing_holder_coalition_does_not_signal_outside_the_wrapper(tmp_path, 
     (run / "wrapper-identity.json").write_text(json.dumps(
         {"pid": 4242, "start": [1, 2], "coalition_id": 100}), encoding="utf-8")
     killed = []
-    monkeypatch.setattr(node, "_job_view", lambda label: "absent")
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: "absent")
     monkeypatch.setattr(node, "_same_process", lambda pid, started: True)
     monkeypatch.setattr(node, "_coalition_id", lambda pid: 100)
     monkeypatch.setattr(node, "_coalition_members",
                         lambda cid: [(4242, (1, 2)), (99991, (3, 4))])
-    monkeypatch.setattr(node, "_remove_job", lambda label: True)
+    monkeypatch.setattr(node, "_remove_job", lambda label, **_kwargs: True)
     monkeypatch.setattr(node.os, "kill", lambda pid, sig: killed.append(pid))
     assert node.clear_tree(tmp_path, state, run) is False
     assert killed == []
@@ -4100,7 +11075,7 @@ def test_dead_wrapper_with_an_empty_coalition_can_release(tmp_path, monkeypatch)
     (run / "wrapper-identity.json").write_text(json.dumps(
         {"pid": 4242, "start": [1, 2], "coalition_id": 100,
          "boot_session": "boot-a"}), encoding="utf-8")
-    monkeypatch.setattr(node, "_job_view", lambda label: "absent")
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: "absent")
     monkeypatch.setattr(node, "cwd_intruders", lambda paths, **_kwargs: [])
     monkeypatch.setattr(node, "cwd_snapshot", lambda: [])
     monkeypatch.setattr(node, "_same_process", lambda pid, started: False)
@@ -4123,7 +11098,7 @@ def test_dead_wrapper_with_an_unreadable_coalition_is_not_empty(tmp_path, monkey
     (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
     (run / "wrapper-identity.json").write_text(json.dumps(
         {"pid": 4242, "start": [1, 2], "coalition_id": 100}), encoding="utf-8")
-    monkeypatch.setattr(node, "_job_view", lambda label: "absent")
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: "absent")
     monkeypatch.setattr(node, "cwd_intruders", lambda paths, **_kwargs: [])
     monkeypatch.setattr(node, "cwd_snapshot", lambda: [])
     monkeypatch.setattr(node, "_same_process", lambda pid, started: False)
@@ -4148,12 +11123,12 @@ def test_stale_listing_does_not_adopt_a_reused_pid(tmp_path, monkeypatch):
         {"pid": 50, "start": [1, 2], "coalition_id": 100,
          "boot_session": "boot-a"}), encoding="utf-8")
     killed = []
-    monkeypatch.setattr(node, "_job_view", lambda label: ("running", 50, None))
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: ("running", 50, None))
     monkeypatch.setattr(node, "_stable_identity", lambda pid: ((9, 9), 777, "boot-a"))
     monkeypatch.setattr(node, "_same_process", lambda pid, started: tuple(started) == (9, 9))
     monkeypatch.setattr(node, "_coalition_id", lambda pid: 5)
     monkeypatch.setattr(node, "_coalition_members", lambda cid: [(50, (9, 9))])
-    monkeypatch.setattr(node, "_remove_job", lambda label: False)
+    monkeypatch.setattr(node, "_remove_job", lambda label, **_kwargs: False)
     monkeypatch.setattr(node.os, "kill", lambda pid, sig: killed.append((pid, sig)))
     assert node.clear_tree(tmp_path, state, run) is False
     assert state.get("coalition_id") != 777
@@ -4173,7 +11148,7 @@ def test_reused_job_pid_is_not_adopted(tmp_path, monkeypatch):
     (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
     calls = {"n": 0}
 
-    def job_view(label):
+    def job_view(label, **_kwargs):
         del label
         calls["n"] += 1
         if calls["n"] == 1:
@@ -4185,11 +11160,839 @@ def test_reused_job_pid_is_not_adopted(tmp_path, monkeypatch):
     monkeypatch.setattr(node, "_stable_identity", lambda pid: ((1, 2), 777, "boot-a"))
     monkeypatch.setattr(node, "_coalition_id", lambda pid: 5)
     monkeypatch.setattr(node, "_coalition_members", lambda cid: [])
-    monkeypatch.setattr(node, "_remove_job", lambda label: False)
+    monkeypatch.setattr(node, "_remove_job", lambda label, **_kwargs: False)
     monkeypatch.setattr(node.os, "kill", lambda pid, sig: killed.append((pid, sig)))
     assert node.clear_tree(tmp_path, state, run) is False
     assert state.get("coalition_id") != 777
     assert killed == []
+
+
+def _unmatched_started_process_group(tmp_path, monkeypatch, *, members):
+    import builtins
+    import goalflight_remote_ci_node as node
+
+    lease_id = "a" * 32
+    lease_token = "lease-token"
+    managed = tmp_path / "managed"
+    root = managed / "admission"
+    run = managed / "runs" / lease_id
+    root.mkdir(parents=True)
+    run.mkdir(parents=True)
+    remote = {
+        "host": "box-a", "pid": "44", "start_token": "holder-start",
+        "run_dir": str(run), "lease_id": lease_id,
+        "lease_token": lease_token,
+    }
+    state = {
+        "schema": "goalflight.remote-ci.lease.v1",
+        "lease_id": lease_id, "lease_token": lease_token,
+        "state": "draining", "repo": "goal-flight", "token_index": 0,
+        "remote_run": remote,
+        "launch_method": "process-group", "workload_pid": "4242",
+        "workload_start": [1, 2], "process_group_id": 4242,
+        "command_started": True, "exit_known": True, "exit_code": 130,
+        "job_remove_pending": True,
+        "pending_result": {
+            "returncode": 130, "timed_out": False,
+            "status": "cancelled", "command_started": True,
+        },
+    }
+    owner = {
+        "owner_host": "controller", "owner_pid": 123,
+        "owner_start_token": "controller-start",
+        "owner_identity": "controller:123",
+    }
+    (root / "queue.lock").touch()
+    (run / "command.lock").touch()
+    (run / "command-started").touch()
+    (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
+    (run / "owner.json").write_text(json.dumps(owner), encoding="utf-8")
+    node._store_members(run, state, members)
+    monkeypatch.setattr(
+        builtins, "_GOALFLIGHT_REMOTE_CI_AUTHORITY",
+        str(tmp_path / "authority.json"), raising=False,
+    )
+    monkeypatch.setattr(node, "_process_group_matches", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(node, "_pid_exists", lambda pid: int(pid) != 4242)
+    return node, managed, root, run, state, remote
+
+
+def _stub_unreadable_lease_processes(
+        node, monkeypatch, *, pids, starts, parents=None, readable=(), marked=()):
+    monkeypatch.setattr(node, "_all_pids", lambda: list(pids))
+
+    def process_info(pid):
+        pid = int(pid)
+        if pid not in readable:
+            return None
+        return node.os.getuid(), pid, starts.get(pid, (1, 0))
+
+    def process_marker(pid, _lease_id, **_kwargs):
+        pid = int(pid)
+        if pid in marked:
+            return True
+        return False if pid in readable else None
+
+    monkeypatch.setattr(node, "_process_info", process_info)
+    monkeypatch.setattr(node, "_kinfo_effective_uid", lambda _pid: None)
+    monkeypatch.setattr(node, "_pid_exists", lambda pid: int(pid) != 4242)
+    monkeypatch.setattr(node.os, "kill", lambda *_args: None)
+    monkeypatch.setattr(
+        node, "_process_has_lease_marker", process_marker,
+    )
+    snapshots = {
+        int(pid): (tuple(starts[pid]), int(parent))
+        for pid, parent in (parents or {}).items() if pid in starts
+    }
+    monkeypatch.setattr(
+        node, "_unreadable_process_snapshot", lambda pid, **_kwargs: snapshots.get(int(pid)),
+    )
+
+
+def test_dead_unmatched_process_group_releases_and_operator_clear_finishes(
+        tmp_path, monkeypatch):
+    member = (4243, (3, 4))
+    node, managed, _root, run, _state, remote = _unmatched_started_process_group(
+        tmp_path, monkeypatch, members={member[0]: member[1]},
+    )
+    monkeypatch.setattr(node, "_lease_process_members", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(node, "_process_group_members", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(node, "_verify_incarnation", lambda *_args: False)
+    monkeypatch.setattr(node, "cwd_snapshot", lambda **_kwargs: [])
+    monkeypatch.setattr(node, "cwd_intruders", lambda *_args, **_kwargs: [])
+    request = {
+        "operation": "clear", "managed_root": str(managed),
+        "box": "box-a", "p_cores": 8, "token_pool_size": 8,
+        "run_dir": str(run), "lease_token": "lease-token",
+        "identity": remote,
+    }
+
+    assert node.dispatch(request)["status"] == "cleared"
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["state"] == "released"
+    assert lease["identity_status"] == "dead"
+    assert lease["job_remove_pending"] is False
+    assert lease["members"] == []
+    assert node.dispatch(request)["status"] == "finished"
+
+
+def test_prelease_unreadable_process_chain_does_not_block_operator_clear(
+        tmp_path, monkeypatch):
+    node, managed, _root, run, state, remote = _unmatched_started_process_group(
+        tmp_path, monkeypatch, members={},
+    )
+    state.update(acquired_at=2_000.0, launch_intent_at=2_010.0)
+    node.write_json(run / "lease.json", state)
+    _stub_unreadable_lease_processes(
+        node, monkeypatch, pids=[9001, 9002],
+        parents={9001: 9002, 9002: 9003, 9003: 1},
+        starts={9001: (1_699, 0), 9002: (1_698, 0)},
+        readable=(9003,),
+    )
+    monkeypatch.setattr(node, "_process_group_members", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(node, "cwd_snapshot", lambda **_kwargs: [])
+    monkeypatch.setattr(node, "cwd_intruders", lambda *_args, **_kwargs: [])
+    request = {
+        "operation": "clear", "managed_root": str(managed),
+        "box": "box-a", "p_cores": 8, "token_pool_size": 8,
+        "run_dir": str(run), "lease_token": "lease-token",
+        "identity": remote,
+    }
+
+    assert node.dispatch(request)["status"] == "cleared"
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["state"] == "released"
+    assert lease["members"] == []
+    assert node.dispatch(request)["status"] == "finished"
+
+
+def test_unreadable_process_299_seconds_before_lease_stays_unknown(
+        tmp_path, monkeypatch):
+    node, _managed, _root, _run, state, _remote = _unmatched_started_process_group(
+        tmp_path, monkeypatch, members={},
+    )
+    state.update(acquired_at=2_000.0, launch_intent_at=2_010.0)
+    _stub_unreadable_lease_processes(
+        node, monkeypatch, pids=[9301, 9302],
+        starts={9301: (1_701, 0), 9302: (1_700, 0)},
+        readable=(9303,),
+    )
+
+    assert node._lease_process_members(state["lease_id"], state=state) is None
+    assert state["_census_unknown_pids"] == [9301]
+
+
+def test_postlease_unreadable_process_keeps_lease_and_names_blocker(
+        tmp_path, monkeypatch):
+    node, _managed, root, run, state, _remote = _unmatched_started_process_group(
+        tmp_path, monkeypatch, members={},
+    )
+    state.update(acquired_at=2_000.0, launch_intent_at=2_010.0)
+    node.write_json(run / "lease.json", state)
+    _stub_unreadable_lease_processes(
+        node, monkeypatch, pids=[9101, 9102],
+        starts={9101: (2_005, 0), 9102: (1_900, 0)},
+        readable=(9103,),
+    )
+    events = []
+    monkeypatch.setattr(node, "audit", lambda _root, event: events.append(dict(event)))
+
+    result = node.finish_dead_workload(root, run, state, "operator-clear")
+
+    assert result["status"] == "unknown"
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["state"] == "draining"
+    kept = next(event for event in events if event.get("result") == "kept")
+    assert kept["blocking_pids"] == [9101]
+
+
+def test_unreadable_process_without_start_time_stays_unknown(
+        tmp_path, monkeypatch):
+    node, _managed, _root, _run, state, _remote = _unmatched_started_process_group(
+        tmp_path, monkeypatch, members={},
+    )
+    state.update(acquired_at=2_000.0, launch_intent_at=2_010.0)
+    _stub_unreadable_lease_processes(
+        node, monkeypatch, pids=[9201, 9202],
+        starts={9201: None, 9202: None},
+    )
+
+    assert node._lease_process_members(state["lease_id"], state=state) is None
+    assert state["_census_unknown_pids"] == [9201]
+
+
+def _matched_draining_run(tmp_path, monkeypatch, *, leader_pid=73024, **updates):
+    import builtins
+    import goalflight_remote_ci_node as node
+
+    lease_id = "a" * 32
+    managed = tmp_path / "managed"
+    root = managed / "admission"
+    run = managed / "runs" / lease_id
+    root.mkdir(parents=True)
+    run.mkdir(parents=True)
+    (root / "queue.lock").touch()
+    (run / "command.lock").touch()
+    (run / "command-started").touch()
+    (run / "stdout").touch()
+    (run / "stderr").touch()
+    state = {
+        "schema": "goalflight.remote-ci.lease.v1",
+        "lease_id": lease_id, "lease_token": "lease-token",
+        "state": "draining", "repo": "goal-flight", "token_index": 0,
+        "launch_method": "process-group",
+        "workload_pid": str(leader_pid), "workload_start": [1, 2],
+        "process_group_id": leader_pid, "command_started": True,
+        "exit_known": True, "exit_code": -9,
+        "members": [{"pid": leader_pid, "start": [1, 2]}],
+        "remote_run": {
+            "host": "box-a", "pid": "44", "start_token": "holder-start",
+            "run_dir": str(run), "lease_id": lease_id,
+            "lease_token": "lease-token",
+        },
+    }
+    state.update(updates)
+    node.write_json(run / "lease.json", state)
+    node.write_json(run / "owner.json", {"owner_host": "controller"})
+    node.write_json(run / "wrapper-identity.json", {
+        "pid": leader_pid, "start": [1, 2], "process_group_id": leader_pid,
+    })
+    monkeypatch.setattr(
+        builtins, "_GOALFLIGHT_REMOTE_CI_AUTHORITY",
+        str(tmp_path / "authority.json"), raising=False,
+    )
+    monkeypatch.setattr(node, "cwd_snapshot", lambda **_kwargs: [])
+    monkeypatch.setattr(node, "cwd_intruders", lambda *_args, **_kwargs: [])
+    return node, managed, root, run, leader_pid
+
+
+def _record_kill(node, monkeypatch, *, probe):
+    killed = []
+
+    def kill(pid, sig):
+        killed.append((int(pid), int(sig)))
+        if int(sig):
+            raise PermissionError(int(sig))
+        return probe(int(pid))
+
+    monkeypatch.setattr(node.os, "kill", kill)
+    return killed
+
+
+def _refuse_recorded_group_census(*_args, **_kwargs):
+    raise AssertionError("a reused leader's numeric group must not be censused")
+
+
+def _install_reused_root(node, monkeypatch, leader):
+    """The recorded pid is alive as another uid and leads that same number."""
+    root_uid = 0 if os.getuid() != 0 else 1
+    reused = (9, 9)
+
+    def process_info(pid):
+        if int(pid) == leader:
+            return (root_uid, leader, reused)
+        return None
+
+    monkeypatch.setattr(node, "_process_info", process_info)
+    monkeypatch.setattr(node, "_pid_exists", lambda pid: int(pid) == leader)
+    monkeypatch.setattr(node, "_all_pids", lambda: [leader])
+    monkeypatch.setattr(node, "_process_has_lease_marker", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(node, "_process_group_members", _refuse_recorded_group_census)
+    return root_uid
+
+
+def _install_dead_group(node, monkeypatch):
+    monkeypatch.setattr(node, "_all_pids", lambda: [])
+    monkeypatch.setattr(node, "_process_info", lambda _pid: None)
+    monkeypatch.setattr(node, "_pid_exists", lambda _pid: False)
+    monkeypatch.setattr(node, "_process_group_members", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        node, "_process_has_lease_marker", lambda *_args, **_kwargs: False,
+    )
+
+
+def test_reused_root_pid_releases_without_signalling(tmp_path, monkeypatch):
+    node, _managed, root, run, leader = _matched_draining_run(tmp_path, monkeypatch)
+    _install_reused_root(node, monkeypatch, leader)
+    killed = _record_kill(node, monkeypatch, probe=lambda _pid: None)
+
+    assert node._recorded_leader_disposition(leader, (1, 2)) == "reused"
+    assert node._live_process_leads_group(leader, leader) is True
+    assert node._process_group_is_gone(run, node.read_json(run / "lease.json")) is True
+    result = node.finish_dead_workload(root, run, {}, "reap")
+
+    assert result["status"] == "cleared"
+    assert node.read_json(run / "lease.json")["state"] == "released"
+    assert killed == []
+
+
+def test_reused_root_pid_reaper_releases_after_grace(tmp_path, monkeypatch):
+    node, managed, _root, run, leader = _matched_draining_run(tmp_path, monkeypatch)
+    _install_reused_root(node, monkeypatch, leader)
+    killed = _record_kill(node, monkeypatch, probe=lambda _pid: None)
+    grace = node.WORKLOAD_LOST_RESULT_GRACE_SECONDS
+    harvest = node.WORKLOAD_LOST_HARVEST_GRACE_SECONDS
+
+    assert node.reap_workload_lost(managed, now=1000) == [(None, "workload-lost-grace")]
+    assert node.read_json(run / "lease.json")["state"] == "draining"
+    assert not (run / "result.json").exists()
+    assert node.reap_workload_lost(managed, now=1000 + grace - 1) == []
+    assert node.reap_workload_lost(managed, now=1000 + grace) == [
+        (None, "workload-result-recovered"),
+    ]
+    assert node.read_json(run / "lease.json")["state"] == "draining"
+    published = 1000 + grace
+    assert node.reap_workload_lost(managed, now=published + harvest - 1) == []
+    assert node.reap_workload_lost(managed, now=published + harvest) == [
+        (None, "workload-lost-released"),
+    ]
+    assert node.read_json(run / "lease.json")["state"] == "released"
+    assert killed == []
+
+
+def test_unreadable_other_uid_process_does_not_block_release(tmp_path, monkeypatch):
+    node, _managed, root, run, leader = _matched_draining_run(tmp_path, monkeypatch)
+
+    def deny(_pid):
+        raise PermissionError
+
+    monkeypatch.setattr(node, "_process_info", lambda _pid: None)
+    monkeypatch.setattr(node, "_kinfo_effective_uid", lambda _pid: None)
+    monkeypatch.setattr(node, "_pid_exists", lambda _pid: None)
+    monkeypatch.setattr(node, "_all_pids", lambda: [leader])
+    monkeypatch.setattr(node, "_process_has_lease_marker", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(node, "_process_group_members", _refuse_recorded_group_census)
+    killed = _record_kill(node, monkeypatch, probe=deny)
+    state = node.read_json(run / "lease.json")
+
+    assert node._process_is_other_uid(leader) is True
+    assert node._lease_process_members(state["lease_id"], state=state) == []
+    assert node._process_group_is_gone(run, state) is True
+    assert node.finish_dead_workload(root, run, state, "reap")["status"] == "cleared"
+    assert node.read_json(run / "lease.json")["state"] == "released"
+    assert all(sig == 0 for _pid, sig in killed)
+
+
+def test_unreadable_other_uid_probe_does_not_block_release(tmp_path, monkeypatch):
+    node, _managed, root, run, leader = _matched_draining_run(tmp_path, monkeypatch)
+    monkeypatch.setattr(node, "_process_info", lambda _pid: None)
+    monkeypatch.setattr(node, "_kinfo_effective_uid", lambda _pid: 0 if os.getuid() else 1)
+    monkeypatch.setattr(node, "_pid_exists", lambda _pid: True)
+    monkeypatch.setattr(node, "_all_pids", lambda: [leader])
+    monkeypatch.setattr(node, "_process_has_lease_marker", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(node, "_process_group_members", _refuse_recorded_group_census)
+    killed = _record_kill(node, monkeypatch, probe=lambda _pid: None)
+    state = node.read_json(run / "lease.json")
+
+    assert node._process_is_other_uid(leader) is True
+    assert node._lease_process_members(state["lease_id"], state=state) == []
+    assert node._process_group_is_gone(run, state) is True
+    assert node.finish_dead_workload(root, run, state, "reap")["status"] == "cleared"
+    assert node.read_json(run / "lease.json")["state"] == "released"
+    assert killed
+    assert all(sig == 0 for _pid, sig in killed)
+
+
+def test_unreadable_same_uid_process_keeps_draining_lease(tmp_path, monkeypatch):
+    node, _managed, root, run, leader = _matched_draining_run(tmp_path, monkeypatch)
+    monkeypatch.setattr(node, "_process_info", lambda _pid: None)
+    monkeypatch.setattr(node, "_kinfo_effective_uid", lambda _pid: os.getuid())
+    monkeypatch.setattr(node, "_pid_exists", lambda _pid: True)
+    monkeypatch.setattr(node, "_all_pids", lambda: [leader])
+    monkeypatch.setattr(node, "_process_has_lease_marker", lambda *_args, **_kwargs: None)
+    killed = _record_kill(node, monkeypatch, probe=lambda _pid: None)
+    state = node.read_json(run / "lease.json")
+
+    assert node._process_is_other_uid(leader) is False
+    assert node._recorded_leader_disposition(leader, (1, 2)) == "unknown"
+    assert node._lease_process_members(state["lease_id"], state=state) is None
+    assert node._process_group_is_gone(run, state) is False
+    assert node.finish_dead_workload(root, run, state, "reap")["status"] == "unknown"
+    lease = node.read_json(run / "lease.json")
+    assert lease["state"] == "draining"
+    assert not (run / "result.json").exists()
+    assert all(sig == 0 for _pid, sig in killed)
+
+
+def test_reused_leader_in_another_group_keeps_recorded_member(tmp_path, monkeypatch):
+    node, _managed, _root, run, leader = _matched_draining_run(tmp_path, monkeypatch)
+    root_uid = 0 if os.getuid() != 0 else 1
+    leftover = (leader + 2, (3, 4))
+
+    def process_info(pid):
+        if int(pid) == leader:
+            return (root_uid, leader + 1, (9, 9))
+        return None
+
+    def group_members(pgid, **_kwargs):
+        assert pgid == leader
+        return [leftover]
+
+    monkeypatch.setattr(node, "_process_info", process_info)
+    monkeypatch.setattr(node, "_pid_exists", lambda pid: int(pid) == leader)
+    monkeypatch.setattr(node, "_all_pids", lambda: [leader])
+    monkeypatch.setattr(node, "_process_has_lease_marker", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(node, "_process_group_members", group_members)
+    state = node.read_json(run / "lease.json")
+
+    assert node._live_process_leads_group(leader, leader) is False
+    members = node._workload_process_members(run, state)
+    assert leftover in members
+    assert node._process_group_is_gone(run, state) is False
+
+
+def test_finalization_before_deadline_is_not_released(tmp_path, monkeypatch):
+    node, _managed, root, run, _leader = _matched_draining_run(
+        tmp_path, monkeypatch,
+        phase="finalization", phase_deadline_epoch=time.time() + 3600,
+    )
+    _install_dead_group(node, monkeypatch)
+    cleared = []
+
+    def clear_tree(*_args, **_kwargs):
+        cleared.append(True)
+        return True
+
+    monkeypatch.setattr(node, "clear_tree", clear_tree)
+    result = node.finish_dead_workload(root, run, {}, "reap")
+
+    assert result["status"] == "unknown"
+    assert cleared == []
+    assert not (run / "result.json").exists()
+    assert node.read_json(run / "lease.json")["state"] == "draining"
+
+
+def test_finalization_with_published_result_can_release(tmp_path, monkeypatch):
+    node, _managed, root, run, _leader = _matched_draining_run(
+        tmp_path, monkeypatch,
+        phase="finalization", phase_deadline_epoch=time.time() + 3600,
+    )
+    node.write_json(run / "result.json", {
+        "status": "cancelled", "returncode": 130, "command_started": True,
+    })
+    _install_dead_group(node, monkeypatch)
+
+    assert node.finish_dead_workload(root, run, {}, "reap")["status"] == "cleared"
+    assert node.read_json(run / "lease.json")["state"] == "released"
+    assert node.read_json(run / "result.json")["status"] == "cancelled"
+
+
+def test_finalization_after_deadline_keeps_live_marker(tmp_path, monkeypatch):
+    node, _managed, root, run, leader = _matched_draining_run(
+        tmp_path, monkeypatch,
+        phase="finalization", phase_deadline_epoch=time.time() - 10,
+    )
+    child = leader + 1
+    started = (4, 5)
+
+    def process_info(pid):
+        if int(pid) == child:
+            return (os.getuid(), child, started)
+        return None
+
+    monkeypatch.setattr(node, "_process_info", process_info)
+    monkeypatch.setattr(node, "_pid_exists", lambda pid: int(pid) == child)
+    monkeypatch.setattr(node, "_all_pids", lambda: [child])
+    monkeypatch.setattr(
+        node, "_process_has_lease_marker",
+        lambda pid, _lease, **_kwargs: int(pid) == child,
+    )
+    killed = _record_kill(node, monkeypatch, probe=lambda _pid: None)
+    state = node.read_json(run / "lease.json")
+
+    assert node._lease_process_members(state["lease_id"], state=state) == [
+        (child, started),
+    ]
+    assert node.finish_dead_workload(root, run, {}, "reap")["status"] == "unknown"
+    assert node.read_json(run / "lease.json")["state"] == "draining"
+    assert not (run / "result.json").exists()
+    assert killed == []
+
+
+def test_finalization_after_deadline_releases_empty_marker_census(
+        tmp_path, monkeypatch):
+    node, _managed, root, run, _leader = _matched_draining_run(
+        tmp_path, monkeypatch,
+        phase="finalization", phase_deadline_epoch=time.time() - 10,
+    )
+    _install_dead_group(node, monkeypatch)
+
+    assert node.finish_dead_workload(root, run, {}, "reap")["status"] == "cleared"
+    released = node.read_json(run / "lease.json")
+    result = node.read_json(run / "result.json")
+    assert released["state"] == "released"
+    assert result["status"] == "died"
+    assert result["returncode"] == -9
+    assert result["finalization_bound_exceeded"] is True
+
+
+def test_kinfo_effective_uid_matches_self_and_launchd():
+    import goalflight_remote_ci_node as node
+
+    assert node._kinfo_effective_uid(os.getpid()) == os.getuid()
+    assert node._kinfo_effective_uid(1) == 0
+
+
+def test_footprint_census_uses_uid_pgid_start_process_info(monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    pid = os.getpid()
+    info = node._process_info(pid)
+    assert isinstance(info, tuple) and len(info) == 3
+    real_pgid = os.getpgid(pid)
+    assert info[0] == os.getuid()
+    assert info[1] == real_pgid
+    assert isinstance(info[2], tuple) and len(info[2]) == 2
+    assert info[2] == node._start_time(pid)
+    monkeypatch.setattr(node, "_all_pids", lambda: [pid])
+    monkeypatch.setattr(
+        node, "_process_cpu_usage",
+        lambda _pid, _started, *, footprint=False: (1.0, 4096, "self") if footprint else 1.0,
+    )
+    sample = {}
+    state = {"process_group_id": real_pgid, "lease_id": "ab" * 16, "members": []}
+
+    sampled = node._sample_workload_cpu(None, state, {}, footprint_sample=sample)
+
+    assert sample["members"] == {pid: info[2]}
+    assert sample["readable"] == 1
+    assert sample["footprint_bytes"] == 4096
+    assert sampled == 1.0
+
+
+def test_unmatched_process_group_with_live_recorded_member_stays_draining(
+        tmp_path, monkeypatch):
+    member = (4243, (3, 4))
+    node, _managed, root, run, state, _remote = _unmatched_started_process_group(
+        tmp_path, monkeypatch, members={member[0]: member[1]},
+    )
+    monkeypatch.setattr(node, "_lease_process_members", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        node, "_verify_incarnation",
+        lambda pid, _started: int(pid) == member[0],
+    )
+    monkeypatch.setattr(node, "_process_group_members", lambda *_args, **_kwargs: [])
+
+    result = node.finish_dead_workload(root, run, state, "operator-clear")
+
+    assert result["status"] == "unknown"
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["state"] == "draining"
+    assert lease["job_remove_pending"] is True
+
+
+def test_unmatched_process_group_with_unprovable_member_stays_draining(
+        tmp_path, monkeypatch):
+    member = (4243, (3, 4))
+    node, _managed, root, run, state, _remote = _unmatched_started_process_group(
+        tmp_path, monkeypatch, members={member[0]: member[1]},
+    )
+    monkeypatch.setattr(node, "_lease_process_members", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(node, "_process_group_members", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(node, "_process_is_other_uid", lambda _pid: None)
+    monkeypatch.setattr(
+        node, "_verify_incarnation",
+        lambda pid, _started: False if int(pid) == 4242 else None,
+    )
+
+    result = node.finish_dead_workload(root, run, state, "operator-clear")
+
+    assert result["status"] == "unknown"
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["state"] == "draining"
+    assert lease["job_remove_pending"] is True
+
+
+def test_live_group_cleanup_preserves_saved_member_for_dead_unmatched_pass(
+        tmp_path, monkeypatch):
+    member = (4243, (3, 4))
+    visible = (4244, (5, 6))
+    leader = (4242, (1, 2))
+    node, managed, _root, run, state, _remote = _unmatched_started_process_group(
+        tmp_path, monkeypatch, members={member[0]: member[1]},
+    )
+    matches = [(leader[0], leader[1], 4242), None]
+
+    def process_group_matches(*_args, **_kwargs):
+        return matches.pop(0) if matches else None
+
+    phase = {"leader_dead": False}
+
+    def verify_incarnation(pid, _started):
+        pid = int(pid)
+        if not phase["leader_dead"]:
+            return None if pid == visible[0] else True
+        return pid == member[0]
+
+    monkeypatch.setattr(node, "_process_group_matches", process_group_matches)
+    monkeypatch.setattr(node, "_verify_incarnation", verify_incarnation)
+    monkeypatch.setattr(
+        node, "_workload_process_members",
+        lambda *_args, **_kwargs: [leader, visible],
+    )
+    monkeypatch.setattr(node.os, "kill", lambda *_args: None)
+    monkeypatch.setattr(node, "TREE_GRACE_SECONDS", 0)
+
+    assert node.clear_tree(managed, state, run) is False
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert member[0] in {item["pid"] for item in lease["members"]}
+
+    phase["leader_dead"] = True
+    monkeypatch.setattr(
+        node, "_workload_process_members", lambda *_args, **_kwargs: [],
+    )
+    monkeypatch.setattr(node, "_process_group_members", lambda *_args, **_kwargs: [])
+
+    assert node.clear_tree(managed, state, run) is False
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["state"] == "draining"
+    assert lease["job_remove_pending"] is True
+
+
+def test_unmatched_cleanup_persists_live_member_across_two_clears(
+        tmp_path, monkeypatch):
+    member = (4243, (3, 4))
+    node, managed, _root, run, state, _remote = _unmatched_started_process_group(
+        tmp_path, monkeypatch, members={},
+    )
+    censuses = iter([[member], []])
+    monkeypatch.setattr(
+        node, "_workload_process_members",
+        lambda *_args, **_kwargs: next(censuses, []),
+    )
+    monkeypatch.setattr(node, "_process_group_members", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        node, "_verify_incarnation",
+        lambda pid, _started: int(pid) == member[0],
+    )
+
+    assert node.clear_tree(managed, state, run) is False
+    # Re-read the persisted lease for the second clear. The child has escaped
+    # the marker census, but its saved incarnation must still prevent release.
+    second_state = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert second_state["job_remove_pending"] is True
+    assert node.clear_tree(managed, second_state, run) is False
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["job_remove_pending"] is True
+    assert lease["members"] == [{"pid": member[0], "start": list(member[1])}]
+
+
+def test_marker_census_member_persists_when_group_census_is_unknown(
+        tmp_path, monkeypatch):
+    member = (4243, (3, 4))
+    node, _managed, _root, run, state, _remote = _unmatched_started_process_group(
+        tmp_path, monkeypatch, members={},
+    )
+    monkeypatch.setattr(
+        node, "_lease_process_members", lambda *_args, **_kwargs: [member],
+    )
+    monkeypatch.setattr(
+        node, "_process_info",
+        lambda _pid: (node.os.getuid(), 4242, member[1]),
+    )
+    monkeypatch.setattr(
+        node, "_process_group_members", lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        node, "_verify_incarnation",
+        lambda pid, _started: int(pid) == member[0],
+    )
+
+    assert node._clear_process_group(run, state) is False
+    assert state["state"] == "draining"
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["state"] == "draining"
+    assert lease["members"] == [
+        {"pid": member[0], "start": list(member[1])},
+    ]
+
+
+def test_workload_lost_reaper_persists_observed_process_group_member(
+        tmp_path, monkeypatch):
+    member = (4243, (3, 4))
+    node, managed, _root, run, state, _remote = _unmatched_started_process_group(
+        tmp_path, monkeypatch, members={},
+    )
+    state["workload_lost_since"] = 0
+    node.write_json(run / "lease.json", state)
+    node.write_json(run / "result.json", {
+        "status": "workload-lost", "workload_lost_at": 0,
+    })
+    monkeypatch.setattr(
+        node, "_workload_process_members", lambda *_args, **_kwargs: [member],
+    )
+    monkeypatch.setattr(node, "_process_group_members", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        node, "_verify_incarnation",
+        lambda pid, _started: int(pid) == member[0],
+    )
+
+    assert node.reap_workload_lost(managed, now=1000) == []
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["members"] == [{"pid": member[0], "start": list(member[1])}]
+
+
+def test_remember_identity_does_not_overwrite_persisted_members_from_stale_state(
+        tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    member = (4243, (3, 4))
+    node, _managed, _root, run, state, _remote = _unmatched_started_process_group(
+        tmp_path, monkeypatch, members={},
+    )
+    monkeypatch.setattr(
+        node, "_verify_incarnation",
+        lambda pid, _started: int(pid) == member[0],
+    )
+    monkeypatch.setattr(
+        node, "_pid_exists", lambda pid: int(pid) == member[0],
+    )
+    node._store_members(run, state, {member[0]: member[1]})
+    stale_state = dict(state, members=[])
+
+    node._remember_identity(run, stale_state)
+
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["members"] == [{"pid": member[0], "start": list(member[1])}]
+
+
+def test_unmatched_group_census_persists_unmarked_member_across_passes(
+        tmp_path, monkeypatch):
+    member = (4243, (3, 4))
+    node, _managed, _root, run, state, _remote = _unmatched_started_process_group(
+        tmp_path, monkeypatch, members={},
+    )
+    group_censuses = iter([[member], []])
+    monkeypatch.setattr(
+        node, "_workload_process_members",
+        lambda *_args, **_kwargs: [],
+    )
+    monkeypatch.setattr(
+        node, "_process_group_members",
+        lambda *_args, **_kwargs: next(group_censuses, []),
+    )
+    monkeypatch.setattr(
+        node, "_verify_incarnation",
+        lambda pid, _started: int(pid) == member[0],
+    )
+
+    assert node._clear_process_group(run, state) is False
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["members"] == [
+        {"pid": member[0], "start": list(member[1])},
+    ]
+
+    # The child left the group and marker census, but the next pass reloads
+    # its saved incarnation from disk and cannot release while it is alive.
+    second_state = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert node._clear_process_group(run, second_state) is False
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["members"] == [
+        {"pid": member[0], "start": list(member[1])},
+    ]
+
+
+def test_clear_grace_census_persists_new_member_before_retry(
+        tmp_path, monkeypatch):
+    leader = (4242, (1, 2))
+    member = (4243, (3, 4))
+    node, _managed, _root, run, state, _remote = _unmatched_started_process_group(
+        tmp_path, monkeypatch, members={},
+    )
+    censuses = iter([[leader], [member]])
+    monkeypatch.setattr(
+        node, "_process_group_matches",
+        lambda *_args, **_kwargs: (leader[0], leader[1], leader[0]),
+    )
+    monkeypatch.setattr(
+        node, "_workload_process_members",
+        lambda *_args, **_kwargs: next(censuses, [member]),
+    )
+    monkeypatch.setattr(
+        node, "_verify_incarnation",
+        lambda pid, _started: int(pid) in {leader[0], member[0]},
+    )
+    monkeypatch.setattr(node.os, "kill", lambda *_args: None)
+    monkeypatch.setattr(node, "TREE_GRACE_SECONDS", 10)
+
+    assert node._clear_process_group(
+        run, state, deadline=time.monotonic() + 3.0,
+    ) is False
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert member[0] in {item["pid"] for item in lease["members"]}
+
+
+def test_identity_release_census_persists_live_coalition_member(
+        tmp_path, monkeypatch):
+    member = (4243, (3, 4))
+    node, _managed, _root, run, state, _remote = _unmatched_started_process_group(
+        tmp_path, monkeypatch, members={},
+    )
+    state.update(
+        launch_method="launchd", workload_pid="4242", workload_start=[1, 2],
+        coalition_id=55, coalition_boot_session="boot-a",
+    )
+    node.write_json(run / "lease.json", state)
+    monkeypatch.setattr(node, "_read_wrapper_identity", lambda *_args: {
+        "pid": 4242, "start": [1, 2], "coalition_id": 55,
+        "boot_session": "boot-a",
+    })
+    monkeypatch.setattr(
+        node, "_verify_incarnation",
+        lambda pid, _started: int(pid) == member[0],
+    )
+    monkeypatch.setattr(node, "_previous_boot_job_absent", lambda *_args: False)
+    monkeypatch.setattr(node, "_boot_session_id", lambda: "boot-a")
+    monkeypatch.setattr(node, "_coalition_members", lambda _cid: [member])
+    monkeypatch.setattr(
+        node, "_pid_exists", lambda pid: int(pid) == member[0],
+    )
+
+    assert node._identity_allows_release(run, state) is False
+    lease = json.loads((run / "lease.json").read_text(encoding="utf-8"))
+    assert lease["members"] == [
+        {"pid": member[0], "start": list(member[1])},
+    ]
 
 
 def test_command_timeout_does_not_prove_an_empty_tree(tmp_path, monkeypatch):
@@ -4214,31 +12017,39 @@ def test_command_timeout_does_not_prove_an_empty_tree(tmp_path, monkeypatch):
     assert node._remove_job("com.goalflight.remote-ci.abc") is False
 
 
-def test_unlisted_submit_is_not_an_empty_tree(tmp_path, monkeypatch):
+def test_detached_spawn_without_an_identity_is_killed_and_reaped(tmp_path, monkeypatch):
     import goalflight_remote_ci_node as node
 
     run = tmp_path / "run"
     run.mkdir()
-    state = {"lease_id": "abc", "state": "running"}
+    state = {"lease_id": "e" * 32, "state": "running"}
     (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
-    clock = {"t": 0.0}
+    class Process:
+        pid = 42
+        alive = True
 
-    def monotonic():
-        clock["t"] += 30.0
-        return clock["t"]
+        def poll(self):
+            return None if self.alive else 0
 
-    monkeypatch.setattr(node.time, "monotonic", monotonic)
-    monkeypatch.setattr(node.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(node.subprocess, "run", lambda argv, **kwargs: type("R", (), {
-        "returncode": 0, "stderr": "", "stdout": ""})())
-    monkeypatch.setattr(node, "_job_view", lambda label: "absent")
-    assert node._submit_workload(run, state, ["/bin/sleep", "1"], {}, "") is None
-    assert state.get("launch_submitted") is True
-    assert not state.get("launch_seen")
-    # The job was never listed. A live cwd is not an empty tree.
-    monkeypatch.setattr(node, "cwd_intruders", lambda paths, **_kwargs: [os.getpid()])
-    monkeypatch.setattr(node, "cwd_snapshot", lambda: [])
-    assert node.clear_tree(tmp_path, state, run) is False
+        def terminate(self):
+            self.alive = False
+
+        def wait(self, timeout=None):
+            self.alive = False
+            return 0
+
+    process = Process()
+    monkeypatch.setattr(node, "_spawn_detached", lambda *_args, **_kwargs: process)
+    monkeypatch.setattr(node, "_process_group_identity", lambda _pid: None)
+    monkeypatch.setattr(node, "_all_pids", lambda: [])
+    assert node._submit_workload(
+        run, state, ["/bin/sleep", "1"], {}, "",
+    ) == "workload process identity could not be recorded"
+    assert state["launch_method"] == "process-group"
+    assert state["launch_failed"] is True
+    assert process.alive is False
+    assert not (run / "workload-go").exists()
+    assert node.clear_tree(tmp_path, state, run) is True
 
 
 def test_unreadable_coalition_is_not_an_empty_sweep(tmp_path, monkeypatch):
@@ -4256,8 +12067,8 @@ def test_unreadable_coalition_is_not_an_empty_sweep(tmp_path, monkeypatch):
         "coalition_id": 4242,
         "holder_coalition_id": 7,
     }), encoding="utf-8")
-    monkeypatch.setattr(node, "_job_view", lambda label: "unknown")
-    monkeypatch.setattr(node, "_remove_job", lambda label: (_ for _ in ()).throw(
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: "unknown")
+    monkeypatch.setattr(node, "_remove_job", lambda label, **_kwargs: (_ for _ in ()).throw(
         AssertionError("unknown tree must not remove the job")))
     _sweep_unknown.clear()
     try:
@@ -4304,11 +12115,11 @@ def test_sweep_rechecks_incarnation_before_kill(tmp_path, monkeypatch):
 
     monkeypatch.setattr(node, "_boot_session_id", lambda: "boot-a")
     monkeypatch.setattr(node, "_coalition_id", coalition)
-    monkeypatch.setattr(node, "_job_view", lambda label: "absent")
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: "absent")
     monkeypatch.setattr(node, "_verify_incarnation", lambda pid, start: True)
     monkeypatch.setattr(node, "_coalition_members", lambda cid: [(4321, started)])
     monkeypatch.setattr(node, "_signal_incarnation", signal_incarnation)
-    monkeypatch.setattr(node, "_remove_job", lambda label: (_ for _ in ()).throw(
+    monkeypatch.setattr(node, "_remove_job", lambda label, **_kwargs: (_ for _ in ()).throw(
         AssertionError("live members must prevent job removal")))
     try:
         _sweep_managed_jobs(managed)
@@ -4324,9 +12135,9 @@ def test_dead_running_holder_removes_the_launchd_job(tmp_path, monkeypatch):
     node, managed, run, remote, owner = _dead_holder_request(
         tmp_path, monkeypatch, state_name="running", deadline_offset=3600)
     removes = {"n": 0}
-    monkeypatch.setattr(node, "_remove_job", lambda label: removes.__setitem__("n", removes["n"] + 1) or False)
+    monkeypatch.setattr(node, "_remove_job", lambda label, **_kwargs: removes.__setitem__("n", removes["n"] + 1) or False)
     monkeypatch.setattr(node, "_coalition_members", lambda cid: [])
-    monkeypatch.setattr(node, "_job_view", lambda label: "absent")
+    monkeypatch.setattr(node, "_job_view", lambda label, **_kwargs: "absent")
     result = node.dispatch({
         "operation": "cancel", "managed_root": str(managed), "box": "b",
         "p_cores": 4, "token_pool_size": 1, "run_dir": str(run),
@@ -4359,17 +12170,28 @@ def test_deadline_kill_of_a_dead_holder_records_deadline(tmp_path, monkeypatch):
         (run / "lease.json").write_text(json.dumps(state), encoding="utf-8")
         return run, state
 
-    run, state = make("noexit")
+    run, state = make(
+        "noexit", started_at=time.time() - 12, cpu_seconds=4.2,
+        cpu_timeout_seconds=100, cpu_accounting_fallback=False, last_progress=4096,
+    )
     assert node.finish_dead_workload(root, run, state, "deadline")["status"] == "cancelled"
     body = json.loads((run / "result.json").read_text(encoding="utf-8"))
-    assert body == {"returncode": 124, "timed_out": True, "status": "deadline"}
+    assert body["returncode"] == 124
+    assert body["timed_out"] is True
+    assert body["status"] == "killed-by-deadline"
+    assert body["deadline_kind"] == "unknown"
+    assert body["wall_seconds"] >= 12
+    assert body["cpu_seconds"] == 4.2
+    assert body["last_progress"] == 4096
 
     run, state = make("zero", exit_known=True, exit_code=0)
     node.finish_dead_workload(root, run, state, "deadline")
     body = json.loads((run / "result.json").read_text(encoding="utf-8"))
-    assert body["status"] == "deadline"
+    assert body["status"] == "killed-by-deadline"
     assert body["returncode"] == 124
     assert body["timed_out"] is True
+    assert body["deadline_kind"] == "unknown"
+    assert body["cpu_accounting"] == "unknown"
 
     run, state = make("kept")
     (run / "result.json").write_text(
@@ -4385,9 +12207,9 @@ def test_deadline_kill_of_a_dead_holder_records_deadline(tmp_path, monkeypatch):
     ("marker_state", "expected_indexes", "expected_reason"),
     [
         ("indexed", {0}, None),
-        ("legacy", None, "unknown-token-ownership"),
-        ("unreadable", None, "unknown-token-ownership"),
-        ("missing", None, "unknown-token-ownership"),
+        ("legacy", {0}, "unknown-token-ownership"),
+        ("unreadable", {0}, "unknown-token-ownership"),
+        ("missing", {0}, "unknown-token-ownership"),
     ],
 )
 def test_unreadable_admitted_lease_reserves_token_ownership(
@@ -4408,6 +12230,9 @@ def test_unreadable_admitted_lease_reserves_token_ownership(
     run.mkdir(parents=True)
     (run / "lease.json").write_text(json.dumps({
         "lease_id": "bad", "state": "admitted", "token_index": 0,
+    }), encoding="utf-8")
+    (run / "request.json").write_text(json.dumps({
+        "resident_submission": True, "request_id": "bad-request", "arm": "candidate",
     }), encoding="utf-8")
     marker = managed / "repos" / "project-a" / "slot-meta" / "s-01.json"
     marker.parent.mkdir(parents=True)
@@ -4443,14 +12268,14 @@ def test_unreadable_admitted_lease_reserves_token_ownership(
     reserved, reason = node.reserved_token_indexes(managed, token_pool_size=2)
     assert reserved == expected_indexes
     assert reason == expected_reason
-    assert node.admission_queue_state(managed) == ({}, {})
+    assert node.admission_queue_state(managed) == ({}, {}, 0)
     report = node.dispatch({
         "operation": "health", "managed_root": str(managed), "box": "b",
         "p_cores": 8, "token_pool_size": 2, "python_interpreter": sys.executable,
     })
     assert report["tokens"].get("reservation_reason") == expected_reason
-    assert report["tokens"]["in_use"] == (1 if expected_reason is None else 2)
-    assert report["tokens"]["free"] == (1 if expected_reason is None else 0)
+    assert report["tokens"]["in_use"] == 1
+    assert report["tokens"]["free"] == 1
     listed = node.dispatch({
         "operation": "list", "managed_root": str(managed), "box": "b",
         "p_cores": 8, "token_pool_size": 2, "python_interpreter": sys.executable,
@@ -4459,6 +12284,8 @@ def test_unreadable_admitted_lease_reserves_token_ownership(
     assert len(unread) == 1
     assert unread[0]["path"] == str(run / "lease.json")
     assert unread[0]["run_directory"] == str(run)
+    assert unread[0]["lease_id"] == run.name
+    assert unread[0]["request_id"] == "bad-request"
 
 
 def test_wait_dead_treats_a_zombie_as_gone(monkeypatch):
@@ -4545,6 +12372,49 @@ def test_requirement_hash_inputs_follow_attached_and_spaced_includes(tmp_path):
         "attached.txt", "constraints-extra.txt",
     }
 
+    (slot / "shared.txt").write_text("-r requirements-test.txt\n", encoding="utf-8")
+    cyclic_inputs = node._requirement_inputs(slot.resolve(), Path("requirements-test.txt"))
+    assert len(cyclic_inputs) == 5
+
+
+def test_venv_setup_ignores_project_pythonpath_but_test_command_keeps_it(
+    tmp_path, monkeypatch,
+):
+    import goalflight_remote_ci_node as node
+
+    slot = tmp_path / "queue-project"
+    slot.mkdir()
+    (slot / "queue.py").write_text("REPO_QUEUE = 'from-project'\n", encoding="utf-8")
+    (slot / "requirements-test.txt").write_text("", encoding="utf-8")
+    setup_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(slot),
+    }
+    setup_environments = []
+    run_setup = node._run_setup
+
+    def capture_setup_environment(*args, **kwargs):
+        setup_environments.append(dict(kwargs["env"]))
+        return run_setup(*args, **kwargs)
+
+    monkeypatch.setattr(node, "_run_setup", capture_setup_environment)
+
+    venv, _digest = node.prepare_venv(
+        tmp_path / "managed", "queue-project", slot,
+        "requirements-test.txt", sys.executable, env=setup_env,
+    )
+    assert setup_environments
+    assert all("PYTHONPATH" not in environment for environment in setup_environments)
+
+    test_env = {**setup_env}
+    result = subprocess.run(
+        [str(venv / "bin" / "python"), "-c",
+         "import queue; print(queue.REPO_QUEUE)"],
+        cwd=slot, env=test_env, capture_output=True, text=True, check=True,
+    )
+    assert result.stdout.strip() == "from-project"
+
 
 def test_incomplete_cached_venv_is_rebuilt_without_completion_marker(tmp_path, monkeypatch):
     import goalflight_remote_ci_node as node
@@ -4578,6 +12448,889 @@ def test_incomplete_cached_venv_is_rebuilt_without_completion_marker(tmp_path, m
     assert rebuilt == venv and rebuilt_digest == digest
     assert sum(call[1:3] == ["-m", "venv"] for call in calls) == 1
     assert marker.read_text().strip() == digest
+
+
+def test_interrupted_venv_install_is_not_marked_ready(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    slot = tmp_path / "slot"
+    slot.mkdir()
+    (slot / "requirements-test.txt").write_text("PyYAML==6.0.2\n", encoding="utf-8")
+
+    def setup(argv, **kwargs):
+        if argv[-1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, "Python fake 3.14\n", "")
+        if argv[1:3] == ["-m", "venv"]:
+            python = Path(argv[3]) / "bin/python"
+            python.parent.mkdir(parents=True)
+            python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            python.chmod(0o755)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[1:4] == ["-m", "pip", "install"]:
+            return subprocess.CompletedProcess(argv, 1, "", "interrupted")
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(node, "_run_setup", setup)
+    managed = tmp_path / "managed"
+    with pytest.raises(ValueError, match="could not install project test requirements"):
+        node.prepare_venv(managed, "repo", slot, "requirements-test.txt", sys.executable)
+    venv_root = managed / "venvs" / "repo"
+    assert not [path for path in venv_root.iterdir() if path.is_dir()]
+
+
+def test_cached_venv_missing_pinned_package_is_rebuilt(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    slot = tmp_path / "slot"
+    slot.mkdir()
+    (slot / "requirements-test.txt").write_text("PyYAML==6.0.2\n", encoding="utf-8")
+    installed = False
+    calls = []
+
+    def setup(argv, **kwargs):
+        nonlocal installed
+        calls.append(list(argv))
+        if argv[-1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, "Python fake 3.14\n", "")
+        if argv[1:3] == ["-m", "venv"]:
+            python = Path(argv[3]) / "bin/python"
+            python.parent.mkdir(parents=True)
+            python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            python.chmod(0o755)
+        elif argv[1:4] == ["-m", "pip", "install"]:
+            installed = True
+        elif argv[1] == "-c":
+            return subprocess.CompletedProcess(argv, 0 if installed else 1, "", "")
+        else:
+            raise AssertionError(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(node, "_run_setup", setup)
+    managed = tmp_path / "managed"
+    first, first_hash = node.prepare_venv(
+        managed, "repo", slot, "requirements-test.txt", sys.executable)
+    installed = False
+    rebuilt, rebuilt_hash = node.prepare_venv(
+        managed, "repo", slot, "requirements-test.txt", sys.executable)
+
+    assert rebuilt == first
+    assert rebuilt_hash == first_hash
+    assert sum(call[1:3] == ["-m", "venv"] for call in calls) == 2
+    assert installed
+
+
+def test_requirements_venv_key_preserves_deployed_digest(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    slot = tmp_path / "slot"
+    slot.mkdir()
+    requirements = slot / "requirements-test.txt"
+    content = b"PyYAML==6.0.2\n"
+    requirements.write_bytes(content)
+    version = "Python fake 3.14\n"
+    calls = []
+
+    def setup(argv, **_kwargs):
+        calls.append(list(argv))
+        if argv[-1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, version, "")
+        if argv[1:3] == ["-m", "venv"]:
+            python = Path(argv[3]) / "bin" / "python"
+            python.parent.mkdir(parents=True, exist_ok=True)
+            python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            python.chmod(0o755)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[1:4] == ["-m", "pip", "install"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(node, "_run_setup", setup)
+    monkeypatch.setattr(node, "_venv_has_pinned_requirements", lambda *_args, **_kwargs: True)
+
+    _venv, digest = node.prepare_venv(
+        tmp_path / "managed", "repo", slot, "requirements-test.txt", sys.executable,
+    )
+
+    expected = hashlib.sha256()
+    expected.update(str(Path(sys.executable).resolve()).encode())
+    expected.update(version.encode())
+    expected.update(b"requirements-test.txt")
+    expected.update(content)
+    assert digest == expected.hexdigest()
+    assert sum(argv[1:3] == ["-m", "venv"] for argv in calls) == 1
+
+
+@pytest.mark.xfail(
+    reason="Setup PYTHONPATH isolation lands in b-1226.", strict=False,
+)
+def test_cached_pinned_requirement_ignores_runner_pythonpath_base(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    slot = tmp_path / "slot"
+    slot.mkdir()
+    (slot / "requirements-test.txt").write_text(
+        "PyYAML==6.0.2\n", encoding="utf-8",
+    )
+    base = tmp_path / "base-site-packages"
+    dist_info = base / "PyYAML-6.0.2.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: PyYAML\nVersion: 6.0.2\n\n",
+        encoding="utf-8",
+    )
+    private_package_installed = False
+    calls = []
+
+    def setup(argv, **kwargs):
+        nonlocal private_package_installed
+        calls.append((list(argv), kwargs.get("env")))
+        if argv[-1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, "Python fake 3.14\n", "")
+        if argv[1:3] == ["-m", "venv"]:
+            python = Path(argv[3]) / "bin/python"
+            python.parent.mkdir(parents=True)
+            python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            python.chmod(0o755)
+        elif argv[1:4] == ["-m", "pip", "install"]:
+            private_package_installed = True
+        elif argv[1] == "-c":
+            setup_env = kwargs.get("env") or {}
+            base_visible = (
+                setup_env.get("PYTHONPATH") == str(base)
+                and (dist_info / "METADATA").is_file()
+            )
+            return subprocess.CompletedProcess(
+                argv, 0 if base_visible or private_package_installed else 1, "", "",
+            )
+        else:
+            raise AssertionError(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(node, "_run_setup", setup)
+    managed = tmp_path / "managed"
+    first, digest = node.prepare_venv(
+        managed, "repo", slot, "requirements-test.txt", sys.executable,
+    )
+    assert (first / ".goalflight-complete").read_text().strip() == digest
+
+    # Model a cached venv whose pinned package is absent while the runner's
+    # PYTHONPATH still exposes an exact matching copy from the shared base.
+    private_package_installed = False
+    rebuilt, rebuilt_digest = node.prepare_venv(
+        managed, "repo", slot, "requirements-test.txt", sys.executable,
+        env={
+            "GOALFLIGHT_REMOTE_CI_PROFILE_ENABLED": "1",
+            "PYTHONPATH": str(base),
+        },
+    )
+
+    installs = [argv for argv, _env in calls if argv[1:4] == ["-m", "pip", "install"]]
+    assert rebuilt == first
+    assert rebuilt_digest == digest
+    assert len(installs) == 2
+
+
+def test_project_file_venv_key_tracks_tree_pin_and_reuses_identical_pin(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    calls = []
+    real_setup = node._run_setup
+
+    def setup(argv, **kwargs):
+        calls.append(list(argv))
+        if argv[-1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, "Python fake 3.14\n", "")
+        if argv[1:3] == ["-m", "venv"]:
+            python = Path(argv[3]) / "bin/python"
+            python.parent.mkdir(parents=True)
+            python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            python.chmod(0o755)
+        elif argv[1] == "-c":
+            if "tomllib" in argv[2]:
+                return real_setup(argv, **kwargs)
+            if "pip._vendor.packaging.markers" in argv[2]:
+                return real_setup(argv, **kwargs)
+            expected = json.loads(argv[-1])
+            installed = {
+                name: {
+                    "version": pin.get("version"),
+                    "git_commit": (
+                        pin["git_commit"] + "0" * (40 - len(pin["git_commit"]))
+                        if "git_commit" in pin else None
+                    ),
+                }
+                for name, pin in expected.items()
+            }
+            return subprocess.CompletedProcess(argv, 0, json.dumps(installed), "")
+        elif argv[1:4] != ["-m", "pip", "install"]:
+            raise AssertionError(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(node, "_run_setup", setup)
+    managed = tmp_path / "managed"
+    trees = [tmp_path / name for name in ("tree-a", "tree-b", "tree-c")]
+    pins = ("9c327c2", "66ec4a3", "9c327c2")
+    venvs = []
+    old_scheme_venv = None
+    for tree, pin in zip(trees, pins):
+        tree.mkdir()
+        project_file = tree / "pyproject.toml"
+        project_file.write_text(
+            "[project]\n"
+            "name = 'pin-key-fixture'\n"
+            "version = '0.1.0'\n"
+            "dependencies = ['samplecontroller']\n"
+            "[tool.uv.sources]\n"
+            f"samplecontroller = {{ git = 'https://example.invalid/samplecontroller.git', rev = '{pin}' }}\n",
+            encoding="utf-8",
+        )
+        if tree.name == "tree-a":
+            old_digest = hashlib.sha256()
+            old_digest.update(str(Path(sys.executable).resolve()).encode())
+            old_digest.update(b"Python fake 3.14\n")
+            old_digest.update(b"pyproject.toml")
+            old_digest.update(project_file.read_bytes())
+            old_digest.update(b"project-extras")
+            old_digest.update(b"[]")
+            old_scheme_venv = managed / "venvs" / "repo" / old_digest.hexdigest()
+            old_scheme_venv.mkdir(parents=True)
+            old_python = old_scheme_venv / "bin/python"
+            old_python.parent.mkdir()
+            old_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            old_python.chmod(0o755)
+            (old_scheme_venv / ".goalflight-complete").write_text(
+                old_digest.hexdigest(), encoding="ascii",
+            )
+        expected = node._project_pinned_packages(tree / "pyproject.toml", [])
+        assert expected == {"samplecontroller": {"git_commit": pin}}
+        venv, _digest = node.prepare_venv(
+            managed, "repo", tree, {"project_file": "pyproject.toml", "extras": []},
+            sys.executable,
+        )
+        if tree.name == "tree-a":
+            assert venv != old_scheme_venv
+        records = node._pinned_package_records(
+            venv / "bin" / "python", expected, setup_kwargs={},
+        )
+        assert records["samplecontroller"]["installed"]["git_commit"] == pin + "0" * (40 - len(pin))
+        assert records["samplecontroller"]["matches"] is True
+        venvs.append(venv)
+
+    assert venvs[0] != venvs[1]
+    assert venvs[0] == venvs[2]
+    assert sum(call[1:3] == ["-m", "venv"] for call in calls) == 2
+    installs = [call for call in calls if call[1:4] == ["-m", "pip", "install"]]
+    assert len(installs) == 2
+    for install, pin in zip(installs, pins[:2]):
+        assert f"samplecontroller @ git+https://example.invalid/samplecontroller.git@{pin}" in install
+        assert "--editable" not in install
+
+
+def test_layered_environment_rejects_interpreter_version_mismatch(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    interpreter = tmp_path / "python-3.14"
+    interpreter.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    interpreter.chmod(0o755)
+    base_environment = tmp_path / "base-venv"
+    base_python = base_environment / "bin" / "python"
+    base_python.parent.mkdir(parents=True)
+    base_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    base_python.chmod(0o755)
+    site_packages = base_environment / "lib" / "python3.99" / "site-packages"
+    site_packages.mkdir(parents=True)
+    (base_environment / "pyvenv.cfg").write_text(
+        "home = /usr/bin\nversion = 3.14.0\n", encoding="utf-8",
+    )
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='fixture'\n", encoding="utf-8")
+
+    def fake_setup(argv, **_kwargs):
+        version = "3.12\n" if argv[0] == str(base_python) else "3.14\n"
+        return subprocess.CompletedProcess(argv, 0, version, "")
+
+    monkeypatch.setattr(node, "_run_setup", fake_setup)
+    with pytest.raises(ValueError, match="Python 3.14 does not match base_site_packages Python 3.12"):
+        node.prepare_venv(
+            tmp_path / "managed", "fixture", project,
+            {
+                "project_file": "pyproject.toml", "extras": [],
+                "interpreter": str(interpreter),
+                "base_site_packages": str(site_packages),
+            },
+            str(interpreter),
+        )
+    assert not (tmp_path / "managed" / "venvs").exists()
+
+
+def test_project_environment_file_is_parsed_by_configured_interpreter(
+        tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    project_file = tmp_path / "pyproject.toml"
+    project_file.write_text("[project]\nname = 'fixture'\n", encoding="utf-8")
+    interpreter = tmp_path / "configured-python"
+    calls = []
+
+    def fake_setup(argv, **_kwargs):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps({"project": {"name": "fixture", "dependencies": []}}), "",
+        )
+
+    monkeypatch.setattr(node, "_run_setup", fake_setup)
+    assert node._project_environment_details(project_file, [], str(interpreter)) == ({}, [])
+    assert calls[0][0] == str(interpreter)
+    assert "tomllib" in calls[0][2]
+
+
+def test_project_environment_ignores_unrelated_toml_datetime(tmp_path):
+    import goalflight_remote_ci_node as node
+
+    project_file = tmp_path / "pyproject.toml"
+    project_file.write_text(
+        "[project]\nname = 'fixture'\n"
+        "[tool.x]\ncreated = 2026-11-18T12:34:56Z\n",
+        encoding="utf-8",
+    )
+
+    assert node._project_environment_details(project_file, []) == ({}, [])
+
+
+def test_project_environment_cache_key_includes_interpreter_identity(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text("[project]\nname='fixture'\n", encoding="utf-8")
+    interpreter = tmp_path / "configured-python"
+    interpreter.write_text("#!/bin/sh\n# interpreter one\nexit 0\n", encoding="utf-8")
+    interpreter.chmod(0o755)
+    base_environment = tmp_path / "base-environment"
+    base_python = base_environment / "bin" / "python"
+    base_python.parent.mkdir(parents=True)
+    base_python.write_text("#!/bin/sh\n# base interpreter\nexit 0\n", encoding="utf-8")
+    base_python.chmod(0o755)
+    (base_environment / "pyvenv.cfg").write_text(
+        "version = 3.12.13\n", encoding="utf-8",
+    )
+    base_site_packages = base_environment / "lib" / "python3.99" / "site-packages"
+    base_site_packages.mkdir(parents=True)
+
+    monkeypatch.setattr(node, "_project_environment_details", lambda *_args, **_kwargs: ({}, []))
+    monkeypatch.setattr(node, "_pinned_package_records", lambda *_args, **_kwargs: {})
+
+    def fake_setup(argv, **_kwargs):
+        if argv[1:3] == ["-c", 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")']:
+            return subprocess.CompletedProcess(argv, 0, "3.12\n", "")
+        if argv[1:3] == ["-m", "venv"]:
+            target = Path(argv[3])
+            python = target / "bin" / "python"
+            python.parent.mkdir(parents=True, exist_ok=True)
+            python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            python.chmod(0o755)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        assert argv[1] == "--version"
+        return subprocess.CompletedProcess(argv, 0, "Python 3.12.13\n", "")
+
+    monkeypatch.setattr(node, "_run_setup", fake_setup)
+    recipe = {
+        "project_file": "pyproject.toml", "extras": [],
+        "interpreter": str(interpreter),
+        "base_site_packages": str(base_site_packages),
+    }
+    first = node.prepare_venv(
+        tmp_path / "managed", "fixture", project, recipe, str(interpreter),
+    )
+    replacement = tmp_path / "replacement-python"
+    replacement.write_text(
+        "#!/bin/sh\n# interpreter two, same version\nexit 0\n", encoding="utf-8",
+    )
+    replacement.chmod(0o755)
+    replacement.replace(interpreter)
+    os.utime(
+        interpreter,
+        ns=(interpreter.stat().st_atime_ns, interpreter.stat().st_mtime_ns + 2_000_000_000),
+    )
+    second = node.prepare_venv(
+        tmp_path / "managed", "fixture", project, recipe, str(interpreter),
+    )
+
+    assert first[0] != second[0]
+    assert first[1] != second[1]
+
+
+def test_layered_project_environment_keeps_tree_pins_and_base_editables(tmp_path):
+    import goalflight_remote_ci_node as node
+
+    private = tmp_path / "private-venv"
+    subprocess.run([sys.executable, "-m", "venv", str(private)], check=True)
+    python = private / "bin" / "python"
+    purelib = Path(subprocess.check_output(
+        [str(python), "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+        text=True,
+    ).strip())
+    base = tmp_path / "base-site-packages"
+    base.mkdir()
+    tree_commit = "a" * 40
+    base_commit = "b" * 40
+
+    def add_package(site_packages, name, version, *, commit=None):
+        package = site_packages / name
+        package.mkdir()
+        (package / "__init__.py").write_text(
+            f"VERSION = {version!r}\n", encoding="utf-8",
+        )
+        dist_info = site_packages / f"{name}-{version}.dist-info"
+        dist_info.mkdir()
+        (dist_info / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n\n",
+            encoding="utf-8",
+        )
+        if commit is not None:
+            (dist_info / "direct_url.json").write_text(json.dumps({
+                "url": f"file:///checkouts/{name}",
+                "vcs_info": {"vcs": "git", "commit_id": commit},
+            }), encoding="utf-8")
+
+    purelib.mkdir(parents=True, exist_ok=True)
+    add_package(purelib, "samplecontroller", "2.0.0", commit=tree_commit)
+    add_package(purelib, "numpy", "1.0.0")
+    add_package(base, "samplecontroller", "1.0.0", commit=base_commit)
+    add_package(base, "numpy", "2.0.0")
+
+    editable_checkout = tmp_path / "base-editable-checkout"
+    (editable_checkout / "editable_only").mkdir(parents=True)
+    (editable_checkout / "editable_only" / "__init__.py").write_text(
+        "VALUE = 'from-base'\n", encoding="utf-8",
+    )
+    (base / "00-base-hook.pth").write_text(
+        "import builtins; builtins.GOALFLIGHT_BASE_PTH_RAN = True\n",
+        encoding="utf-8",
+    )
+    (base / "editable-checkout.pth").write_text(
+        str(editable_checkout) + "\n", encoding="utf-8",
+    )
+    editable_info = base / "editable-only-0.1.0.dist-info"
+    editable_info.mkdir()
+    (editable_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: editable-only\nVersion: 0.1.0\n\n",
+        encoding="utf-8",
+    )
+
+    base_receipt = node._layer_base_site_packages(
+        python, str(base), setup_kwargs={},
+    )
+    runtime_probe = subprocess.run(
+        [str(python), "-c", (
+            "import builtins, importlib.metadata as metadata, json, samplecontroller, numpy, editable_only\n"
+            "distribution = metadata.distribution('samplecontroller')\n"
+            "direct_url = json.loads(distribution.read_text('direct_url.json'))\n"
+            "print(json.dumps({"
+            "'module': samplecontroller.__file__, 'module_version': samplecontroller.VERSION, "
+            "'version': metadata.version('samplecontroller'), "
+            "'distribution_version': distribution.version, "
+            "'git_commit': direct_url['vcs_info']['commit_id'], "
+            "'numpy_version': metadata.version('numpy'), "
+            "'numpy_distribution_version': metadata.distribution('numpy').version, "
+            "'editable_value': editable_only.VALUE, "
+            "'base_pth_ran': getattr(builtins, 'GOALFLIGHT_BASE_PTH_RAN', False)}))"
+        )], capture_output=True, text=True, check=True,
+    )
+    runtime = json.loads(runtime_probe.stdout)
+    assert Path(runtime["module"]).is_relative_to(purelib)
+    assert runtime["module_version"] == "2.0.0"
+    assert runtime["version"] == runtime["distribution_version"] == "2.0.0"
+    assert runtime["git_commit"] == tree_commit
+    assert runtime["git_commit"] != base_commit
+    assert runtime["numpy_version"] == runtime["numpy_distribution_version"] == "1.0.0"
+    assert runtime["editable_value"] == "from-base"
+    assert runtime["base_pth_ran"] is True
+
+    pinned_packages = node._pinned_package_records(
+        python,
+        {"samplecontroller": {"git_commit": tree_commit}, "numpy": {"version": "1.0.0"}},
+        setup_kwargs={},
+    )
+    assert pinned_packages["samplecontroller"]["installed"]["git_commit"] == tree_commit
+    assert pinned_packages["samplecontroller"]["matches"] is True
+    assert pinned_packages["numpy"]["installed"]["version"] == "1.0.0"
+    assert pinned_packages["numpy"]["matches"] is True
+    assert base_receipt["path"] == str(base.resolve())
+    assert len(base_receipt["identity_sha256"]) == 64
+
+    run = tmp_path / "run"
+    run.mkdir()
+    spec_path = run / "workload-spec.json"
+    spec_path.write_text(json.dumps({
+        "argv": [sys.executable, "-c", "pass"],
+        "cwd": "",
+        "env": {
+            "HOME": str(tmp_path),
+            "TMPDIR": str(tmp_path),
+            "GOALFLIGHT_REMOTE_CI_PINNED_PACKAGES_JSON": json.dumps(pinned_packages),
+            "GOALFLIGHT_REMOTE_CI_PROFILE_RECEIPT_JSON": json.dumps({
+                "base_site_packages": base_receipt,
+            }),
+        },
+        "emit_receipt": True,
+    }), encoding="utf-8")
+    (run / "lease.json").write_text(
+        json.dumps({"deadline_epoch": time.time() + 10}), encoding="utf-8",
+    )
+    gate = run / "workload-go"
+    gate.touch()
+    result = subprocess.run(
+        [sys.executable, "-c", node._WORKLOAD_WRAPPER, str(spec_path), str(gate)],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    receipt = next(
+        json.loads(line) for line in result.stdout.splitlines()
+        if "goalflight.remote-ci.receipt.v1" in line
+    )
+    assert receipt["pinned_packages"] == pinned_packages
+    assert receipt["profile"]["base_site_packages"] == base_receipt
+
+
+def test_project_venv_rejects_missing_base_site_packages(tmp_path):
+    import goalflight_remote_ci_node as node
+
+    slot = tmp_path / "tree"
+    slot.mkdir()
+    (slot / "pyproject.toml").write_text(
+        "[project]\nname = 'base-layer-validation'\nversion = '0.1.0'\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="base_site_packages is unavailable"):
+        node.prepare_venv(
+            tmp_path / "managed", "repo", slot,
+            {
+                "project_file": "pyproject.toml", "extras": [],
+                "interpreter": sys.executable,
+                "base_site_packages": str(tmp_path / "missing-site-packages"),
+            },
+            sys.executable,
+        )
+
+
+@pytest.mark.parametrize("symlink_alias", [False, True])
+def test_project_venv_rejects_base_site_packages_inside_cached_venv(
+    tmp_path, symlink_alias,
+):
+    import goalflight_remote_ci_node as node
+
+    slot = tmp_path / "tree"
+    slot.mkdir()
+    (slot / "pyproject.toml").write_text(
+        "[project]\nname = 'base-layer-self-reference'\nversion = '0.1.0'\n",
+        encoding="utf-8",
+    )
+    managed = tmp_path / "managed"
+    recipe = {
+        "project_file": "pyproject.toml", "extras": [],
+        "interpreter": sys.executable,
+    }
+    cached, _digest = node.prepare_venv(
+        managed, "repo", slot, recipe, sys.executable,
+    )
+    site_packages = Path(subprocess.check_output(
+        [str(cached / "bin" / "python"), "-c",
+         "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+        text=True,
+    ).strip()).resolve()
+    base_site_packages = site_packages
+    if symlink_alias:
+        base_site_packages = tmp_path / "base-site-packages-alias"
+        base_site_packages.symlink_to(site_packages, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="inside the cached project venv"):
+        node.prepare_venv(
+            managed, "repo", slot,
+            {**recipe, "base_site_packages": str(base_site_packages)},
+            sys.executable,
+        )
+
+
+def test_concurrent_project_runs_use_private_editables_and_console_scripts(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import goalflight_remote_ci_node as node
+
+    managed = tmp_path / "cache with space" / "managed"
+    trees = [tmp_path / name for name in ("tree-a", "tree-b")]
+    metadata = (
+        "[build-system]\n"
+        "requires = []\n"
+        "build-backend = 'fixture_backend'\n"
+        "backend-path = ['.']\n"
+        "\n"
+        "[project]\n"
+        "name = 'same-pin-fixture'\n"
+        "version = '0.1.0'\n"
+        "dependencies = []\n"
+        "\n"
+        "[project.scripts]\n"
+        "fixture-tool = 'same_pin_fixture.cli:main'\n"
+    )
+    backend = '''\
+import base64
+import csv
+import hashlib
+import io
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+
+def get_requires_for_build_editable(config_settings=None):
+    return []
+
+def build_editable(wheel_directory, config_settings=None, metadata_directory=None):
+    wheel_name = "same_pin_fixture-0.1.0-0.editable-py3-none-any.whl"
+    dist_info = "same_pin_fixture-0.1.0.dist-info"
+    source = str(Path(__file__).parent / "src") + "\\n"
+    members = {
+        "same_pin_fixture.pth": source.encode(),
+        dist_info + "/METADATA": (
+            "Metadata-Version: 2.1\\nName: same-pin-fixture\\nVersion: 0.1.0\\n\\n"
+        ).encode(),
+        dist_info + "/WHEEL": (
+            "Wheel-Version: 1.0\\nGenerator: fixture\\n"
+            "Root-Is-Purelib: true\\nTag: py3-none-any\\n"
+        ).encode(),
+        dist_info + "/entry_points.txt": (
+            "[console_scripts]\\nfixture-tool = same_pin_fixture.cli:main\\n"
+        ).encode(),
+    }
+    record_path = dist_info + "/RECORD"
+    record = io.StringIO(newline="")
+    writer = csv.writer(record, lineterminator="\\n")
+    for path, content in members.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest())
+        writer.writerow([path, "sha256=" + digest.decode().rstrip("="), len(content)])
+    writer.writerow([record_path, "", ""])
+    members[record_path] = record.getvalue().encode()
+    wheel_path = Path(wheel_directory) / wheel_name
+    with ZipFile(wheel_path, "w", ZIP_DEFLATED) as wheel:
+        for path, content in members.items():
+            wheel.writestr(path, content)
+    return wheel_name
+'''
+    for tree, value in zip(trees, ("tree-a", "tree-b")):
+        (tree / "src" / "same_pin_fixture").mkdir(parents=True)
+        (tree / "pyproject.toml").write_text(metadata, encoding="utf-8")
+        (tree / "fixture_backend.py").write_text(backend, encoding="utf-8")
+        (tree / "src" / "same_pin_fixture" / "__init__.py").write_text(
+            f"VALUE = {value!r}\n", encoding="utf-8",
+        )
+        (tree / "src" / "same_pin_fixture" / "cli.py").write_text(
+            "import same_pin_fixture\n"
+            "def main():\n"
+            "    print(same_pin_fixture.VALUE)\n",
+            encoding="utf-8",
+        )
+
+    cached, _digest = node.prepare_venv(
+        managed, "repo", trees[0],
+        {"project_file": "pyproject.toml", "extras": []}, sys.executable,
+    )
+    pip_entry = cached / "bin" / "pip"
+    pip_wrapper = pip_entry.read_bytes().splitlines()
+    assert " " in str(cached)
+    assert pip_wrapper[0] == b"#!/bin/sh"
+    assert pip_wrapper[1].startswith(b"'''exec' ")
+    assert os.fsencode(cached / "bin") in pip_wrapper[1]
+    assert pip_wrapper[1].endswith(b' "$0" "$@"')
+    pytest_entry = cached / "bin" / "pytest"
+    pytest_entry.write_text(
+        f"#!{cached / 'bin' / 'python'}\n"
+        "import sys\n"
+        "print(sys.prefix)\n",
+        encoding="utf-8",
+    )
+    pytest_entry.chmod(0o755)
+
+    def venv_snapshot(root):
+        digest = hashlib.sha256()
+        for path in sorted(root.rglob("*")):
+            digest.update(path.relative_to(root).as_posix().encode())
+            if path.is_symlink():
+                digest.update(b"link:" + os.readlink(path).encode())
+            elif path.is_file():
+                digest.update(b"file:" + path.read_bytes())
+            else:
+                digest.update(b"directory")
+        return digest.digest()
+
+    cached_snapshot = venv_snapshot(cached)
+    assert trees[0].joinpath("pyproject.toml").read_bytes() == trees[1].joinpath(
+        "pyproject.toml").read_bytes()
+    barrier = threading.Barrier(2)
+
+    def run_tree(tree):
+        barrier.wait(timeout=30)
+        private, copy_method = node._clone_private_project_venv(
+            cached, tmp_path / (tree.name + "-scratch"), tree,
+            deadline=time.monotonic() + 120,
+        )
+        pytest_result = subprocess.run(
+            [str(private / "bin" / "pytest")],
+            cwd=tree, capture_output=True, text=True, check=True,
+        )
+        pip_version = subprocess.run(
+            [str(private / "bin" / "pip"), "--version"],
+            cwd=tree, capture_output=True, text=True, check=True,
+        )
+        assert str(private) in pip_version.stdout
+        install = subprocess.run(
+            [str(private / "bin" / "pip"), "install", "--no-deps",
+             "--force-reinstall", "--editable", str(tree)],
+            cwd=tree, capture_output=True, text=True,
+        )
+        assert install.returncode == 0, install.stderr
+        result = subprocess.run(
+            [str(private / "bin" / "fixture-tool")],
+            cwd=tree, capture_output=True, text=True, check=True,
+        )
+        return private, copy_method, result.stdout.strip(), pytest_result.stdout.strip()
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(run_tree, trees))
+
+    assert results[0][0] != results[1][0]
+    assert all(mode in {"apfs-clone", "full-copy-fallback"} for _, mode, *_ in results)
+    assert [output for _, _, output, _ in results] == ["tree-a", "tree-b"]
+    assert [prefix for _, _, _, prefix in results] == [str(path) for path, *_ in results]
+    assert venv_snapshot(cached) == cached_snapshot
+    for private, *_ in results:
+        text_paths = [private / "pyvenv.cfg"]
+        text_paths.extend(
+            path for path in (private / "bin").iterdir()
+            if path.name.lower().startswith("activate")
+        )
+        for path in text_paths:
+            if path.is_file():
+                assert str(cached) not in path.read_text(encoding="utf-8")
+
+
+def test_private_project_venv_clone_falls_back_to_full_copy(tmp_path, monkeypatch):
+    import goalflight_remote_ci_node as node
+
+    cached = tmp_path / "cached"
+    interpreter = cached / "bin" / "python"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    interpreter.chmod(0o755)
+    project = tmp_path / "project"
+    project.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    calls = []
+
+    def setup(argv, **kwargs):
+        calls.append(list(argv))
+        if argv[:3] == ["/bin/cp", "-c", "-R"]:
+            Path(argv[-1]).mkdir()
+            return subprocess.CompletedProcess(argv, 1, "", "clone unsupported")
+        if argv[:2] == ["/bin/cp", "-R"]:
+            shutil.copytree(argv[-2], argv[-1], dirs_exist_ok=True)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[1:5] == ["-m", "pip", "install", "--no-deps"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(node, "_run_setup", setup)
+    private, copy_method = node._clone_private_project_venv(
+        cached, scratch, project,
+    )
+
+    assert copy_method == "full-copy-fallback"
+    assert (private / "bin" / "python").is_file()
+    assert calls[0][1:3] == ["-c", "-R"]
+    assert calls[1][1:3] == ["-R", str(cached)]
+    assert calls[2][2:5] == ["pip", "install", "--no-deps"]
+
+
+def test_project_environment_skips_inactive_marked_pins_and_overrides(tmp_path):
+    import goalflight_remote_ci_node as node
+
+    project_file = tmp_path / "pyproject.toml"
+    project_file.write_text(
+        "[project]\n"
+        "name = 'marker-fixture'\n"
+        "version = '0.1.0'\n"
+        "dependencies = [\n"
+        "  \"marked==2.0; sys_platform == 'win32'\",\n"
+        "  \"marked==1.0; sys_platform == 'darwin'\",\n"
+        "  \"win-only; sys_platform == 'win32'\",\n"
+        "  \"helper==1; extra == 'test'\",\n"
+        "]\n"
+        "[project.optional-dependencies]\n"
+        "test = [\"helper==1; extra == 'test'\"]\n"
+        "[tool.uv.sources]\n"
+        "win-only = { git = 'https://example.invalid/win-only.git', rev = '9c327c2' }\n",
+        encoding="utf-8",
+    )
+
+    pins, install_requirements = node._project_environment_details(
+        project_file, ["test"], sys.executable,
+        marker_environment={"sys_platform": "darwin"},
+    )
+
+    assert pins == {
+        "marked": {"version": "1.0"},
+        "helper": {"version": "1"},
+    }
+    assert install_requirements == ["marked==1.0", "helper==1"]
+
+
+def test_workload_receipt_records_installed_pinned_packages(tmp_path):
+    import goalflight_remote_ci_node as node
+
+    run = tmp_path / "run"
+    run.mkdir()
+    pinned_packages = {
+        "samplecontroller": {
+            "expected": {"git_commit": "9c327c2"},
+            "installed": {
+                "version": "0.3.1",
+                "git_commit": "9c327c2" + "0" * 33,
+            },
+            "matches": True,
+        },
+    }
+    profile = {"private_venv_copy": "full-copy-fallback"}
+    spec_path = run / "workload-spec.json"
+    spec_path.write_text(json.dumps({
+        "argv": [sys.executable, "-c", "pass"],
+        "cwd": "",
+        "env": {
+            "HOME": str(tmp_path),
+            "TMPDIR": str(tmp_path),
+            "GOALFLIGHT_REMOTE_CI_PINNED_PACKAGES_JSON": json.dumps(pinned_packages),
+            "GOALFLIGHT_REMOTE_CI_PROFILE_RECEIPT_JSON": json.dumps(profile),
+        },
+        "emit_receipt": True,
+    }), encoding="utf-8")
+    (run / "lease.json").write_text(json.dumps({"deadline_epoch": time.time() + 10}), encoding="utf-8")
+    gate = run / "workload-go"
+    gate.touch()
+
+    result = subprocess.run(
+        [sys.executable, "-c", node._WORKLOAD_WRAPPER, str(spec_path), str(gate)],
+        capture_output=True, text=True, timeout=10,
+    )
+
+    assert result.returncode == 0, result.stderr
+    receipt = next(
+        json.loads(line) for line in result.stdout.splitlines()
+        if 'goalflight.remote-ci.receipt.v1' in line
+    )
+    assert receipt["pinned_packages"] == pinned_packages
+    assert receipt["profile"] == profile
+    assert ci.parse_receipt(receipt).metadata["pinned_packages"] == pinned_packages
+    assert ci.parse_receipt(receipt).metadata["profile"] == profile
 
 
 # This detached-fork case exercises the host's real launchd behavior; earlier
@@ -4674,7 +13427,7 @@ def test_unreadable_leader_liveness_does_not_start_cleanup(tmp_path, monkeypatch
         return 42, (1, 2), 100
 
     monkeypatch.setattr(node, "_submit_workload", submit)
-    monkeypatch.setattr(node, "_remove_job", lambda label: True)
+    monkeypatch.setattr(node, "_remove_job", lambda label, **_kwargs: True)
     monkeypatch.setattr(node, "_coalition_members", lambda cid: [])
     monkeypatch.setattr(node, "cwd_intruders", lambda paths, **_kwargs: [])
     monkeypatch.setattr(node, "cwd_snapshot", lambda: [])
@@ -4698,7 +13451,7 @@ def test_unreadable_leader_liveness_does_not_start_cleanup(tmp_path, monkeypatch
         "run_dir": record["run_directory"], "lease_token": record["lease_token"],
     }
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             current = node.dispatch(key)
             if current.get("state") == "admitted":
@@ -4756,3 +13509,148 @@ def test_enqueue_without_controller_poll_seconds_is_rejected(tmp_path, monkeypat
             "owner": {"owner_host": "h", "owner_pid": 1,
                       "owner_start_token": "st", "owner_identity": "t"},
         })
+
+
+def test_whole_suite_rejects_shell_wrappers(tmp_path):
+    raw = _raw_config(tmp_path)
+    raw['runner']['command_overrides'] = {
+        'suite': {'whole_suite': True, 'wall_timeout_seconds': 60},
+    }
+    config = DaemonConfig.from_mapping(raw, path=tmp_path / 'config.json')
+    override = config.runner.command_overrides['suite']
+    for command in (('sh', '-c', 'pytest'), ('env', 'pytest')):
+        with pytest.raises(ci.RemoteCIError, match='direct pytest invocation'):
+            ci._command_with_override(
+                command, override, cwd_relative='', profile_enabled=False,
+                pytest_workers_cap=None,
+            )
+        with pytest.raises(ci.RemoteCIError, match='direct pytest invocation'):
+            validate_request({
+                'schema': ci.REQUEST_SCHEMA, 'request_id': 'wrapped-suite',
+                'project_id': config.repo, 'kind': 'gate', 'command': list(command),
+                'command_id': 'suite', 'repo_root': str(tmp_path),
+                'cwd_relative': '', 'caller_env': {}, 'receipt_metadata': {},
+            }, config)
+
+
+def test_sibling_link_typo_fails_loudly(tmp_path):
+    raw = _raw_config(tmp_path)
+    raw['boxes']['box-a']['seat_sibling_link'] = {'Sample-App': '/opt/Sample-App'}
+    with pytest.raises(ci.ConfigError, match='use seat_sibling_links'):
+        DaemonConfig.from_mapping(raw, path=tmp_path / 'config.json')
+
+
+def test_resident_whole_suite_uses_configured_artifact_cap(tmp_path):
+    config = _config(tmp_path)
+    config = replace(config, runner=replace(
+        config.runner, env={ci.RESULT_ARTIFACT_LIMIT_ENV: '1024'},
+        command_overrides={'suite': ci.CommandOverride({}, (), True, (), 60, True)},
+    ))
+    runner = RemoteRunner(config, executor=lambda *_args, **_kwargs: None)
+    command = runner._resident_command_spec(replace(
+        spec(), command=(sys.executable, '-m', 'pytest'), command_id='suite',
+    ), runner.nodes['box-a'])
+    assert command['env'][ci.RESULT_ARTIFACT_LIMIT_ENV] == '1024'
+
+
+def test_exclusive_whole_suite_queue_budget_exceeds_short_admission(tmp_path):
+    config = _config(tmp_path)
+    config = replace(
+        config, admission=replace(config.admission, max_wait_seconds=0.01),
+        runner=replace(config.runner, command_overrides={
+            'suite': ci.CommandOverride({}, (), True, (), 12600, True),
+        }),
+    )
+    wait = ci._command_queue_wait_seconds(config, 'suite')
+    assert wait >= 12600
+    assert wait >= ci._remote_result_budget_base_seconds(config, 'suite')
+    assert ci._command_queue_wait_seconds(config, 'ordinary') == config.runner.timeout_seconds
+
+
+def test_resident_whole_suite_propagates_queue_bound_through_placement_and_submit(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    config = replace(
+        config, admission_mode='box',
+        admission=replace(config.admission, max_wait_seconds=0.01),
+        runner=replace(config.runner, command_overrides={
+            'suite': ci.CommandOverride({}, (), True, (), 12600, True),
+        }),
+    )
+    runner = RemoteRunner(config, executor=lambda *_args, **_kwargs: None)
+    deadlines = []
+    submitted = []
+    before = time.monotonic()
+
+    def choose_box(**kwargs):
+        deadlines.append(kwargs['deadline'])
+        return 'box-a'
+
+    class Node:
+        box = config.boxes['box-a']
+
+        def call(self, operation, **kwargs):
+            if operation == 'bundle-basis':
+                return {}
+            if operation == 'list':
+                return []
+            assert operation == 'submit'
+            submitted.append(kwargs)
+            raise ci.RemoteSubmitRejectedError('fixture refused submission')
+
+    runner.nodes['box-a'] = Node()
+    monkeypatch.setattr(runner, 'choose_box', choose_box)
+    original_admit = runner._admit_new_work
+
+    def admit(*args, **kwargs):
+        deadlines.append(kwargs['deadline'])
+        return original_admit(*args, **kwargs)
+
+    monkeypatch.setattr(runner, '_admit_new_work', admit)
+    outcome = runner.run_arm(replace(
+        pool_spec('resident-suite-queue'), command_id='suite',
+        command=(sys.executable, '-m', 'pytest'),
+    ))
+    assert outcome.status == 'setup-failed'
+    assert len(deadlines) >= 2
+    assert all(deadline - before >= 12600 for deadline in deadlines)
+    assert submitted[0]['queue_wait_seconds'] >= 12600
+    assert submitted[0]['exclusive_per_box'] is True
+
+
+@pytest.mark.parametrize('command_id', [None, [], {}])
+def test_unvalidated_queue_wait_leaves_malformed_command_ids_for_validation(tmp_path, command_id):
+    config = _config(tmp_path)
+    assert ci._request_admission_wait_seconds({
+        'command': ['python3', '-m', 'pytest'], 'command_id': command_id,
+    }, config) == config.runner.timeout_seconds
+
+
+@pytest.mark.parametrize("failure", [ci.HealthProbeUnknown, ci.NoCapacityAvailable])
+def test_pinned_box_waits_for_placement_to_recover(tmp_path, monkeypatch, failure):
+    config = _config(tmp_path)
+    now = [0.0]
+    attempts = []
+    sleeps = []
+
+    def sleeper(delay):
+        sleeps.append(delay)
+        now[0] += delay
+
+    runner = RemoteRunner(config, executor=lambda *_a, **_k: None, sleeper=sleeper)
+    monkeypatch.setattr(ci, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def run_arm(arm_spec, *, admission_deadline):
+        attempts.append((arm_spec.box, admission_deadline))
+        if len(attempts) == 1:
+            raise failure("admission lock is busy")
+        return ci.ArmOutcome(arm_spec.arm, "green", 0, None)
+
+    monkeypatch.setattr(runner, "run_arm", run_arm)
+    outcome = ci._run_arm_with_placement_retries(
+        {"request_id": "pinned-placement", "box": "box-a"},
+        runner, spec("pinned-placement"), deadline=1.0, pinned_at_entry=True,
+    )
+
+    assert outcome.status == "green"
+    assert attempts == [("box-a", 1.0), ("box-a", 1.0)]
+    assert sleeps and 0 < now[0] < 1.0

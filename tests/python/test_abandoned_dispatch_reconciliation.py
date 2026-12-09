@@ -1024,12 +1024,25 @@ def test_reconciliation_adopts_existing_terminal_authority(tmp_path: Path) -> No
         worker_identity=worker_identity,
         **_gone_controller(),
     )
-    winner = L.commit_terminal_authority(
-        record,
-        state="inconclusive_timeout",
-        reason={"reason": "watcher_post_terminal_timeout"},
+    # Seed a terminal authority as if it had been committed by an older
+    # watcher. The current terminal emitter correctly defers new live timeout
+    # outcomes, while reconciliation must still adopt an authority that
+    # already exists.
+    authority = L.goalflight_journal.open_or_create_journal(record["project_root"])
+    prepared = authority.prepare_attempt(dispatch_id)
+    assert prepared.committed and prepared.value is not None
+    winner = authority.commit_terminal(
+        prepared.value.attempt_id,
         terminal_state="inconclusive_timeout",
-        worker_still_alive=True,
+        observation={
+            "state": "inconclusive_timeout",
+            "terminal_state": "inconclusive_timeout",
+            "outcome": L.failure_envelope(
+                {"reason": "watcher_post_terminal_timeout"}
+            ),
+            "worker_still_alive": True,
+        },
+        event_type="blocked",
     )
     assert winner.committed and winner.value is not None
     Path(str(record["status_path"])).unlink()

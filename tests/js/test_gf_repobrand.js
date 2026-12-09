@@ -74,20 +74,20 @@ function brand(pathname, initialTitle) {
 }
 
 // --- repo name derived from a real dashboard path ---
-const r = brand("/Users/x/Repos/battery-tool-v2/dashboard/tickets.html", "goal-flight · board");
-assert("title carries repo, repo-first", r.doc.title === "battery-tool-v2 · goal-flight · board");
+const r = brand("/Users/x/Repos/sample-tool-v2/dashboard/tickets.html", "goal-flight · board");
+assert("title carries repo, repo-first", r.doc.title === "sample-tool-v2 · goal-flight · board");
 const bar = r.main.firstChild;
 assert("banner injected as first child of main", bar && bar._id === "gf-repobar");
 assert("banner text = repo · goal-flight",
-  bar.children.map((c) => c.textContent).join(" ") === "battery-tool-v2 · goal-flight");
+  bar.children.map((c) => c.textContent).join(" ") === "sample-tool-v2 · goal-flight");
 assert("repo span styled", bar.children[0].className === "gf-repo");
 assert("idempotent: single banner", r.main.children.filter((c) => c._id === "gf-repobar").length === 1);
 assert("idempotent: title prepended once",
-  r.doc.title === "battery-tool-v2 · goal-flight · board");
+  r.doc.title === "sample-tool-v2 · goal-flight · board");
 
 // --- legacy docs-private path still yields the repo root ---
-const r2 = brand("/srv/kiln/docs-private/index.html", "goal-flight");
-assert("docs-private path -> repo name", r2.doc.title === "kiln · goal-flight");
+const r2 = brand("/srv/sample-repo/docs-private/index.html", "goal-flight");
+assert("docs-private path -> repo name", r2.doc.title === "sample-repo · goal-flight");
 
 // --- unrecognizable path -> no-op (title unchanged, no banner) ---
 const r3 = brand("/somewhere/else/page.html", "goal-flight");

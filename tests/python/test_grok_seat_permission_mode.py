@@ -205,7 +205,15 @@ def test_present_mode_leaves_worker_argv_unchanged(tmp_path: Path) -> None:
     prompt = _write(tmp_path / "prompt.md", "do the work\n")
     ns = argparse.Namespace(agent="grok-code", cwd="/tmp/x", read_only=False, model=None)
     argv, stdin_path = D.build_worker(ns, prompt, None)
-    assert argv == ["grok", "--prompt-file", str(prompt), "--cwd", "/tmp/x"]
+    assert argv == [
+        "grok",
+        "--background-wait-timeout",
+        "86400",
+        "--prompt-file",
+        str(prompt),
+        "--cwd",
+        "/tmp/x",
+    ]
     assert stdin_path is None
     assert "--permission-mode" not in argv
     assert "acceptEdits" not in argv
@@ -291,6 +299,24 @@ def test_acp_missing_account_refuses_before_dispatch_side_effects(
 def _isolated_env(tmp_path: Path, home: Path) -> dict[str, str]:
     env = os.environ.copy()
     env["HOME"] = str(home)
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text(
+        "[user]\n"
+        "\tname = Goal Flight Test\n"
+        "\temail = goalflight-test@example.invalid\n",
+        encoding="utf-8",
+    )
+    env["GIT_CONFIG_GLOBAL"] = str(gitconfig)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env.pop("GIT_CONFIG_COUNT", None)
+    env.pop("GIT_CONFIG_PARAMETERS", None)
+    for key in (
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ):
+        env.pop(key, None)
     env["GOALFLIGHT_STATE_DIR"] = str(tmp_path / "state")
     env["GOALFLIGHT_DISPATCH_DIR"] = str(tmp_path / "dispatch")
     env["GOALFLIGHT_JOURNAL_DIR"] = str(tmp_path / "journals")

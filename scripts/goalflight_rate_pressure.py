@@ -102,6 +102,7 @@ AGENT_TO_PROVIDER: dict[str, str] = {
     "grok-research": "xai",
     "grok-bash-tail": "xai",
     "moonshot": "moonshot",
+    "muse": "meta",
     # Legacy records carry agent "kimi" (retired handle); they mean the same
     # Moonshot budget. Input validation never sees this entry — only record
     # readers do.
@@ -149,6 +150,7 @@ ACCOUNT_NAMESPACE_PROVIDERS: dict[str, frozenset[str]] = {
     "cursor": frozenset({"cursor"}),
     "grok": frozenset({"xai"}),
     "moonshot": frozenset({"moonshot"}),
+    "meta": frozenset({"meta"}),
     "openai": frozenset({"openai"}),
     "xai": frozenset({"xai"}),
 }
@@ -563,6 +565,8 @@ def _default_state_dir() -> Path:
 def _read_record(path: Path) -> dict:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise
     except (OSError, ValueError) as exc:
         detail = " ".join(f"{type(exc).__name__}: {exc}".split())
         raise RatePressureInputError(f"{path}: {detail}") from exc
@@ -836,7 +840,11 @@ def collect_records(state_dir: Path) -> list[dict]:
         raise RatePressureInputError(f"{runs}: {detail}") from exc
     out = []
     for path in paths:
-        out.append(_read_record(path))
+        try:
+            out.append(_read_record(path))
+        except FileNotFoundError:
+            # A record removed after readdir is absent from this snapshot.
+            continue
     return out
 
 

@@ -8,6 +8,12 @@ status, delivery, return-shape, marker, and no-bypass contract in one place.
 Never `git add -f` a gitignored path. Forcing an ignored path into the index
 publishes files the repository chose to keep private. Stage explicit paths.
 
+## SSH output discipline
+
+Never pass a multi-line script to ssh as a bash -c argument; send it on stdin
+(ssh HOST bash -s <<'EOF'). Never run bare set, env, printenv, export -p or
+set -x in a command whose output reaches your context, a receipt or a log.
+
 ## Test and CI commands
 
 Run test and CI commands through `goalflight-remote-run`; the laptop daemon
@@ -17,7 +23,7 @@ rebuilt by the suite. If `GOALFLIGHT_REMOTE_RUN` is unset, run the command
 locally. Use:
 
 ```shell
-"$GOALFLIGHT_REMOTE_RUN" --kind gate --cmd-id goalflight-full-gate -- ./tests/run.sh
+"$GOALFLIGHT_REMOTE_RUN" --kind gate --cmd-id goalflight-full-gate -- python3 -m pytest -q tests/python/test_remote_ci_transport.py
 ```
 
 ## Ledger and status fields

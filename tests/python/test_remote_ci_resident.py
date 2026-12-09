@@ -29,6 +29,324 @@ from test_remote_ci import RemoteRunner, _git, _init_repo, _test_source, enqueue
 from test_remote_ci_transport import _independent_deadline, node_env
 
 
+def test_native_cpu_idle_fraction_uses_tick_deltas_and_units():
+    assert ci_node._cpu_idle_fraction((10, 20, 30, 40), (20, 25, 50, 45)) == 0.5
+    assert ci_node._cpu_idle_fraction((0, 0, 0xffffffff, 0), (0, 0, 0, 0)) == 1.0
+    assert ci_node._cpu_idle_fraction((1, 2, 3, 4), (1, 2, 3, 4)) is None
+
+
+def test_native_cpu_probe_failure_fails_closed(monkeypatch):
+    monkeypatch.setattr(ci_node, "_host_cpu_ticks", lambda: None)
+    monkeypatch.setattr(ci_node.time, "sleep", lambda _delay: None)
+    with pytest.raises(ValueError, match="unknown node CPU utilization"):
+        ci_node._native_cpu_busy_fraction()
+
+
+def test_native_cpu_probe_recovers_from_missing_initial_tick_sample(monkeypatch):
+    samples = iter((None, (10, 20, 30, 40), (20, 25, 50, 45)))
+    sleeps = []
+    monkeypatch.setattr(ci_node, "_host_cpu_ticks", lambda: next(samples))
+    monkeypatch.setattr(ci_node.time, "sleep", sleeps.append)
+    monkeypatch.setattr(ci_node, "_CPU_TICK_SAMPLE", None)
+
+    assert ci_node._native_cpu_busy_fraction() == 0.5
+    assert sleeps == [0.5, 0.5]
+
+
+def test_native_cpu_probe_uses_primed_tick_baseline(tmp_path, monkeypatch):
+    root = tmp_path / "admission"
+    root.mkdir()
+    before = (10, 20, 30, 40)
+    after = (20, 25, 50, 45)
+    ci_node.write_json(tmp_path / ".cpu-load-sample.json", {
+        "ticks": list(before), "wall_time": time.time() - 1,
+        "boot_session": "test-boot",
+    })
+    monkeypatch.setattr(ci_node, "_BOOT_SESSION_CACHE", "test-boot")
+    samples = iter((after,))
+    monkeypatch.setattr(ci_node, "_CPU_TICK_SAMPLE", None)
+    monkeypatch.setattr(ci_node, "_host_cpu_ticks", lambda: next(samples))
+    assert ci_node._native_cpu_busy_fraction(root) == 0.5
+
+
+def test_prime_baseline_uses_pair_when_too_fresh(tmp_path, monkeypatch):
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    monkeypatch.setattr(ci_node.sys, "platform", "darwin")
+    monkeypatch.setattr(ci_node.builtins, "_GOALFLIGHT_REMOTE_CI_AUTHORITY",
+                        str(tmp_path / "authority.json"), raising=False)
+    samples = iter(((10, 20, 30, 40), (20, 25, 50, 45),
+                    (30, 30, 70, 50)))
+    monkeypatch.setattr(ci_node, "_host_cpu_ticks", lambda: next(samples))
+    monkeypatch.setattr(ci_node, "_BOOT_SESSION_CACHE", "test-boot")
+    monkeypatch.setattr(ci_node.time, "sleep", lambda _delay: None)
+    ci_node.pin_managed_root(managed)
+    monkeypatch.setattr(ci_node, "_CPU_TICK_SAMPLE", None)
+    assert ci_node._native_cpu_busy_fraction(managed / "admission") == 0.5
+
+
+def test_cpu_baseline_rejects_other_boot_and_malformed_ticks(tmp_path, monkeypatch):
+    root = tmp_path / "admission"
+    root.mkdir()
+    cache_path = tmp_path / ".cpu-load-sample.json"
+    monkeypatch.setattr(ci_node, "_CPU_TICK_SAMPLE", None)
+    monkeypatch.setattr(ci_node, "_BOOT_SESSION_CACHE", "current-boot")
+    monkeypatch.setattr(ci_node.time, "sleep", lambda _delay: None)
+    for ticks, boot in (([1, None, 3, 4], "current-boot"),
+                        ([1, 2, 3, 4], "previous-boot")):
+        ci_node.write_json(cache_path, {
+            "ticks": ticks, "wall_time": time.time(), "boot_session": boot,
+        })
+        samples = iter(((10, 20, 30, 40), (20, 25, 50, 45)))
+        monkeypatch.setattr(ci_node, "_host_cpu_ticks", lambda: next(samples))
+        monkeypatch.setattr(ci_node, "_CPU_TICK_SAMPLE", None)
+        assert ci_node._native_cpu_busy_fraction(root) == 0.5
+
+
+def test_zero_tick_delta_uses_pair(tmp_path, monkeypatch):
+    root = tmp_path / "admission"
+    root.mkdir()
+    ci_node.write_json(tmp_path / ".cpu-load-sample.json", {
+        "ticks": [10, 20, 30, 40], "wall_time": time.time() - 1,
+        "boot_session": "test-boot",
+    })
+    monkeypatch.setattr(ci_node, "_BOOT_SESSION_CACHE", "test-boot")
+    samples = iter(((10, 20, 30, 40), (20, 25, 50, 45)))
+    monkeypatch.setattr(ci_node, "_host_cpu_ticks", lambda: next(samples))
+    monkeypatch.setattr(ci_node, "_CPU_TICK_SAMPLE", None)
+    monkeypatch.setattr(ci_node.time, "sleep", lambda _delay: None)
+    assert ci_node._native_cpu_busy_fraction(root) == 0.5
+
+
+def test_native_cpu_probe_retries_unusable_fresh_interval_once(monkeypatch):
+    samples = iter(((10, 20, 30, 40), (10, 20, 30, 40),
+                    (20, 25, 50, 45)))
+    sleeps = []
+    monkeypatch.setattr(ci_node, "_CPU_TICK_SAMPLE", None)
+    monkeypatch.setattr(ci_node, "_host_cpu_ticks", lambda: next(samples))
+    monkeypatch.setattr(ci_node.time, "sleep", sleeps.append)
+
+    assert ci_node._native_cpu_busy_fraction() == 0.5
+    assert sleeps == [0.225, 0.5]
+
+
+def test_native_cpu_probe_retries_when_post_sample_read_is_missing(monkeypatch):
+    samples = iter(((10, 20, 30, 40), None, (20, 25, 50, 45)))
+    sleeps = []
+    monkeypatch.setattr(ci_node, "_CPU_TICK_SAMPLE", None)
+    monkeypatch.setattr(ci_node, "_host_cpu_ticks", lambda: next(samples))
+    monkeypatch.setattr(ci_node.time, "sleep", sleeps.append)
+
+    assert ci_node._native_cpu_busy_fraction() == 0.5
+    assert sleeps == [0.225, 0.5]
+
+
+def test_native_cpu_probe_stays_unknown_after_longer_interval(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(ci_node, "_CPU_TICK_SAMPLE", None)
+    monkeypatch.setattr(ci_node, "_host_cpu_ticks", lambda: (10, 20, 30, 40))
+    monkeypatch.setattr(ci_node.time, "sleep", sleeps.append)
+
+    with pytest.raises(ValueError, match="unknown node CPU utilization"):
+        ci_node._native_cpu_busy_fraction()
+    assert sleeps == [0.225, 0.5]
+
+
+def test_cold_native_cpu_probe_samples_twice(tmp_path, monkeypatch):
+    root = tmp_path / "admission"
+    root.mkdir()
+    monkeypatch.setattr(ci_node, "_CPU_TICK_SAMPLE", None)
+    samples = iter(((10, 20, 30, 40), (20, 25, 50, 45)))
+    monkeypatch.setattr(ci_node, "_host_cpu_ticks", lambda: next(samples))
+    monkeypatch.setattr(ci_node.time, "sleep", lambda _delay: None)
+    assert ci_node._native_cpu_busy_fraction(root) == 0.5
+    cached = ci_node.read_json(tmp_path / ".cpu-load-sample.json")
+    assert cached["ticks"] == [20, 25, 50, 45]
+    assert "wall_time" in cached
+
+
+@pytest.mark.parametrize("cached_offset", [-11.0, 60.0], ids=["stale", "reboot"])
+def test_rejected_cpu_baseline_is_replaced_and_recovers(
+    tmp_path, monkeypatch, cached_offset,
+):
+    root = tmp_path / "admission"
+    root.mkdir()
+    before = (10, 20, 30, 40)
+    after = (20, 25, 50, 45)
+    ci_node.write_json(tmp_path / ".cpu-load-sample.json", {
+        "ticks": [1, 2, 3, 4], "wall_time": time.time() + cached_offset,
+    })
+    samples = iter((before, after))
+    monkeypatch.setattr(ci_node, "_CPU_TICK_SAMPLE", None)
+    monkeypatch.setattr(ci_node, "_host_cpu_ticks", lambda: next(samples))
+
+    monkeypatch.setattr(ci_node.time, "sleep", lambda _delay: None)
+    assert ci_node._native_cpu_busy_fraction(root) == 0.5
+
+
+def test_sample_uses_native_cpu_probe_without_cli_subprocess(tmp_path, monkeypatch):
+    import ctypes
+
+    root = tmp_path / "admission"
+    root.mkdir()
+    ci_node.write_json(root / "policy.json", {
+        "p_cores": 8, "token_pool_size": 2, "self_cap": 2,
+    })
+    ci_node.write_json(tmp_path / ".cpu-load-sample.json", {
+        "ticks": [100, 200, 300, 400], "wall_time": time.time() - 1,
+        "boot_session": "test-boot",
+    })
+    monkeypatch.setattr(ci_node, "_BOOT_SESSION_CACHE", "test-boot")
+    monkeypatch.setattr(ci_node.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(ci_node.os, "getloadavg", lambda: (1.0, 1.0, 1.0))
+
+    class Native:
+        @staticmethod
+        def mach_host_self():
+            return 1
+
+        @staticmethod
+        def mach_task_self():
+            return 2
+
+        @staticmethod
+        def mach_port_deallocate(_task, _host):
+            return 0
+
+        @staticmethod
+        def host_statistics64(_host, _flavor, info, count):
+            row = ctypes.cast(info, ctypes.POINTER(ci_node._HostCpuLoadInfo)).contents
+            row.ticks[:] = (110, 210, 330, 410)
+            count._obj.value = 4
+            return 0
+
+    Native.mach_host_self.restype = None
+    Native.host_statistics64.argtypes = None
+    Native.host_statistics64.restype = None
+    monkeypatch.setattr(ci_node.sys, "platform", "darwin")
+    monkeypatch.setattr(ci_node.ctypes, "CDLL", lambda *_args, **_kwargs: Native)
+
+    def no_cli(argv, *_args, **_kwargs):
+        command = argv[0] if argv else ""
+        if command in {"top", "/usr/bin/top", "sysctl", "launchctl", "lsof"}:
+            raise AssertionError(f"unexpected CLI subprocess: {command}")
+        raise AssertionError(f"unexpected subprocess: {argv}")
+
+    monkeypatch.setattr(ci_node.subprocess, "run", no_cli)
+    measured = ci_node.sample(root, sys.executable)
+    assert measured["cpu_busy_fraction"] == 0.5
+
+
+def test_boot_session_uses_cached_native_sysctlbyname(monkeypatch):
+    class SysctlByName:
+        calls = 0
+
+        def __call__(self, name, output, size_pointer, _new_value, _new_size):
+            assert name == b"kern.bootsessionuuid"
+            self.calls += 1
+            value = b"boot-session\0"
+            ci_node.ctypes.memmove(output, value, len(value))
+            size_pointer._obj.value = len(value)
+            return 0
+
+    sysctl = SysctlByName()
+    sysctl.argtypes = None
+    sysctl.restype = None
+
+    class LibC:
+        sysctlbyname = sysctl
+
+    monkeypatch.setattr(ci_node.sys, "platform", "darwin")
+    monkeypatch.setattr(ci_node.ctypes, "CDLL", lambda *_args, **_kwargs: LibC())
+    monkeypatch.setattr(
+        ci_node, "_run_command",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("boot session must not spawn sysctl")),
+    )
+    monkeypatch.setattr(ci_node, "_BOOT_SESSION_CACHE", ci_node._BOOT_SESSION_UNSET)
+    assert ci_node._boot_session_id() == "boot-session"
+    assert ci_node._boot_session_id() == "boot-session"
+    assert sysctl.calls == 1
+
+
+def test_boot_session_retries_failed_native_read(monkeypatch):
+    class SysctlByName:
+        calls = 0
+
+        def __call__(self, name, output, size_pointer, _new_value, _new_size):
+            self.calls += 1
+            if self.calls == 1:
+                return -1
+            ci_node.ctypes.memmove(output, b"boot-session\0", 13)
+            size_pointer._obj.value = 13
+            return 0
+
+    sysctl = SysctlByName()
+    sysctl.argtypes = None
+    sysctl.restype = None
+
+    class LibC:
+        sysctlbyname = sysctl
+
+    monkeypatch.setattr(ci_node.sys, "platform", "darwin")
+    monkeypatch.setattr(ci_node.ctypes, "CDLL", lambda *_args, **_kwargs: LibC())
+    monkeypatch.setattr(ci_node, "_BOOT_SESSION_CACHE", ci_node._BOOT_SESSION_UNSET)
+    assert ci_node._boot_session_id() is None
+    assert ci_node._boot_session_id() == "boot-session"
+    assert sysctl.calls == 2
+
+
+def test_admit_tick_spawns_no_hotpath_cli_when_native_helpers_work(
+    tmp_path, monkeypatch,
+):
+    import ctypes
+
+    class SysctlByName:
+        def __call__(self, name, output, size_pointer, _new_value, _new_size):
+            assert name == b"kern.bootsessionuuid"
+            value = b"boot-session\0"
+            ctypes.memmove(output, value, len(value))
+            size_pointer._obj.value = len(value)
+            return 0
+
+    sysctl = SysctlByName()
+    sysctl.argtypes = None
+    sysctl.restype = None
+
+    class LibC:
+        sysctlbyname = sysctl
+
+    monkeypatch.setattr(ci_node.sys, "platform", "darwin")
+    monkeypatch.setattr(ci_node.ctypes, "CDLL", lambda *_args, **_kwargs: LibC())
+    monkeypatch.setattr(ci_node, "_BOOT_SESSION_CACHE", ci_node._BOOT_SESSION_UNSET)
+    monkeypatch.setattr(
+        ci_node.subprocess, "run",
+        lambda argv, *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError(f"unexpected subprocess: {argv}")),
+    )
+
+    assert ci_node.admit_once(tmp_path / "managed") == []
+
+
+def test_reconcile_pass_reuses_its_launchctl_listing(monkeypatch):
+    listings = []
+    monkeypatch.setattr(ci_node, "_launchctl_jobs", lambda: listings.append({}) or {})
+    cache = {"loaded": False, "jobs": None}
+    assert ci_node._job_list_for_pass(cache) == {}
+    assert ci_node._job_list_for_pass(cache) == {}
+    assert listings == [{}]
+
+
+@pytest.mark.parametrize(("view", "expected"), [("absent", True), ("unknown", False)])
+def test_remove_job_invalidates_pass_listing_on_early_return(
+    monkeypatch, view, expected,
+):
+    cache = {"loaded": True, "jobs": {"label": (123, None)}}
+    monkeypatch.setattr(ci_node, "_job_view", lambda _label: view)
+    assert ci_node._remove_job("label", jobs_cache=cache) is expected
+    assert cache["loaded"] is False
+
+
 def _waitpid_bounded(pid, *, timeout=30):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -85,6 +403,58 @@ def _append_pin_release_event(admission, lease_id, *, source="tokenless-holder-r
     })
 
 
+def test_resident_workload_lost_fetch_error_is_terminal():
+    class Spec:
+        arm = "candidate"
+
+    class Node:
+        def call(self, operation, **_kwargs):
+            assert operation == "fetch"
+            raise ci.RemoteCIError("stream unavailable")
+
+    record = {
+        "result": {
+            "status": "workload-lost", "command_started": True,
+            "exit_known": False, "error": "remote workload exited without a result",
+        },
+    }
+    outcome = ci.RemoteRunner._resident_terminal_outcome(
+        object.__new__(ci.RemoteRunner), Spec(), Node(), {}, record,
+    )
+
+    assert outcome.status == "setup-failed"
+    assert outcome.remote_ticket_accepted is True
+    assert "stream fetch failed" in outcome.error
+
+
+def test_health_is_healthy_without_a_gui_domain(tmp_path, monkeypatch):
+    managed = tmp_path / "managed"
+    monkeypatch.setattr(
+        ci_node.builtins, "_GOALFLIGHT_REMOTE_CI_AUTHORITY",
+        str(tmp_path / "authority.json"), raising=False,
+    )
+
+    def no_launchctl(*_args, **_kwargs):
+        raise AssertionError("health must not require launchctl or a GUI domain")
+
+    monkeypatch.setattr(ci_node.subprocess, "run", no_launchctl)
+    monkeypatch.setattr(ci_node, "sample", lambda *_args: {
+        "hostname": "test-node", "load1": 0.0, "load_average": [0.0, 0.0, 0.0],
+        "cpu_busy_fraction": 0.0, "p_cores": 8, "token_pool_size": 1,
+        "self_cap": 1, "tools": {"python": True, "node": True, "git": True},
+    })
+    monkeypatch.setattr(ci_node, "ssh_peer_address", lambda: "192.0.2.1")
+
+    report = ci_node.dispatch({
+        "operation": "health", "managed_root": str(managed), "box": "b",
+        "p_cores": 8, "token_pool_size": 1, "python_interpreter": sys.executable,
+    })
+
+    assert report["status"] == "healthy"
+    assert report["gui_session_exists"] is None
+    assert "reason" not in report
+
+
 def _candidate_bundle(*, request_id: str) -> tuple[str, Path]:
     source, sha, temporary = _test_source()
     bundle = temporary / f"{request_id}-{time.time_ns()}.bundle"
@@ -123,7 +493,7 @@ def _submit(node, config, request_id, *, max_seats=1, basis_commit=None, code="p
         basis_commit=basis_commit, code=code,
     )
     try:
-        return node.call("submit", **values), sha
+        return node.with_pinned_host("192.0.2.10").call("submit", **values), sha
     finally:
         values["candidate_bundle_path"].unlink(missing_ok=True)
 
@@ -134,25 +504,74 @@ def _require_launchctl():
         pytest.skip(reason)
 
 
-def test_launchctl_probe_skips_refusal_but_fails_on_other_errors(monkeypatch):
+def test_launchctl_probe_skips_refusal_but_fails_on_other_errors(
+    monkeypatch, request: pytest.FixtureRequest,
+):
+    probe = support._launchctl_probe_unavailable_reason
+    probe.cache_clear()
+    request.addfinalizer(probe.cache_clear)
     with monkeypatch.context() as isolated:
         isolated.delenv("GOALFLIGHT_DISPATCH_ID", raising=False)
         isolated.setattr(support, "_RECORDED_DISPATCH_ID", None)
         isolated.setattr(support, "_RECORDED_ENFORCED_PROFILE", None)
         isolated.setattr(support, "_RECORDED_SANDBOX_ERROR", None)
-        isolated.setattr(
-            subprocess,
-            "run",
-            lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, "", ""),
-        )
+        jobs = set()
+        calls = []
+
+        def submitted(argv, **_kwargs):
+            calls.append(argv)
+            if argv[1] == "submit":
+                jobs.add(argv[3])
+            elif argv[1] == "remove":
+                jobs.discard(argv[2])
+            elif argv[1] == "list":
+                output = "PID\tStatus\tLabel\n" + "".join(
+                    f"123\t0\t{job}\n" for job in sorted(jobs)
+                )
+                return subprocess.CompletedProcess(argv, 0, output, "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        isolated.setattr(subprocess, "run", submitted)
         assert launchctl_unavailable_reason() is None
+        assert jobs == set()
+        assert [call[1] for call in calls] == ["submit", "list", "remove", "list"]
+        assert launchctl_unavailable_reason() is None
+        assert len(calls) == 4
+
+        probe.cache_clear()
+        calls.clear()
+
+        def submit_then_fail(argv, **_kwargs):
+            calls.append(argv)
+            if argv[1] == "submit":
+                jobs.add(argv[3])
+                return subprocess.CompletedProcess(argv, 1, "", "submit failed")
+            if argv[1] == "list":
+                output = "PID\tStatus\tLabel\n" + "".join(
+                    f"123\t0\t{job}\n" for job in sorted(jobs)
+                )
+                return subprocess.CompletedProcess(argv, 0, output, "")
+            if argv[1] == "remove":
+                jobs.discard(argv[2])
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            raise AssertionError(argv)
+
+        isolated.setattr(subprocess, "run", submit_then_fail)
+        with pytest.raises(AssertionError, match="without a sandbox refusal"):
+            launchctl_unavailable_reason()
+        assert jobs == set()
+        assert [call[1] for call in calls] == ["submit", "list", "remove", "list"]
 
         def denied(*_args, **_kwargs):
             raise PermissionError("denied")
 
+        probe.cache_clear()
+        calls.clear()
         isolated.setattr(subprocess, "run", denied)
         assert launchctl_unavailable_reason() == "sandbox denies exec of launchctl"
+        assert calls == []
 
+        probe.cache_clear()
         isolated.setattr(
             subprocess,
             "run",
@@ -161,6 +580,7 @@ def test_launchctl_probe_skips_refusal_but_fails_on_other_errors(monkeypatch):
         with pytest.raises(AssertionError, match="without a sandbox refusal"):
             launchctl_unavailable_reason()
 
+        probe.cache_clear()
         isolated.setattr(
             subprocess,
             "run",
@@ -170,6 +590,7 @@ def test_launchctl_probe_skips_refusal_but_fails_on_other_errors(monkeypatch):
         )
         assert launchctl_unavailable_reason() == "sandbox denies launchctl submit"
 
+        probe.cache_clear()
         isolated.setattr(
             subprocess,
             "run",
@@ -179,6 +600,33 @@ def test_launchctl_probe_skips_refusal_but_fails_on_other_errors(monkeypatch):
         )
         with pytest.raises(AssertionError, match="without a sandbox refusal"):
             launchctl_unavailable_reason()
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stderr"),
+    [
+        (134, "launchctl aborted"),
+        (1, "Could not find domain for user gui: 501"),
+        (1, "not available in this session"),
+    ],
+)
+def test_launchctl_probe_skips_when_gui_domain_is_unavailable(
+    monkeypatch, request, returncode, stderr,
+):
+    probe = support._launchctl_probe_unavailable_reason
+    probe.cache_clear()
+    request.addfinalizer(probe.cache_clear)
+    calls = []
+
+    def unavailable(argv, **_kwargs):
+        calls.append(argv)
+        if argv[1] == "submit":
+            return subprocess.CompletedProcess(argv, returncode, "", stderr)
+        return subprocess.CompletedProcess(argv, 0, "PID\tStatus\tLabel\n", "")
+
+    monkeypatch.setattr(subprocess, "run", unavailable)
+    assert launchctl_unavailable_reason() == "launchctl is unavailable without a GUI session"
+    assert [call[1] for call in calls] == ["submit", "list"]
 
 
 def test_launchctl_guard_ignores_test_dispatch_id_without_recapturing(monkeypatch):
@@ -426,6 +874,7 @@ def test_submitted_ticket_uses_configured_admission_window(node_env):
     )
     request = ci_node.read_json(Path(record["run_directory"]) / "request.json")
     assert request["queue_wait_seconds"] == pytest.approx(0.2)
+    assert record["queue_wait_seconds"] == pytest.approx(0.2)
 
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
@@ -461,9 +910,16 @@ def _file_sha256(path):
     return digest.hexdigest()
 
 
-def _ticket_ref(managed, repo, lease_id):
-    return (managed / "repos" / repo / "mirror.git" / "refs" /
-            "goalflight" / "remote-ci" / "resident-bundle-bases" / lease_id)
+def _ticket_ref_exists(managed, repo, lease_id):
+    mirror = managed / "repos" / repo / "mirror.git"
+    ref = f"refs/goalflight/remote-ci/resident-bundle-bases/{lease_id}"
+    result = subprocess.run(
+        ["git", "--git-dir", str(mirror), "show-ref", "--verify", "--quiet", ref],
+        check=False, capture_output=True, text=True,
+    )
+    if result.returncode not in (0, 1):
+        raise AssertionError(result.stderr.strip() or "could not read ticket basis ref")
+    return result.returncode == 0
 
 
 def _upload_request(stream):
@@ -543,9 +999,11 @@ def test_release_rechecks_after_slow_result_preparation(tmp_path, monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(ci_node.time, "monotonic", lambda: clock[0])
     census_calls = []
+    events = []
 
     def census():
         census_calls.append(None)
+        events.append("census")
         cwd = outside if len(census_calls) == 1 else run
         return [(os.getpid(), str(cwd))]
 
@@ -553,8 +1011,15 @@ def test_release_rechecks_after_slow_result_preparation(tmp_path, monkeypatch):
     guard = ci_node._CwdSnapshotGuard()
     assert guard.for_pass()
 
-    def slow_append(*_args, **_kwargs):
+    append = ci_node.append_result
+    finishes = []
+
+    def slow_append(*args, **kwargs):
+        events.append("append")
         clock[0] += 10.0
+        finish = append(*args, **kwargs)
+        finishes.append(finish)
+        return finish
 
     monkeypatch.setattr(ci_node, "append_result", slow_append)
     released = ci_node._mark_released(
@@ -563,8 +1028,12 @@ def test_release_rechecks_after_slow_result_preparation(tmp_path, monkeypatch):
     )
 
     assert released is None
+    assert events[-2:] == ["append", "census"]
     assert ci_node.read_json(run / "lease.json")["state"] == "draining"
     assert len(census_calls) == 2
+    row = ci_node.archived_run(managed, run.name)
+    assert row["finish"] == finishes[-1]
+    assert "lease" not in row
 
 
 def test_immediate_scratch_cleanup_refuses_a_live_cwd(tmp_path, monkeypatch):
@@ -583,7 +1052,7 @@ def test_immediate_scratch_cleanup_refuses_a_live_cwd(tmp_path, monkeypatch):
         ci_node, "cwd_snapshot",
         lambda: [(os.getpid(), str(current))],
     )
-    monkeypatch.setattr(ci_node, "append_result", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ci_node, "append_result", lambda *_args, **_kwargs: time.time())
     assert ci_node._mark_released(managed, run, lease, "completed") is None
     assert scratch.is_dir()
     assert ci_node.read_json(run / "lease.json")["state"] == "draining"
@@ -650,7 +1119,7 @@ def test_never_admitted_holder_release_does_not_census(tmp_path, monkeypatch):
     ci_node.write_json(run / "lease.json", {
         "lease_id": run.name, "state": "queued",
     })
-    monkeypatch.setattr(ci_node, "append_result", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ci_node, "append_result", lambda *_args, **_kwargs: time.time())
     monkeypatch.setattr(ci_node, "_release_bundle_basis_pin", lambda *_args: True)
     monkeypatch.setattr(
         ci_node, "cwd_snapshot",
@@ -701,6 +1170,7 @@ def test_gc_never_splits_a_resident_pair_at_the_budget_boundary(
     indexed = {}
     ordinary = runs / "lease-a"
     ordinary.mkdir()
+    (ordinary / "holder.lock").touch()
     ci_node.write_json(ordinary / "lease.json", {
         "lease_id": "lease-a", "state": "released", "run_directory": str(ordinary),
     })
@@ -710,13 +1180,16 @@ def test_gc_never_splits_a_resident_pair_at_the_budget_boundary(
     body = retained / "lease-b"
     body.mkdir()
     for target in (original, body):
+        (target / "holder.lock").touch()
         ci_node.write_json(target / "lease.json", {
             "lease_id": "lease-b", "state": "released", "run_directory": str(original),
             "resident_submission": True,
         })
     indexed["lease-b"] = old
-    monkeypatch.setattr(ci_node, "result_ids", lambda _managed: set(indexed))
-    monkeypatch.setattr(ci_node, "result_finish_times", lambda _managed: indexed)
+    monkeypatch.setattr(
+        ci_node, "_result_index_summary",
+        lambda _managed: (set(indexed), dict(indexed)),
+    )
     monkeypatch.setattr(ci_node, "prunable", lambda *_args: True)
     monkeypatch.setattr(
         ci_node, "_run_command",
@@ -740,13 +1213,14 @@ def test_gc_retries_a_resident_pair_when_retained_body_removal_fails(
     body.mkdir(parents=True)
     old = time.time() - 30 * 24 * 60 * 60
     for path in (original, body):
+        (path / "holder.lock").touch()
         ci_node.write_json(path / "lease.json", {
             "lease_id": "lease-pair", "state": "released",
             "run_directory": str(original), "resident_submission": True,
         })
-    monkeypatch.setattr(ci_node, "result_ids", lambda _managed: {"lease-pair"})
     monkeypatch.setattr(
-        ci_node, "result_finish_times", lambda _managed: {"lease-pair": old},
+        ci_node, "_result_index_summary",
+        lambda _managed: ({"lease-pair"}, {"lease-pair": old}),
     )
     monkeypatch.setattr(ci_node, "prunable", lambda *_args: True)
     outside = tmp_path / "outside"
@@ -757,34 +1231,35 @@ def test_gc_retries_a_resident_pair_when_retained_body_removal_fails(
             argv, 0, f"p{os.getpid()}\nn{outside}\n", "",
         ),
     )
-    real_rmtree = ci_node.shutil.rmtree
-    removal_order = []
+    real_rename = ci_node.os.rename
+    rename_order = []
     fail_retained_once = [True]
 
-    def fail_first_retained_removal(path, *args, **kwargs):
+    def fail_first_retained_move(path, target):
         path = Path(path)
-        removal_order.append(path)
+        rename_order.append(path)
         if path == body and fail_retained_once[0]:
             fail_retained_once[0] = False
             raise PermissionError("retained body is temporarily busy")
-        return real_rmtree(path, *args, **kwargs)
+        return real_rename(path, target)
 
-    monkeypatch.setattr(ci_node.shutil, "rmtree", fail_first_retained_removal)
+    monkeypatch.setattr(ci_node.os, "rename", fail_first_retained_move)
     ci_node.gc_run_bodies(managed, {}, True, cap_deletions=True)
     assert original.is_dir() and body.is_dir()
-    assert removal_order == [body]
+    assert rename_order[:2] == [original, body]
+    assert rename_order[2] == (
+        managed / ci_node.RESIDENT_PAIR_GC_ROOT / "lease-pair" / "original"
+    )
 
     ci_node.gc_run_bodies(managed, {}, True, cap_deletions=True)
     assert not original.exists() and not body.exists()
-    assert removal_order[-2:] == [body, original]
+    assert rename_order[-2:] == [original, body]
 
 
 def test_gc_recovers_a_resident_original_when_its_removal_fails_after_the_retained_body(
     tmp_path, monkeypatch,
 ):
-    """Retained-first deletion can leave runs/<id> if its removal fails after
-    resident-results/<id> is gone. That original must not be skipped forever as
-    a resident submission; the next pass collects it as an ordinary body."""
+    """A failed first rename leaves both resident body paths available to retry."""
     managed = tmp_path / "managed"
     original = managed / "runs" / "lease-pair"
     body = managed / "resident-results" / "lease-pair"
@@ -792,13 +1267,14 @@ def test_gc_recovers_a_resident_original_when_its_removal_fails_after_the_retain
     body.mkdir(parents=True)
     old = time.time() - 30 * 24 * 60 * 60
     for path in (original, body):
+        (path / "holder.lock").touch()
         ci_node.write_json(path / "lease.json", {
             "lease_id": "lease-pair", "state": "released",
             "run_directory": str(original), "resident_submission": True,
         })
-    monkeypatch.setattr(ci_node, "result_ids", lambda _managed: {"lease-pair"})
     monkeypatch.setattr(
-        ci_node, "result_finish_times", lambda _managed: {"lease-pair": old},
+        ci_node, "_result_index_summary",
+        lambda _managed: ({"lease-pair"}, {"lease-pair": old}),
     )
     monkeypatch.setattr(ci_node, "prunable", lambda *_args: True)
     outside = tmp_path / "outside"
@@ -809,25 +1285,94 @@ def test_gc_recovers_a_resident_original_when_its_removal_fails_after_the_retain
             argv, 0, f"p{os.getpid()}\nn{outside}\n", "",
         ),
     )
-    real_rmtree = ci_node.shutil.rmtree
+    real_rename = ci_node.os.rename
     fail_original_once = [True]
 
-    def fail_first_original_removal(path, *args, **kwargs):
+    def fail_first_original_move(path, target):
         path = Path(path)
         if path == original and fail_original_once[0]:
             fail_original_once[0] = False
             raise PermissionError("original run directory is temporarily busy")
-        return real_rmtree(path, *args, **kwargs)
+        return real_rename(path, target)
 
-    monkeypatch.setattr(ci_node.shutil, "rmtree", fail_first_original_removal)
-    try:
-        ci_node.gc_run_bodies(managed, {}, True, cap_deletions=True)
-    except PermissionError:
-        pass
-    assert not body.exists() and original.is_dir()
+    monkeypatch.setattr(ci_node.os, "rename", fail_first_original_move)
+    ci_node.gc_run_bodies(managed, {}, True, cap_deletions=True)
+    assert body.is_dir() and original.is_dir()
 
     ci_node.gc_run_bodies(managed, {}, True, cap_deletions=True)
     assert not original.exists()
+
+
+def test_gc_recovers_a_resident_pair_after_a_kill_between_renames(
+    tmp_path, monkeypatch,
+):
+    managed = tmp_path / "managed"
+    original = managed / "runs" / "lease-pair"
+    body = managed / "resident-results" / "lease-pair"
+    original.mkdir(parents=True)
+    body.mkdir(parents=True)
+    old = time.time() - 30 * 24 * 60 * 60
+    for path in (original, body):
+        (path / "holder.lock").touch()
+        ci_node.write_json(path / "lease.json", {
+            "lease_id": "lease-pair", "state": "released",
+            "run_directory": str(original), "resident_submission": True,
+        })
+        ci_node.write_json(path / "result.json", {"returncode": 0})
+    monkeypatch.setattr(
+        ci_node, "_result_index_summary",
+        lambda _managed: ({"lease-pair"}, {"lease-pair": old}),
+    )
+    monkeypatch.setattr(ci_node, "prunable", lambda *_args: True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.setattr(
+        ci_node, "_run_command",
+        lambda argv: subprocess.CompletedProcess(
+            argv, 0, f"p{os.getpid()}\nn{outside}\n", "",
+        ),
+    )
+    gc_lock_path = managed / ".remote-ci-run-gc.lock"
+
+    child_pid = os.fork()
+    if child_pid == 0:
+        real_rename = ci_node.os.rename
+
+        def kill_after_first_move(path, target):
+            result = real_rename(path, target)
+            if Path(path) == original:
+                os._exit(73)
+            return result
+
+        ci_node.os.rename = kill_after_first_move
+        gc_lock = ci_node.try_lock(gc_lock_path)
+        if gc_lock is None:
+            os._exit(74)
+        ci_node.gc_run_bodies(managed, {}, True, cap_deletions=True)
+        os._exit(75)
+    finished_pid, wait_status = os.waitpid(child_pid, 0)
+    assert finished_pid == child_pid
+    assert os.waitstatus_to_exitcode(wait_status) == 73
+
+    transaction = managed / ci_node.RESIDENT_PAIR_GC_ROOT / "lease-pair"
+    assert (transaction / "intent.json").is_file()
+    assert (transaction / "original").is_dir()
+    assert body.is_dir() and not original.exists()
+    for root in (original.parent, body.parent):
+        ci_node._gc_prune_trash(
+            ci_node._gc_trash_parent(root), gc_class="run_body", apply=True,
+            budget=[1024 * 1024], deadline=time.monotonic() + 5,
+        )
+    assert (transaction / "original").is_dir() and body.is_dir()
+
+    gc_lock = ci_node.try_lock(gc_lock_path)
+    assert gc_lock is not None
+    try:
+        ci_node.gc_run_bodies(managed, {}, True, cap_deletions=True)
+    finally:
+        gc_lock.close()
+    assert not original.exists() and not body.exists()
+    assert not transaction.exists()
 
 
 def test_gc_refused_fresh_checks_still_spend_the_census_budget(
@@ -850,8 +1395,10 @@ def test_gc_refused_fresh_checks_still_spend_the_census_budget(
             "lease_id": lease_id, "state": "released", "run_directory": str(run),
         })
         indexed[lease_id] = time.time() - 30 * 24 * 60 * 60
-    monkeypatch.setattr(ci_node, "result_ids", lambda _managed: set(indexed))
-    monkeypatch.setattr(ci_node, "result_finish_times", lambda _managed: indexed)
+    monkeypatch.setattr(
+        ci_node, "_result_index_summary",
+        lambda _managed: (set(indexed), dict(indexed)),
+    )
     monkeypatch.setattr(ci_node, "prunable", lambda *_args: True)
     calls = []
 
@@ -893,8 +1440,10 @@ def test_gc_uses_one_filter_census_and_caps_total_deletions_at_two(
         scratch = scratch_root / f"scratch-{index}"
         scratch.mkdir()
         os.utime(scratch, (old, old))
-    monkeypatch.setattr(ci_node, "result_ids", lambda _managed: set(indexed))
-    monkeypatch.setattr(ci_node, "result_finish_times", lambda _managed: indexed)
+    monkeypatch.setattr(
+        ci_node, "_result_index_summary",
+        lambda _managed: (set(indexed), dict(indexed)),
+    )
     monkeypatch.setattr(ci_node, "prunable", lambda *_args: True)
     calls = []
 
@@ -909,6 +1458,108 @@ def test_gc_uses_one_filter_census_and_caps_total_deletions_at_two(
     assert len(calls) == 1 + ci_node.MAX_GC_DELETIONS_PER_PASS
     assert len(list(runs.iterdir())) == 5 - ci_node.MAX_GC_DELETIONS_PER_PASS
     assert len(list(scratch_root.iterdir())) == 3
+
+
+def test_gc_many_bodies_reuses_one_census_after_retention_filter(tmp_path, monkeypatch):
+    managed = tmp_path / "managed"
+    runs = managed / "runs"
+    runs.mkdir(parents=True)
+    old = time.time() - 30 * 24 * 60 * 60
+    indexed = {}
+    for index in range(40):
+        lease_id = f"lease-{index}"
+        run = runs / lease_id
+        run.mkdir()
+        ci_node.write_json(run / "lease.json", {
+            "lease_id": lease_id, "state": "released", "run_directory": str(run),
+        })
+        indexed[lease_id] = old
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.setattr(
+        ci_node, "_result_index_summary",
+        lambda _managed: (set(indexed), dict(indexed)),
+    )
+    monkeypatch.setattr(ci_node, "prunable", lambda *_args: True)
+    census_calls = []
+    monkeypatch.setattr(ci_node, "cwd_snapshot", lambda: (census_calls.append(1) or [(os.getpid(), str(outside))]))
+
+    rows = ci_node.gc_run_bodies(managed, {"retain_max_count": 0}, False)
+
+    assert len(census_calls) == 1
+    assert len([row for row in rows if row["class"] == "ELIGIBLE"]) == 40
+
+
+def test_gc_batch_census_keeps_body_with_live_cwd(tmp_path, monkeypatch):
+    managed = tmp_path / "managed"
+    run = managed / "runs" / "lease-live-cwd"
+    run.mkdir(parents=True)
+    old = time.time() - 30 * 24 * 60 * 60
+    ci_node.write_json(run / "lease.json", {
+        "lease_id": run.name, "state": "released", "run_directory": str(run),
+    })
+    monkeypatch.setattr(
+        ci_node, "_result_index_summary",
+        lambda _managed: ({run.name}, {run.name: old}),
+    )
+    monkeypatch.setattr(ci_node, "prunable", lambda *_args: True)
+    monkeypatch.setattr(ci_node, "cwd_snapshot", lambda: [(os.getpid(), str(run))])
+
+    rows = ci_node.gc_run_bodies(managed, {"retain_max_count": 0}, False)
+
+    assert any(row["class"] == "LIVE" and row["path"] == str(run) for row in rows)
+    assert not any(row["class"] == "ELIGIBLE" for row in rows)
+
+
+def test_gc_box_report_keeps_other_box_results_when_one_times_out():
+    class Node:
+        def __init__(self, result=None, error=None):
+            self.result, self.error = result, error
+
+        def call(self, operation, **_kwargs):
+            assert operation == "gc"
+            if self.error:
+                raise self.error
+            return self.result
+
+    report = ci._gc_box_report({
+        "slow": Node(error=ci.RemoteTransportTimeoutError("command timed out after 30s")),
+        "healthy": Node(result=[
+            {"class": "ELIGIBLE", "gc_class": "source_bundle",
+             "bytes": 9, "path": "/runs/old/source.bundle"},
+            {"class": "SCRATCH", "gc_class": "scratch",
+             "bytes": 3, "path": "/tmp/old"},
+        ]),
+    }, apply=False)
+
+    assert report == [
+        {"box": "slow", "error": "command timed out after 30s"},
+        {"box": "healthy", "rows": [
+            {"class": "ELIGIBLE", "gc_class": "source_bundle",
+             "bytes": 9, "path": "/runs/old/source.bundle"},
+            {"class": "SCRATCH", "gc_class": "scratch",
+             "bytes": 3, "path": "/tmp/old"},
+        ], "would_free_bytes_by_class": {"scratch": 3, "source_bundle": 9}},
+    ]
+
+
+def test_resident_admit_tick_runs_bounded_gc_on_its_cadence(tmp_path, monkeypatch):
+    managed = tmp_path / "managed"
+    calls = []
+
+    def gc_pass(_managed, _request, apply, **_kwargs):
+        calls.append(apply)
+        return [{"class": "ELIGIBLE", "gc_class": "source_bundle", "bytes": 7}]
+
+    monkeypatch.setattr(ci_node, "gc_managed_runs", gc_pass)
+
+    first = ci_node.admit_once(managed)
+    second = ci_node.admit_once(managed)
+
+    assert calls == [True]
+    assert any("gc-freed={\"source_bundle\": 7}" in result
+               for _ticket, result in first)
+    assert not any("gc-freed=" in result for _ticket, result in second)
 
 
 def test_gc_rechecks_before_deleting_when_a_process_enters_after_the_pass_census(
@@ -929,8 +1580,10 @@ def test_gc_rechecks_before_deleting_when_a_process_enters_after_the_pass_census
             "lease_id": run.name, "state": "released", "run_directory": str(run),
         })
         indexed[run.name] = time.time() - 30 * 24 * 60 * 60
-    monkeypatch.setattr(ci_node, "result_ids", lambda _managed: set(indexed))
-    monkeypatch.setattr(ci_node, "result_finish_times", lambda _managed: indexed)
+    monkeypatch.setattr(
+        ci_node, "_result_index_summary",
+        lambda _managed: (set(indexed), dict(indexed)),
+    )
     monkeypatch.setattr(ci_node, "prunable", lambda *_args, **_kwargs: True)
     calls = []
 
@@ -1040,7 +1693,7 @@ def test_refused_admitted_release_is_retried_on_the_next_pass(tmp_path, monkeypa
         )
 
     monkeypatch.setattr(ci_node, "_run_command", run_lsof)
-    monkeypatch.setattr(ci_node, "append_result", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ci_node, "append_result", lambda *_args, **_kwargs: time.time())
     monkeypatch.setattr(ci_node, "_release_bundle_basis_pin", lambda *_args: True)
 
     class Token:
@@ -1335,6 +1988,131 @@ def test_slot_lease_rechecks_when_process_enters_after_candidate_census(
     assert not marker.exists()
 
 
+def _released_checkout_gc_case(tmp_path, monkeypatch):
+    managed = tmp_path / "managed"
+    run = managed / "runs" / "lease-old"
+    run.mkdir(parents=True)
+    slot = managed / "repos" / "repo" / "seats" / "s-01"
+    checkout = slot / "checkout"
+    checkout.mkdir(parents=True)
+    (checkout / "tracked.txt").write_text("old checkout", encoding="utf-8")
+    meta = slot.parent.parent / "slot-meta"
+    meta.mkdir(parents=True)
+    marker = meta / "s-01.json"
+    ci_node.write_json(marker, {
+        "state": "free", "lease_id": run.name,
+        "checkout_basename": "checkout",
+    })
+    old = time.time() - ci_node.RELEASED_PAYLOAD_GRACE_SECONDS - 1
+    ci_node.write_json(run / "lease.json", {
+        "lease_id": run.name, "state": "released", "repo": "repo",
+        "slot": str(slot), "checkout_basename": "checkout",
+        "command_started": False, "released_at": old,
+    })
+    ci_node.write_json(run / "result.json", {"returncode": 0})
+    (run / "holder.lock").touch()
+    monkeypatch.setattr(
+        ci_node, "_result_index_summary", lambda _managed, **_kwargs: ({run.name}, {run.name: old}),
+    )
+
+    class ClearCwdGuard:
+        def intruders(self, *_args, **_kwargs):
+            return []
+
+    return managed, slot, checkout, marker, ClearCwdGuard()
+
+
+def _run_released_checkout_gc(managed, guard):
+    return ci_node._gc_released_checkouts(
+        managed, "repo", [1024 * 1024], time.monotonic() + 5,
+        apply=True, cwd_guard=guard,
+    )
+
+
+def test_released_checkout_gc_skips_a_slot_held_by_admission(tmp_path, monkeypatch):
+    managed, slot, checkout, _marker, guard = _released_checkout_gc_case(
+        tmp_path, monkeypatch,
+    )
+    slot_lock = ci_node.try_lock(
+        slot.parent.parent / "slot-meta" / "s-01.lock",
+    )
+    assert slot_lock is not None
+    try:
+        _run_released_checkout_gc(managed, guard)
+    finally:
+        slot_lock.close()
+
+    assert (checkout / "tracked.txt").read_text(encoding="utf-8") == "old checkout"
+
+
+def test_admission_skips_a_slot_while_gc_holds_its_flock(tmp_path, monkeypatch):
+    managed, _slot, checkout, _marker, guard = _released_checkout_gc_case(
+        tmp_path, monkeypatch,
+    )
+    gc_inside_prune = threading.Event()
+    release_gc = threading.Event()
+    prune_target = ci_node._gc_prune_target
+
+    def pause_prune(*args, **kwargs):
+        gc_inside_prune.set()
+        assert release_gc.wait(5)
+        return prune_target(*args, **kwargs)
+
+    monkeypatch.setattr(ci_node, "_gc_prune_target", pause_prune)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        gc_future = executor.submit(_run_released_checkout_gc, managed, guard)
+        assert gc_inside_prune.wait(2)
+        admission_lock = None
+        try:
+            admitted, admission_lock = ci_node.lease_slot(
+                managed, "repo", 2, {"lease_id": "lease-new"},
+                token_index=1, cwd_guard=guard,
+            )
+            assert admitted == checkout.parent.parent / "s-02"
+        finally:
+            release_gc.set()
+            if admission_lock is not None:
+                admission_lock.close()
+        gc_future.result(timeout=3)
+
+    assert not checkout.exists()
+
+
+def test_concurrent_admission_and_checkout_gc_do_not_deadlock(tmp_path, monkeypatch):
+    managed, slot, checkout, marker, guard = _released_checkout_gc_case(
+        tmp_path, monkeypatch,
+    )
+    publish_entered = threading.Event()
+    release_admission = threading.Event()
+    publish = ci_node._publish_staged_json
+
+    def pause_publish(temporary, target):
+        if Path(target) == marker:
+            publish_entered.set()
+            assert release_admission.wait(5)
+        return publish(temporary, target)
+
+    monkeypatch.setattr(ci_node, "_publish_staged_json", pause_publish)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        admission = executor.submit(
+            ci_node.lease_slot, managed, "repo", 1,
+            {"lease_id": "lease-new", "checkout_basename": "checkout"},
+            token_index=1, cwd_guard=guard,
+        )
+        assert publish_entered.wait(2)
+        gc = executor.submit(_run_released_checkout_gc, managed, guard)
+        try:
+            gc.result(timeout=2)
+        finally:
+            release_admission.set()
+        admitted, admission_lock = admission.result(timeout=3)
+        admission_lock.close()
+
+    assert admitted == slot
+    assert (checkout / "tracked.txt").read_text(encoding="utf-8") == "old checkout"
+    assert ci_node.read_json(marker)["lease_id"] == "lease-new"
+
+
 @pytest.mark.parametrize("kill_point", ["before-upload", "mid-upload", "before-publish"])
 def test_killed_upload_releases_provisional_basis_and_never_reserves_tokens(
     tmp_path, monkeypatch, kill_point,
@@ -1346,6 +2124,9 @@ def test_killed_upload_releases_provisional_basis_and_never_reserves_tokens(
     mirror = managed / "repos" / "test-repo" / "mirror.git"
     mirror.parent.mkdir(parents=True)
     _git(source, "clone", "--mirror", str(source), str(mirror))
+    bundle_path = tmp_path / "candidate.bundle"
+    _git(source, "bundle", "create", str(bundle_path), "HEAD")
+    bundle_bytes = bundle_path.read_bytes()
     checkpoint = tmp_path / "upload-checkpoint"
     read_fd, write_fd = os.pipe()
     pid = os.fork()
@@ -1366,7 +2147,8 @@ def test_killed_upload_releases_provisional_basis_and_never_reserves_tokens(
                 self.first = False
                 return b"te"
 
-        stream = io.BytesIO(b"test") if kill_point == "before-publish" else InterruptedStream()
+        stream = (io.BytesIO(bundle_bytes) if kill_point == "before-publish"
+                  else InterruptedStream())
         if kill_point == "before-publish":
             rename = ci_node.Path.rename
 
@@ -1377,6 +2159,11 @@ def test_killed_upload_releases_provisional_basis_and_never_reserves_tokens(
 
             ci_node.Path.rename = pause_publish
         request = {**_upload_request(stream), "basis_commit": basis}
+        if kill_point == "before-publish":
+            request.update(
+                candidate_bundle_size=len(bundle_bytes),
+                candidate_bundle_sha256=hashlib.sha256(bundle_bytes).hexdigest(),
+            )
         ci_node._submit_ticket(managed, root, request, 1, "")
         os._exit(0)
     os.close(read_fd)
@@ -1389,8 +2176,7 @@ def test_killed_upload_releases_provisional_basis_and_never_reserves_tokens(
         assert len(uploads) == 1
         upload = uploads[0]
         lease = ci_node.read_json(upload / "lease.json")
-        hold = _ticket_ref(managed, "test-repo", upload.name)
-        assert hold.is_file()
+        assert _ticket_ref_exists(managed, "test-repo", upload.name)
         if kill_point == "before-publish":
             assert ci_node.locked(mirror.parent / "pool.lock")
         else:
@@ -1399,7 +2185,7 @@ def test_killed_upload_releases_provisional_basis_and_never_reserves_tokens(
                     managed, "test-repo", repo_root, mirror, lock_fd,
                 )
             assert result["status"] == "complete"
-            assert hold.is_file()
+            assert _ticket_ref_exists(managed, "test-repo", upload.name)
         assert list(ci_node.iter_run_dirs(managed)) == []
         assert list((root / "tickets").iterdir()) == []
         assert ci_node.reserved_token_indexes(managed, token_pool_size=1) == (set(), None)
@@ -1410,14 +2196,14 @@ def test_killed_upload_releases_provisional_basis_and_never_reserves_tokens(
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
         pid = None
-        assert hold.is_file() and upload.exists()  # The provisional hold has a durable owner.
+        assert _ticket_ref_exists(managed, "test-repo", upload.name) and upload.exists()
         with monkeypatch.context() as failure:
             failure.setattr(ci_node, "_release_bundle_basis_pin", lambda *_args: False)
             assert ci_node._gc_uploads(managed) == [(None, "upload-cleanup-deferred")]
-            assert hold.is_file() and upload.exists()
+            assert _ticket_ref_exists(managed, "test-repo", upload.name) and upload.exists()
         assert ci_node._gc_uploads(managed) == [(None, "upload-expired")]
         assert not upload.exists()
-        assert not hold.exists()
+        assert not _ticket_ref_exists(managed, "test-repo", upload.name)
         assert ci_node.reserved_token_indexes(managed, token_pool_size=1) == (set(), None)
     finally:
         os.close(write_fd)
@@ -1457,6 +2243,7 @@ def test_lease_less_private_upload_expires_by_awake_time(tmp_path, monkeypatch):
     assert not upload.exists()
 
 
+@pytest.mark.usefixtures("launchd_temp_job_guard")
 def test_submit_returns_before_execution_and_finishes_without_a_followup_node_call(
     node_env, tmp_path,
 ):
@@ -1474,7 +2261,7 @@ def test_submit_returns_before_execution_and_finishes_without_a_followup_node_ca
             )
             try:
                 started = time.monotonic()
-                record = node.call("submit", **values)
+                record = node.with_pinned_host("192.0.2.10").call("submit", **values)
                 submit_seconds = time.monotonic() - started
             finally:
                 values["candidate_bundle_path"].unlink(missing_ok=True)
@@ -1518,6 +2305,7 @@ def test_submit_returns_before_execution_and_finishes_without_a_followup_node_ca
     assert lease["state"] == "released"
 
 
+@pytest.mark.usefixtures("launchd_temp_job_guard")
 def test_submit_retries_are_idempotent_across_active_and_retained_tickets(node_env):
     _require_launchctl()
     config, executor, _runner, node = node_env
@@ -1525,8 +2313,9 @@ def test_submit_retries_are_idempotent_across_active_and_retained_tickets(node_e
         config, "resident-idempotent", code="import time; time.sleep(0.2)",
     )
     try:
-        first = node.call("submit", **values)
-        second = node.call("submit", **values)
+        pinned_node = node.with_pinned_host("192.0.2.10")
+        first = pinned_node.call("submit", **values)
+        second = pinned_node.call("submit", **values)
         assert second["lease_id"] == first["lease_id"]
         assert second["ticket"] == first["ticket"]
         assert len([path for path in ci_node.iter_run_dirs(executor.root)
@@ -1538,10 +2327,10 @@ def test_submit_retries_are_idempotent_across_active_and_retained_tickets(node_e
             "argv": [sys.executable, "-c", "print('different')"],
         }
         with pytest.raises(ci.RemoteSubmitRejectedError, match="different submitted ticket"):
-            node.call("submit", **values)
+            pinned_node.call("submit", **values)
         values["command"] = original_command
         _wait_for_state(node, first, {"released"})
-        third = node.call("submit", **values)
+        third = pinned_node.call("submit", **values)
         assert third["lease_id"] == first["lease_id"]
         assert third["ticket"] == first["ticket"]
     finally:
@@ -1555,7 +2344,7 @@ def test_submit_rejects_invalid_worker_caps(node_env, submitted_cap):
     values["command"]["env"]["GOALFLIGHT_REMOTE_CI_SELF_CAP"] = submitted_cap
     try:
         with pytest.raises(ci.RemoteSubmitRejectedError, match="positive integer"):
-            node.call("submit", **values)
+            node.with_pinned_host("192.0.2.10").call("submit", **values)
         assert not [path for path in ci_node.iter_run_dirs(executor.root)
                     if ci_node.read_json(path / "lease.json").get("request_id")
                     == values["request_id"]]
@@ -1563,6 +2352,7 @@ def test_submit_rejects_invalid_worker_caps(node_env, submitted_cap):
         values["candidate_bundle_path"].unlink(missing_ok=True)
 
 
+@pytest.mark.usefixtures("launchd_temp_job_guard")
 def test_missing_sample_self_cap_clamps_resident_workload_to_one(node_env):
     _require_launchctl()
     config, executor, _runner, node = node_env
@@ -1572,7 +2362,7 @@ def test_missing_sample_self_cap_clamps_resident_workload_to_one(node_env):
               "os.environ['GOALFLIGHT_REMOTE_CI_SELF_CAP'])"),
     )
     try:
-        record = node.call("submit", **values)
+        record = node.with_pinned_host("192.0.2.10").call("submit", **values)
     finally:
         values["candidate_bundle_path"].unlink(missing_ok=True)
     released = _wait_for_state(node, record, {"released"})
@@ -1584,6 +2374,7 @@ def test_missing_sample_self_cap_clamps_resident_workload_to_one(node_env):
     ] == "1"
 
 
+@pytest.mark.usefixtures("launchd_temp_job_guard")
 def test_submit_streams_multi_megabyte_git_bundle(node_env, tmp_path):
     config, executor, _runner, node = node_env
     source = tmp_path / "multi-meg-source"
@@ -1618,10 +2409,24 @@ def test_submit_streams_multi_megabyte_git_bundle(node_env, tmp_path):
     assert _file_sha256(stored_bundle) == _file_sha256(bundle)
     assert "--stream-submit" in executor.remote_scripts[-1]
     assert str(bundle) not in executor.remote_scripts[-1]
-    _wait_for_state(node, result, {"admitted", "released"})
+    label = ci_node._job_label(result["lease_id"])
+    node.call(
+        "cancel", **key(result), expected_owner=_expected_owner(result),
+    )
+    assert ci_node._remove_job(label), f"could not remove test launchd job {label}"
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        jobs = ci_node._launchctl_jobs()
+        assert jobs is not None, "launchctl list became unobservable during cleanup"
+        if label not in jobs:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError(f"launchd job remained after cancellation: {label}")
 
 
 @pytest.mark.parametrize(("submitted_cap", "expected_cap"), [(8, 2), (1, 1)])
+@pytest.mark.usefixtures("launchd_temp_job_guard")
 def test_resident_workload_clamps_self_cap_to_admission_sample(
     node_env, submitted_cap, expected_cap,
 ):
@@ -1637,7 +2442,7 @@ def test_resident_workload_clamps_self_cap_to_admission_sample(
     )
     values["command"]["env"]["GOALFLIGHT_REMOTE_CI_SELF_CAP"] = str(submitted_cap)
     try:
-        record = node.call("submit", **values)
+        record = node.with_pinned_host("192.0.2.10").call("submit", **values)
     finally:
         values["candidate_bundle_path"].unlink(missing_ok=True)
     released = _wait_for_state(node, record, {"released"})
@@ -1660,7 +2465,7 @@ def test_submit_bundle_limit_raises_typed_error_before_transport(
         monkeypatch.setattr(ci, "MAX_SUBMIT_BUNDLE_BYTES", 1)
         before = len(executor.calls)
         with pytest.raises(ci.RemoteCIBundleTooLargeError, match="candidate bundle exceeds"):
-            node.call("submit", **values)
+            node.with_pinned_host("192.0.2.10").call("submit", **values)
         assert len(executor.calls) == before
     finally:
         bundle_path.unlink(missing_ok=True)
@@ -1839,6 +2644,7 @@ def test_mixed_v4_v5_ticket_queue_stays_numeric_and_admitter_does_not_double_sta
             raise AssertionError("forked admitter cleanup failed: " + "; ".join(cleanup_errors))
 
 
+@pytest.mark.usefixtures("launchd_temp_job_guard")
 def test_ticket_basis_hold_survives_repo_gc_and_releases_on_cancel_and_finish(node_env):
     _require_launchctl()
     config, executor, _runner, node = node_env
@@ -1851,8 +2657,7 @@ def test_ticket_basis_hold_survives_repo_gc_and_releases_on_cancel_and_finish(no
     queued, _sha = _submit(
         node, config, "basis-cancel", max_seats=0, basis_commit=basis,
     )
-    ref = _ticket_ref(executor.root, config.repo, queued["lease_id"])
-    assert ref.is_file()
+    assert _ticket_ref_exists(executor.root, config.repo, queued["lease_id"])
     repo_root = executor.root / "repos" / config.repo
     mirror = repo_root / "mirror.git"
     with ci_node._repo_pool_lock(executor.root, config.repo) as (_repo_root, lock_fd):
@@ -1860,7 +2665,7 @@ def test_ticket_basis_hold_survives_repo_gc_and_releases_on_cancel_and_finish(no
             executor.root, config.repo, repo_root, mirror, lock_fd,
         )
     assert gc_result["status"] == "complete"
-    assert ref.is_file()
+    assert _ticket_ref_exists(executor.root, config.repo, queued["lease_id"])
     assert subprocess.run(
         ["git", "--git-dir", str(mirror), "cat-file", "-e", f"{basis}^{{commit}}"],
         check=False,
@@ -1868,19 +2673,19 @@ def test_ticket_basis_hold_survives_repo_gc_and_releases_on_cancel_and_finish(no
 
     cancelled = node.call("cancel", **key(queued), expected_owner=_expected_owner(queued))
     assert cancelled["status"] == "cancelled"
-    assert not ref.exists()
+    assert not _ticket_ref_exists(executor.root, config.repo, queued["lease_id"])
 
     finished, _sha = _submit(
         node, config, "basis-finish", max_seats=1, basis_commit=basis,
     )
     finished = _wait_for_state(node, finished, {"released"})
-    finished_ref = _ticket_ref(executor.root, config.repo, finished["lease_id"])
     # _mark_released publishes state=released, drops the queue lock, then
     # _release_bundle_basis_pin takes the pool lock and deletes the ref.
     pin_deadline = time.monotonic() + ci_node.POOL_LOCK_OPERATION_TIMEOUT_SECONDS
-    while finished_ref.exists() and time.monotonic() < pin_deadline:
+    while (_ticket_ref_exists(executor.root, config.repo, finished["lease_id"])
+           and time.monotonic() < pin_deadline):
         time.sleep(0.02)
-    assert not finished_ref.exists(), (
+    assert not _ticket_ref_exists(executor.root, config.repo, finished["lease_id"]), (
         "resident bundle-basis pin still present "
         f"{ci_node.POOL_LOCK_OPERATION_TIMEOUT_SECONDS:g}s after the ticket reached released"
     )
@@ -1907,8 +2712,7 @@ def test_basis_pin_is_present_at_released_until_pin_release_runs(tmp_path, monke
     assert ci_node.pin_bundle_basis(
         managed, repo, lease_id, "lease-token", basis_commit=basis,
     ) == basis.lower()
-    pin = _ticket_ref(managed, repo, lease_id)
-    assert pin.is_file()
+    assert _ticket_ref_exists(managed, repo, lease_id)
 
     release_entered = threading.Event()
     continue_release = threading.Event()
@@ -1933,13 +2737,14 @@ def test_basis_pin_is_present_at_released_until_pin_release_runs(tmp_path, monke
         try:
             assert release_entered.wait(2), "pin release never started"
             assert ci_node.read_json(run / "lease.json")["state"] == "released"
-            assert pin.is_file()
+            assert _ticket_ref_exists(managed, repo, lease_id)
         finally:
             continue_release.set()
         pin_deadline = time.monotonic() + ci_node.POOL_LOCK_OPERATION_TIMEOUT_SECONDS
-        while pin.exists() and time.monotonic() < pin_deadline:
+        while (_ticket_ref_exists(managed, repo, lease_id)
+               and time.monotonic() < pin_deadline):
             time.sleep(0.02)
-        assert not pin.exists(), (
+        assert not _ticket_ref_exists(managed, repo, lease_id), (
             "resident bundle-basis pin still present "
             f"{ci_node.POOL_LOCK_OPERATION_TIMEOUT_SECONDS:g}s after the ticket reached released"
         )
@@ -1947,7 +2752,8 @@ def test_basis_pin_is_present_at_released_until_pin_release_runs(tmp_path, monke
 
 
 @pytest.mark.parametrize("pre_admission_state", ["queued", "submitting", "uploading"])
-def test_ticket_expiration_and_wall_clock_jump_use_awake_time(tmp_path, monkeypatch, pre_admission_state):
+@pytest.mark.parametrize("queue_wait", [None, 0.25, 2 * ci_node.SUBMITTED_TICKET_TTL_SECONDS])
+def test_ticket_expiration_and_wall_clock_jump_use_awake_time(tmp_path, monkeypatch, pre_admission_state, queue_wait):
     state = {
         "ticket_awake_started": 100.0,
         "ticket_boot_session": "boot-one",
@@ -1982,6 +2788,7 @@ def test_ticket_expiration_and_wall_clock_jump_use_awake_time(tmp_path, monkeypa
         "max_concurrent_seats": 1,
         "resident_submission": True,
         "ticket_awake_started": 1.0,
+        "queue_wait_seconds": queue_wait,
         "ticket_boot_session": "boot-one",
     })
     ci_node.write_json(run / "request.json", {"resident_submission": True})
@@ -1990,7 +2797,8 @@ def test_ticket_expiration_and_wall_clock_jump_use_awake_time(tmp_path, monkeypa
 
     assert ci_node.reserved_token_indexes(managed, token_pool_size=1) == (set(), None)
 
-    monkeypatch.setattr(ci_node, "awake_monotonic", lambda: 1.0 + ci_node.SUBMITTED_TICKET_TTL_SECONDS + 1)
+    budget = queue_wait if queue_wait is not None else ci_node.SUBMITTED_TICKET_TTL_SECONDS
+    monkeypatch.setattr(ci_node, "awake_monotonic", lambda: 1.0 + budget)
     events = ci_node._admit_once(managed, boot_session="boot-one")
     assert (1, "expired") in events
     assert ci_node.read_json(run / "lease.json")["state"] == "released"
@@ -2024,6 +2832,210 @@ def test_admitter_queue_lock_wait_is_bounded(tmp_path, monkeypatch):
         queue_lock.close()
 
     assert time.monotonic() - started < 1
+
+
+@pytest.mark.parametrize("churn_value", ["error", None])
+def test_admission_pass_contains_a_lease_read_race_per_ticket(
+        tmp_path, monkeypatch, churn_value):
+    managed = tmp_path / "managed"
+    tickets = managed / "admission" / "tickets"
+    tickets.mkdir(parents=True)
+    runs = []
+    for number in (1, 2):
+        run = managed / "runs" / (str(number) * 32)
+        run.mkdir(parents=True)
+        runs.append(run)
+        ci_node.write_json(run / "lease.json", {
+            "state": "queued", "resident_submission": True, "ticket": number,
+            "ticket_awake_started": ci_node.awake_monotonic(),
+            "ticket_boot_session": "test-boot",
+        })
+        ci_node.write_json(run / "request.json", {"resident_submission": True})
+        ci_node.write_json(run / "command.json", {})
+        (tickets / f"{number:020d}").touch()
+
+    real_read_json = ci_node.read_json
+    reads = {}
+
+    def churn(path):
+        path = Path(path)
+        if path == runs[0] / "lease.json":
+            reads[path] = reads.get(path, 0) + 1
+            if reads[path] == 2:
+                if churn_value is None:
+                    return None
+                raise ValueError("lease changed after queue enumeration")
+        return real_read_json(path)
+
+    monkeypatch.setattr(ci_node, "read_json", churn)
+    monkeypatch.setattr(ci_node, "_fork_run_holder", lambda *_args, **_kwargs: 0)
+    events = ci_node._admit_once(managed, boot_session="test-boot")
+    assert any(number == 1 and result.startswith("lease-unreadable:")
+               for number, result in events)
+    assert (2, "holder-start-failed") in events
+    assert (tickets / f"{1:020d}").exists()
+    ci_node.write_json(runs[0] / "lease.json", {
+        "state": "queued", "resident_submission": True, "ticket": 1,
+        "ticket_awake_started": ci_node.awake_monotonic(),
+        "ticket_boot_session": "test-boot",
+    })
+    retry_events = ci_node._admit_once(managed, boot_session="test-boot")
+    assert (1, "holder-start-failed") in retry_events
+
+
+def test_token_census_treats_disappeared_and_corrupt_runs_as_item_scoped(
+        tmp_path, monkeypatch):
+    managed = tmp_path / "managed"
+    run = managed / "runs" / ("a" * 32)
+    run.mkdir(parents=True)
+    # Directory enumeration followed by the real read observes the missing file.
+    (run / "lease.json").unlink(missing_ok=True)
+    assert ci_node.reserved_token_indexes(managed, token_pool_size=3) == (set(), None)
+    (run / "lease.json").write_text("null", encoding="utf-8")
+    marker = managed / "repos" / "project-a" / "slot-meta" / "s-01.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(json.dumps({"state": "leased", "lease_id": run.name}),
+                      encoding="utf-8")
+    other = managed / "runs" / ("b" * 32)
+    other.mkdir()
+    (other / "lease.json").write_text("{", encoding="utf-8")
+    reserved, reason = ci_node.reserved_token_indexes(managed, token_pool_size=3)
+    assert reserved == {0, 1}
+    assert reason == "unknown-token-ownership"
+
+
+def test_repo_gc_refuses_unattributed_corrupt_lease(tmp_path):
+    managed = tmp_path / "managed"
+    repo_root = managed / "repos" / "project-a"
+    (repo_root / "bases").mkdir(parents=True)
+    mirror = repo_root / "mirror.git"
+    mirror.mkdir()
+    unrelated = managed / "runs" / ("c" * 32)
+    unrelated.mkdir(parents=True)
+    (unrelated / "lease.json").write_text("{", encoding="utf-8")
+    result = ci_node._repo_gc_locked(
+        managed, "project-a", repo_root, mirror, None,
+    )
+    assert result["status"] == "skipped"
+
+
+def test_legacy_slot_cleanup_refuses_unattributed_corrupt_lease(tmp_path):
+    managed = tmp_path / "managed"
+    legacy = managed / "repos" / "project-a" / "slots"
+    (legacy / "s-01").mkdir(parents=True)
+    unrelated = managed / "runs" / ("d" * 32)
+    unrelated.mkdir(parents=True)
+    (unrelated / "lease.json").write_text("{", encoding="utf-8")
+
+    result = ci_node.cleanup_legacy_slots(managed, "project-a", apply=True)
+    assert result["status"] == "unknown"
+    assert (legacy / "s-01").is_dir()
+
+
+def test_repo_gc_keeps_generation_and_pin_for_sidecar_attributed_corrupt_lease(node_env, tmp_path):
+    _config, executor, _runner, node = node_env
+    source = tmp_path / "pool-source"
+    source.mkdir()
+    subprocess.run(["git", "-C", str(source), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(source), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(source), "config", "user.email", "test@example.invalid"], check=True)
+    (source / "file").write_text("content", encoding="utf-8")
+    subprocess.run(["git", "-C", str(source), "add", "file"], check=True)
+    subprocess.run(["git", "-C", str(source), "commit", "-qm", "base"], check=True)
+    basis = subprocess.run(
+        ["git", "-C", str(source), "rev-parse", "HEAD"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    repo_root = executor.root / "repos" / _config.repo
+    mirror = repo_root / "mirror.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(source), str(mirror)], check=True)
+    bases = repo_root / "bases"
+    (bases / basis).mkdir(parents=True)
+    (bases / "current").write_text(basis + "\n", encoding="ascii")
+    subprocess.run([
+        "git", "--git-dir", str(mirror), "update-ref",
+        "refs/goalflight/remote-ci/basis", basis,
+    ], check=True)
+
+    submitted, _sha = _submit(
+        node, _config, "corrupt-gc-ticket", max_seats=0, basis_commit=basis,
+    )
+    run = Path(submitted["run_directory"])
+    request_sidecar = ci_node.read_json(run / "request.json")
+    upload_sidecar = ci_node.read_json(run / "upload-start.json")
+    assert request_sidecar["repo"] == _config.repo
+    assert request_sidecar["basis_commit"] == basis
+    assert upload_sidecar["repo"] == _config.repo
+    assert "base_generation" not in request_sidecar
+
+    original_lease = ci_node.read_json(run / "lease.json")
+    (run / "lease.json").write_text("null", encoding="utf-8")
+    repo_root = executor.root / "repos" / _config.repo
+    mirror = repo_root / "mirror.git"
+    generation = repo_root / "bases" / basis
+    pin = f"refs/goalflight/remote-ci/resident-bundle-bases/{submitted['lease_id']}"
+    try:
+        with ci_node._repo_pool_lock(executor.root, _config.repo) as (locked_root, lock_fd):
+            result = ci_node._repo_gc_locked(
+                executor.root, _config.repo, locked_root, mirror, lock_fd,
+            )
+        assert result["status"] == "skipped"
+        assert (bases / basis).is_dir()
+        assert subprocess.run(
+            ["git", "--git-dir", str(mirror), "show-ref", "--verify", pin],
+            check=False, capture_output=True,
+        ).returncode == 0
+    finally:
+        ci_node.write_json(run / "lease.json", original_lease)
+
+
+def test_non_object_leases_do_not_interrupt_healthy_queue_readers(node_env, request):
+    config, executor, _runner, node = node_env
+    healthy, _sha = _submit(
+        node, config, "healthy-next-to-corrupt-leases", max_seats=0,
+    )
+    managed = executor.root
+    for lease_id, contents in (("a" * 32, "null"), ("b" * 32, "[]")):
+        run = managed / "runs" / lease_id
+        run.mkdir(parents=True)
+        (run / "lease.json").write_text(contents, encoding="utf-8")
+        ci_node.write_json(run / "request.json", {
+            "resident_submission": True,
+            "request_id": f"unrelated-{lease_id[0]}",
+            "arm": "candidate",
+        })
+    request.addfinalizer(lambda: [
+        shutil.rmtree(managed / "runs" / lease_id, ignore_errors=True)
+        for lease_id in ("a" * 32, "b" * 32)
+    ])
+
+    assert ci_node.reclaim_dead_prestart(managed) == []
+    (managed / "results" / "index.jsonl").parent.mkdir(parents=True, exist_ok=True)
+    (managed / "results" / "index.jsonl").write_text("", encoding="utf-8")
+    gc_rows = ci_node.gc_run_bodies(managed, {}, True)
+    assert {row["path"] for row in gc_rows if row["class"] == "UNKNOWN"} >= {
+        str(managed / "runs" / ("a" * 32)), str(managed / "runs" / ("b" * 32)),
+    }
+
+    enqueued = enqueue(node, "enqueue-after-corrupt-leases")
+    rows = node.call("list")
+    assert {row["lease_id"] for row in rows if row["state"] == "UNREADABLE"} >= {
+        "a" * 32, "b" * 32,
+    }
+    assert node.call("status", **key(healthy))["state"] == "queued"
+    assert enqueued["lease_id"]
+
+
+def test_find_submission_does_not_ignore_unreadable_matching_run(tmp_path):
+    managed = tmp_path / "managed"
+    run = managed / "runs" / ("f" * 32)
+    run.mkdir(parents=True)
+    (run / "lease.json").write_text("null", encoding="utf-8")
+    ci_node.write_json(run / "request.json", {
+        "resident_submission": True, "request_id": "duplicate", "arm": "candidate",
+    })
+    with pytest.raises(ValueError, match="may match this request"):
+        ci_node._find_submission(managed, "duplicate", "candidate")
 
 
 def test_recovered_holder_does_not_keep_admitter_singleton_lock(tmp_path, monkeypatch):
@@ -2169,6 +3181,7 @@ def test_admit_loop_retries_non_echild_waitpid_errors(tmp_path, monkeypatch):
     assert calls == [(), (12345,)]
 
 
+@pytest.mark.usefixtures("launchd_temp_job_guard")
 def test_v4_gc_cannot_remove_resident_result_or_streams(node_env):
     _require_launchctl()
     config, executor, _runner, node = node_env
@@ -2200,9 +3213,52 @@ def test_v4_gc_cannot_remove_resident_result_or_streams(node_env):
     status = node.call("status", **key(record))
     assert status["command_present"] is True
     assert status["result"]["streams"]["stdout"]["tail"]["text"] == capture
-    fetched = node.call("fetch", **key(record), stream="stdout", last_kb=1)
+    pinned_node = node.with_pinned_host("192.0.2.10")
+    fetched = pinned_node.call("fetch", **key(record), stream="stdout", last_kb=1)
     assert fetched["size_bytes"] == min(1024, (retained / "stdout").stat().st_size)
     assert any(row["lease_id"] == record["lease_id"] for row in node.call("list"))
+
+
+def test_retained_run_uses_resident_copy_when_original_lease_is_missing(tmp_path):
+    managed = tmp_path / "managed"
+    original = managed / "runs" / "lease-a"
+    original.mkdir(parents=True)
+    retained = managed / "resident-results" / "lease-a"
+    retained.mkdir(parents=True)
+    ci_node.write_json(retained / "lease.json", {
+        "lease_id": "lease-a",
+        "state": "released",
+        "resident_submission": True,
+        "run_directory": str(original),
+    })
+
+    assert ci_node._retained_run(managed, original) == retained
+
+
+def test_release_retains_full_suite_artifacts_for_resident_fetch(tmp_path):
+    managed = tmp_path / "managed"
+    lease_id = "2" * 32
+    run = managed / "runs" / lease_id
+    run.mkdir(parents=True)
+    lease = {
+        "lease_id": lease_id, "state": "draining",
+        "resident_submission": True,
+    }
+    ci_node.write_json(run / "lease.json", lease)
+    ci_node.write_json(run / "owner.json", {"owner_identity": "test"})
+    ci_node.write_json(run / "result.json", {"status": "completed", "returncode": 0})
+    (run / "stdout").write_bytes(b"out")
+    (run / "stderr").write_bytes(b"err")
+    (run / "pytest-results.xml").write_bytes(b"<testsuite/>")
+    (run / "pytest-report.jsonl").write_bytes(b'{"nodeid":"test_one"}\n')
+
+    released = ci_node._mark_released(managed, run, lease, "completed")
+
+    retained = managed / "resident-results" / lease_id
+    assert released["state"] == "released"
+    for name in ("pytest-results.xml", "pytest-report.jsonl"):
+        assert (retained / name).read_bytes() == (run / name).read_bytes()
+        assert (retained / name).samefile(run / name)
 
 
 def test_gc_keeps_results_and_streams_for_24_hours_after_finish(tmp_path):
@@ -2217,6 +3273,7 @@ def test_gc_keeps_results_and_streams_for_24_hours_after_finish(tmp_path):
         "resident_submission": True,
         "run_directory": str(managed / "runs" / run.name),
     }
+    (run / "holder.lock").touch()
     ci_node.write_json(run / "lease.json", state)
     ci_node.write_json(run / "result.json", {"returncode": 0, "status": "completed"})
     (run / "stdout").write_text("retained output", encoding="utf-8")
@@ -2260,6 +3317,7 @@ def test_gc_keeps_results_and_streams_for_24_hours_after_finish(tmp_path):
     }) + "\n", encoding="utf-8")
     original = Path(state["run_directory"])
     original.mkdir(parents=True)
+    (original / "holder.lock").touch()
     ci_node.write_json(original / "lease.json", {**state, "state": "draining"})
     ci_node.gc_run_bodies(
         managed, {"retain_max_count": 0, "retain_max_age_seconds": 0}, True,
@@ -2513,7 +3571,9 @@ def test_tokenless_release_holder_reports_unknown_basis_pin_release(
         admission, run, {"lease_id": run.name, "token_index": None}, None,
     )
 
-    assert ci_node.read_json(run / "result.json") == {"status": "cancelled"}
+    assert ci_node.read_json(run / "result.json") == {
+        "status": "cancelled", "peak_footprint_bytes": None,
+    }
     audit_path = admission / "audit.log"
     audit_rows = (
         [json.loads(row) for row in audit_path.read_text().splitlines()]

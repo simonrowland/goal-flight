@@ -3,7 +3,7 @@
 `git worktree list` reports the whole set from any member of that set. A scan
 directory therefore contains both a repo and several of its own worktrees, and a
 naive census counts the same 456 worktrees once for each member it happens to
-walk past. The first run of this tool did exactly that: battery-tool-v2's 456
+walk past. The first run of this tool did exactly that: sample-tool-v2's 456
 appeared three times, and the reported total was inflated by hundreds.
 
 That matters because the total is the number a human uses to decide whether the

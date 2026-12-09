@@ -70,8 +70,16 @@ def launchctl_unavailable_reason() -> str | None:
                 "prevents launchctl submit"
             )
 
+    return _launchctl_probe_unavailable_reason()
+
+
+@lru_cache(maxsize=1)
+def _launchctl_probe_unavailable_reason() -> str | None:
     label = f"com.goalflight.capability-probe.{os.getpid()}.{uuid.uuid4().hex}"
+    submit_attempted = False
+    result = None
     try:
+        submit_attempted = True
         result = subprocess.run(
             [
                 "launchctl", "submit", "-l", label,
@@ -84,23 +92,68 @@ def launchctl_unavailable_reason() -> str | None:
             check=False,
         )
     except PermissionError:
+        submit_attempted = False
         return "sandbox denies exec of launchctl"
     except FileNotFoundError:
+        submit_attempted = False
         return "launchctl is not installed on this host"
     except subprocess.TimeoutExpired as exc:
         raise AssertionError("launchctl capability probe timed out") from exc
     except OSError as exc:
         raise AssertionError(f"launchctl capability probe failed: {exc}") from exc
+    finally:
+        if submit_attempted:
+            present = _launchctl_probe_label_present(label)
+            if present is True or (present is None and result is not None and result.returncode == 0):
+                try:
+                    removed = subprocess.run(
+                        ["launchctl", "remove", label],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise AssertionError(
+                        f"launchctl capability probe could not remove {label}: {exc}"
+                    ) from exc
+                if removed.returncode != 0:
+                    raise AssertionError(
+                        f"launchctl capability probe could not remove {label}: "
+                        f"exit={removed.returncode}, stderr={removed.stderr!r}"
+                    )
+                if _launchctl_probe_label_present(label) is not False:
+                    raise AssertionError(
+                        f"launchctl capability probe removal was not verified: {label}"
+                    )
+
     if result.returncode == 0:
         return None
     output = f"{result.stdout or ''}\n{result.stderr or ''}".strip()
     lowered = output.lower()
+    if result.returncode in (134, -6) or any(phrase in lowered for phrase in (
+        "no gui domain", "could not find domain for user gui",
+        "not available in this session", "not available for this session",
+    )):
+        return "launchctl is unavailable without a GUI session"
     if "operation not permitted" in lowered or "permission denied" in lowered:
         return "sandbox denies launchctl submit"
     raise AssertionError(
         "launchctl capability probe failed without a sandbox refusal: "
         f"exit={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}"
     )
+
+
+def _launchctl_probe_label_present(label: str) -> bool | None:
+    try:
+        result = subprocess.run(
+            ["launchctl", "list"], capture_output=True, text=True, timeout=3, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return any(line.split()[-1:] == [label] for line in result.stdout.splitlines())
 
 
 def node_unavailable_reason() -> str | None:

@@ -1703,6 +1703,127 @@ def case_controller_reply_is_typed_and_wait_id_correlated() -> None:
         assert "--decision requires --reply-to" in missing_correlation.stderr
 
 
+def case_confirm_reply_without_decision_refuses_before_recording() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        dispatch_id = "typed-confirm-reply-needs-decision"
+        _record(tmp, dispatch_id, worker_pid=os.getpid())
+        with _state_dir(tmp):
+            arm = goalflight_steer_mailbox.append_worker_wait_started(
+                _mailbox(tmp, dispatch_id),
+                dispatch_id=dispatch_id,
+                timeout_secs=2,
+                question_kind="USER-CONFIRM",
+                question_text="approve?",
+            )
+
+        mailbox_before = _read_mailbox(tmp, dispatch_id)
+        messages_before = _read_messages(tmp, dispatch_id)
+        proc = _run_steer(
+            tmp,
+            dispatch_id,
+            "approved",
+            "--reply-to",
+            str(arm["question_id"]),
+        )
+
+        assert _read_mailbox(tmp, dispatch_id) == mailbox_before, (
+            proc.stdout + proc.stderr,
+            _read_mailbox(tmp, dispatch_id),
+        )
+        assert _read_messages(tmp, dispatch_id) == messages_before, (
+            proc.stdout + proc.stderr,
+            _read_messages(tmp, dispatch_id),
+        )
+        assert proc.returncode == 64, proc.stdout + proc.stderr
+        assert "USER-CONFIRM" in proc.stderr, proc.stderr
+        assert "yes" in proc.stderr and "no" in proc.stderr, proc.stderr
+
+
+def case_padded_confirm_reply_refuses_before_recording_and_resolves_same_arm() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        dispatch_id = "padded-confirm-reply-needs-decision"
+        _record(tmp, dispatch_id, worker_pid=os.getpid())
+        with _state_dir(tmp):
+            arm = goalflight_steer_mailbox.append_worker_wait_started(
+                _mailbox(tmp, dispatch_id),
+                dispatch_id=dispatch_id,
+                timeout_secs=2,
+                question_kind="USER-CONFIRM",
+                question_text="approve?",
+            )
+
+        wait_id = str(arm["question_id"])
+        padded_wait_id = f" {wait_id} "
+        exact_normalized = goalflight_steer_mailbox.normalize_worker_wait_id(wait_id)
+        padded_normalized = goalflight_steer_mailbox.normalize_worker_wait_id(padded_wait_id)
+        assert exact_normalized == padded_normalized == wait_id
+        for malformed_id in ("", "  ", "bad\nquestion", "bad/question", "bad\\question"):
+            try:
+                goalflight_steer_mailbox.normalize_worker_wait_id(malformed_id)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"malformed question id was accepted: {malformed_id!r}")
+        mailbox_before = _read_mailbox(tmp, dispatch_id)
+        messages_before = _read_messages(tmp, dispatch_id)
+        proc = _run_steer(
+            tmp,
+            dispatch_id,
+            "approved",
+            "--reply-to",
+            padded_wait_id,
+        )
+
+        assert proc.returncode == 64, proc.stdout + proc.stderr
+        assert "USER-CONFIRM" in proc.stderr, proc.stderr
+        assert "yes" in proc.stderr and "no" in proc.stderr, proc.stderr
+        assert _read_mailbox(tmp, dispatch_id) == mailbox_before, (
+            proc.stdout + proc.stderr,
+            _read_mailbox(tmp, dispatch_id),
+        )
+        assert _read_messages(tmp, dispatch_id) == messages_before, (
+            proc.stdout + proc.stderr,
+            _read_messages(tmp, dispatch_id),
+        )
+
+        entries = _read_mailbox(tmp, dispatch_id)
+        exact_arm = goalflight_steer_mailbox._worker_wait_question_arm(
+            entries,
+            dispatch_id=dispatch_id,
+            wait_id=exact_normalized,
+        )
+        padded_arm = goalflight_steer_mailbox._worker_wait_question_arm(
+            entries,
+            dispatch_id=dispatch_id,
+            wait_id=padded_normalized,
+        )
+        assert exact_arm == padded_arm == arm, (exact_arm, padded_arm, arm)
+        assert goalflight_steer_mailbox._worker_wait_question_kind(
+            entries,
+            dispatch_id=dispatch_id,
+            wait_id=wait_id,
+        ) == goalflight_steer_mailbox._worker_wait_question_kind(
+            entries,
+            dispatch_id=dispatch_id,
+            wait_id=padded_normalized,
+        ) == "USER-CONFIRM"
+
+        # Delivery uses the same canonical id and arm lookup; prove its padded
+        # input resolves to the arm and is stored under that canonical id.
+        with _state_dir(tmp):
+            padded_reply = goalflight_steer_mailbox.append_worker_wait_reply(
+                _mailbox(tmp, dispatch_id),
+                dispatch_id=dispatch_id,
+                wait_id=padded_wait_id,
+                text="approved",
+                decision="yes",
+            )
+        assert padded_reply["reply_to"] == wait_id, padded_reply
+        assert padded_reply["decision"] == "yes", padded_reply
+
+
 def test_refused_wait_renewal_notifies_and_delivers_prior_reply() -> None:
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -2425,9 +2546,12 @@ def case_prompt_preamble_is_materialized() -> None:
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         body = tmp / "body.md"
-        body_text = "Do work.\nCOMPLETE: prompt-case — done\n"
+        body_text = "Commit with explicit pathspecs.\nCOMPLETE: prompt-case — done\n"
         body.write_text(body_text, encoding="utf-8")
-        assembled = Path(goalflight_dispatch._materialize_steer_prompt(str(body), tmp / "dispatch", "prompt-case"))
+        with _state_dir(tmp):
+            assembled = Path(goalflight_dispatch._materialize_steer_prompt(
+                str(body), tmp / "dispatch", "prompt-case",
+            ))
         text = assembled.read_text(encoding="utf-8")
         expected = (
             goalflight_dispatch.WORKER_ONLY_PREAMBLE
@@ -2441,6 +2565,10 @@ def case_prompt_preamble_is_materialized() -> None:
             + goalflight_dispatch.SEARCH_SCOPE_PREAMBLE
             + "\n\n"
             + goalflight_dispatch.INSTRUCTION_REFUSAL_PREAMBLE
+            + "\n\n"
+            + goalflight_dispatch.REMOTE_SHELL_PREAMBLE
+            + "\n\n"
+            + goalflight_dispatch.COMMIT_CUSTODY_PREAMBLE
             + "\n\nTerminal evidence identity contract:\n"
             + "- Every terminal marker payload starts with the exact dispatch id `prompt-case`.\n"
             + "- Successful final shape: `!COMPLETE: prompt-case — <summary>`.\n"
@@ -2468,6 +2596,22 @@ def case_prompt_preamble_is_materialized() -> None:
         assert assembled.name == "prompt-case.assembled.prompt", assembled
         assert stat.S_IMODE(assembled.stat().st_mode) == 0o600
         assert stat.S_IMODE(assembled.parent.stat().st_mode) == 0o700
+
+
+def case_read_only_review_prompt_omits_custody_block() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        body = tmp / "review.md"
+        body.write_text("Review the change and report findings.\n", encoding="utf-8")
+        with _state_dir(tmp):
+            assembled = Path(goalflight_dispatch._materialize_steer_prompt(
+                str(body), tmp / "dispatch", "read-only-review",
+                read_only=True,
+            ))
+        text = assembled.read_text(encoding="utf-8")
+        assert "Review the change and report findings." in text
+        assert goalflight_dispatch.COMMIT_CUSTODY_PREAMBLE not in text
+        assert "Your commit is the review subject" not in text
 
 
 def case_sandbox_and_instruction_status_contract_is_composed() -> None:
@@ -2518,6 +2662,7 @@ def case_sandbox_and_instruction_status_contract_is_composed() -> None:
             agent="grok-code", sandbox_profile="read-only",
             sandbox_cwd=str(cwd), sandbox_command="grok",
             sandbox_environment=environment,
+            read_only=True,
         ))
         text = assembled.read_text(encoding="utf-8")
         assert expected_profile in text
@@ -2537,7 +2682,7 @@ def case_sandbox_and_instruction_status_contract_is_composed() -> None:
 
         codex = Path(goalflight_dispatch._materialize_steer_prompt(
             str(body), tmp / "dispatch", "codex-sandbox-contract",
-            agent="codex", sandbox_profile="read-only",
+            agent="codex", sandbox_profile="read-only", read_only=True,
         )).read_text(encoding="utf-8")
         assert "Codex is launched with `--sandbox read-only`" in codex
         assert "(deny default)" not in codex
@@ -2554,66 +2699,72 @@ def case_resume_contract_supersedes_nested_prompt_contracts() -> None:
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         body = tmp / "body.md"
-        body.write_text("Continue the existing task.\n", encoding="utf-8")
-        fresh = Path(goalflight_dispatch._materialize_steer_prompt(
-            str(body), tmp / "dispatch", "fresh-contract",
-        )).read_text(encoding="utf-8")
-        resumed = Path(goalflight_dispatch._materialize_steer_prompt(
-            str(body), tmp / "dispatch", "resumed-contract",
-            resume_contract_supersession=True,
-        )).read_text(encoding="utf-8")
+        body.write_text("Commit with explicit pathspecs.\n", encoding="utf-8")
+        with _state_dir(tmp):
+            fresh = Path(goalflight_dispatch._materialize_steer_prompt(
+                str(body), tmp / "dispatch", "fresh-contract",
+            )).read_text(encoding="utf-8")
+            resumed = Path(goalflight_dispatch._materialize_steer_prompt(
+                str(body), tmp / "dispatch", "resumed-contract",
+                resume_contract_supersession=True,
+            )).read_text(encoding="utf-8")
+            resumed_read_only = Path(goalflight_dispatch._materialize_steer_prompt(
+                str(body), tmp / "dispatch", "resumed-read-only-contract",
+                resume_contract_supersession=True,
+                read_only=True,
+            )).read_text(encoding="utf-8")
         assert goalflight_dispatch.RESUME_CONTRACT_SUPERSESSION_PREAMBLE not in fresh
+        assert goalflight_dispatch.COMMIT_CUSTODY_PREAMBLE in fresh
         assert resumed.startswith(
             goalflight_dispatch.WORKER_ONLY_PREAMBLE
             + "\n\n"
             + goalflight_dispatch.RESUME_CONTRACT_SUPERSESSION_PREAMBLE
         )
+        assert goalflight_dispatch.COMMIT_CUSTODY_PREAMBLE in resumed
+        assert goalflight_dispatch.RESUME_CONTRACT_SUPERSESSION_PREAMBLE in resumed_read_only
+        assert goalflight_dispatch.COMMIT_CUSTODY_PREAMBLE not in resumed_read_only
 
 
-def case_commit_instructions_include_custody_block() -> None:
+def case_writable_prompts_include_custody_block() -> None:
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         body = tmp / "clone-work.md"
-        body.write_text("Use a throwaway clone to implement the fix.\n", encoding="utf-8")
-        assembled = Path(goalflight_dispatch._materialize_steer_prompt(
-            str(body), tmp / "dispatch", "commit-custody",
-            agent="codex", sandbox_profile="workspace-write",
-        ))
+        body.write_text("Commit with explicit pathspecs.\n", encoding="utf-8")
+        with _state_dir(tmp):
+            assembled = Path(goalflight_dispatch._materialize_steer_prompt(
+                str(body), tmp / "dispatch", "commit-custody",
+                agent="codex", sandbox_profile="workspace-write",
+            ))
         text = assembled.read_text(encoding="utf-8")
-        assert "Use a throwaway clone to implement the fix" in text
+        assert "Commit with explicit pathspecs." in text
+        assert (
+            "Your commit is the review subject: commit your finished work on your own "
+            "branch with explicit pathspecs before you stop, even when blocked; the "
+            "controller pins the SHA and runs independent reviews; never launch reviews "
+            "yourself."
+        ) in text
         assert "Commit in this dispatch's assigned seat/worktree" in text
         assert "Never leave the commit only in a temporary clone" in text
-        assert "committing is not self-review" in text
-        assert "The controller reviews the commit after it lands in the seat" in text
+        assert (
+            "To check a long remote run, read the result file (the wrapper prints its "
+            "path); escalate only if its heartbeat stops advancing for more than 10 minutes."
+        ) in text
 
-        assert goalflight_dispatch._prompt_requests_commit("Commit FIRST.")
-        assert goalflight_dispatch._prompt_requests_commit("Commit incrementally.")
-        # Explicit land/push requests are in scope because their change still
-        # needs a seat-local commit before it leaves a temporary clone.
-        assert goalflight_dispatch._prompt_requests_commit("Land the fix.")
-        assert goalflight_dispatch._prompt_requests_commit("Push this change.")
-        assert goalflight_dispatch._prompt_requests_commit("Pin the SHA.")
 
-        for fragment in (
-            "do not commit",
-            "don't commit",
-            "never commit",
-            "no commit",
-            "DO NOT COMMIT",
-            "do **not** commit",
-            "Commit under review.",
-            "pre-commit reviewer",
-        ):
-            assert not goalflight_dispatch._prompt_requests_commit(fragment), fragment
-
-        body.write_text("Commit incrementally, one logical chunk at a time.\n", encoding="utf-8")
-        incremental = Path(goalflight_dispatch._materialize_steer_prompt(
-            str(body), tmp / "dispatch", "incremental-custody",
-            agent="codex",
-        )).read_text(encoding="utf-8")
-        assert "Commit FIRST" in incremental
-        assert "committing is not self-review" in incremental
-        assert "The controller reviews the commit after it lands in the seat" in incremental
+def case_do_not_commit_brief_keeps_prohibition_with_custody_block() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        body = tmp / "do-not-commit.md"
+        body.write_text("Make the requested fix; do not commit.\n", encoding="utf-8")
+        with _state_dir(tmp):
+            assembled = Path(goalflight_dispatch._materialize_steer_prompt(
+                str(body), tmp / "dispatch", "no-commit-custody",
+            ))
+        text = assembled.read_text(encoding="utf-8")
+        assert "Make the requested fix; do not commit." in text
+        assert goalflight_dispatch.COMMIT_CUSTODY_PREAMBLE in text
+        assert "Your commit is the review subject" in text
+        assert "If your brief explicitly says not to commit, do not commit." in text
 
 
 def case_remote_ci_prompt_uses_project_command_id() -> None:
@@ -2633,10 +2784,16 @@ def case_remote_ci_prompt_uses_project_command_id() -> None:
             },
         ))
         text = assembled.read_text(encoding="utf-8")
-        assert '"$GOALFLIGHT_REMOTE_RUN" --kind gate --cmd-id project-gate' in text
+        configured_ids = "--cmd-id <command-id>"
+        assert f'"$GOALFLIGHT_REMOTE_RUN" --kind gate {configured_ids}' in text
         assert ('run the matched pair: "$GOALFLIGHT_REMOTE_RUN" --pair --base '
-                '<base-sha> --cmd-id project-gate -- <pytest command>') in text
-        assert "other configured IDs: project-integration" in text
+                f'<base-sha> {configured_ids} -- <pytest command>') in text
+        assert "Configured command IDs: project-gate, project-integration." in text
+        assert "Use the command ID named by your brief or project rules." in text
+        assert "--cmd-id project-gate" not in text
+        assert "fallback" not in text.lower()
+        assert "Never run tests or heavy CPU on the laptop, including the full suite" in text
+        assert "if it keeps refusing, report BLOCKED: with the refusal reason." in text
         assert text.count("Remote CI: run test suites and other heavy CPU") == 1
 
         config.write_text(json.dumps({"runner": {"heavy_command_ids": []}}), encoding="utf-8")
@@ -2798,6 +2955,21 @@ def case_codex_prompt_does_not_add_grok_contract() -> None:
         assert "`!COMPLETE: codex-prompt-case — <summary>`" in text, text
 
 
+def test_worker_seat_root_rule_is_in_every_worker_preamble() -> None:
+    rule = (
+        "Stay inside your seat: never run `find`, `ls`, `du`, `grep`, `rg`, `fd` "
+        "(or anything that lists files) rooted above `git rev-parse --show-toplevel`, "
+        "and never run `codex review` (it walks parent directories).\n"
+        "Self-review means reading your own `git diff` / `git diff --cached`."
+    )
+    for agent in (
+        "grok-code", "grok-research", "moonshot", "muse", "codex", "codex-acp",
+        "cursor", "cursor-agent", "claude", "claude-acp", "opencode", None,
+    ):
+        preamble = goalflight_dispatch._worker_prompt_preamble(agent)
+        assert rule in preamble, agent
+
+
 def case_preamble_routing_matrix() -> None:
     search_rule = goalflight_dispatch.SEARCH_SCOPE_PREAMBLE
     for phrase in ("worktree", "git ls-files", "rg --files", "rg <pattern>",
@@ -2805,24 +2977,66 @@ def case_preamble_routing_matrix() -> None:
                    "repo root that contains `worktrees/`", "$HOME", "~/.goal-flight",
                    "/tmp", "/private/tmp", "$TMPDIR", "known path"):
         assert phrase in search_rule, phrase
-    assert len(search_rule.splitlines()) == 7
+    assert len(search_rule.splitlines()) == 8
+    remote_shell_rule = goalflight_dispatch.REMOTE_SHELL_PREAMBLE
+    assert len(remote_shell_rule.splitlines()) == 6
+    for phrase in (
+        "send the script on stdin",
+        "entire script one quoted command",
+        "`ssh host 'set -eu; cmd'`",
+        "`ssh host bash -c '…'`",
+        '`ssh host "/bin/bash -c set -eu; cmd"`',
+        "ssh rejoins arguments, so `bash -c` gets only its first word",
+        "`set`, `env`, or `printenv` can run without arguments",
+        "bare `set`, `env`, `printenv`, `export -p`, or `declare -p`",
+        "anywhere output is logged",
+        "`printenv NAME`, `declare -p NAME`, `echo \"$NAME\"`, or similar",
+        '`[ -n "${NAME+x}" ] && echo NAME is set`',
+        "check presence only",
+    ):
+        assert phrase in remote_shell_rule, phrase
     for agent in ("grok-code", "grok-research", "moonshot", "codex", "cursor",
                   "cursor-agent", "claude", "claude-acp", "codex-acp", "opencode", None):
         preamble = goalflight_dispatch._worker_prompt_preamble(agent)
         assert search_rule in preamble, agent
         assert search_rule.splitlines()[5] in preamble, agent
+        assert remote_shell_rule in preamble, agent
     for path in ("SKILL.md", "templates/worker-orientation.md",
                  "templates/codex-goal-prompt.md.tpl", "protocols/subagent-preamble.md",
                  "protocols/worker-context-package.md"):
         doc = (ROOT / path).read_text(encoding="utf-8")
         for line in (*search_rule.splitlines()[:4], search_rule.splitlines()[-1]):
             assert line in doc, (path, line)
+    for path in ("SKILL.md", "templates/codex-goal-prompt.md.tpl", "protocols/subagent-preamble.md",
+                 "protocols/worker-context-package.md", "protocols/scout.md"):
+        doc = (ROOT / path).read_text(encoding="utf-8")
         for phrase in (
-            "`$TMPDIR` for scratch files, separate clones, logs and browser profiles",
+            "`$TMPDIR` for scratch files, logs and browser profiles",
+            "git diff <rev>",
+            "git clone -q <repo>",
+            "cp -cR <src>",
+            "Delete every copy you made before your final response",
             "/tmp/<name>",
             "/private/tmp/<name>",
         ):
             assert phrase in doc, (path, phrase)
+    orientation = " ".join(
+        (ROOT / "templates/worker-orientation.md").read_text(encoding="utf-8").split()
+    )
+    for phrase in (
+        "compare baselines with remote-CI matched-pair runs (`--pair --base`), not local baseline checkouts",
+        "Ship code to Studios through Goal Flight remote CI, never handmade bundles or git packs.",
+        "Reuse one output directory for repeated runs and keep only summaries.",
+        "A resume starts with its new dispatch's empty `TMPDIR`; "
+        "retention only reclaims scratch from old dispatches.",
+    ):
+        assert phrase in orientation, phrase
+    for phrase in (
+        "git clone -q <repo>",
+        "cp -cR <src>",
+        "Delete every copy you made before your final response",
+    ):
+        assert phrase not in orientation, phrase
     # SKILL.md is already over the 45,000-byte cap, so its own writable
     # dispatch contract remains the doc mirror for this line of the preamble.
     assert "Every writable dispatch acquires a **repository-scoped pooled worktree**" in (
@@ -2832,7 +3046,7 @@ def case_preamble_routing_matrix() -> None:
     assert "--user-data-dir" in search_rule
     # Lock the shared execution-preamble routing across every agent label.
     worker_marker = goalflight_dispatch.WORKER_EXECUTION_PREAMBLE
-    for agent in ("grok-code", "grok-research", "moonshot"):
+    for agent in ("grok-code", "grok-research", "moonshot", "muse"):
         assert worker_marker in goalflight_dispatch._worker_prompt_preamble(agent), agent
     # "kimi" is the retired moonshot handle: not a preset, no worker preamble.
     for agent in ("codex", "cursor", "claude", "claude-acp", "codex-acp", "opencode", "kimi", None):
@@ -3167,6 +3381,8 @@ _RUNNER_REGISTRY = (
     case_worker_wait_requires_an_atomic_question,
     case_worker_wait_carrier_error_is_reported,
     case_controller_reply_is_typed_and_wait_id_correlated,
+    case_confirm_reply_without_decision_refuses_before_recording,
+    case_padded_confirm_reply_refuses_before_recording_and_resolves_same_arm,
     test_refused_wait_renewal_notifies_and_delivers_prior_reply,
     test_plain_steer_refusal_requires_current_live_confirm_wait,
     test_plain_steer_refusal_command_delivers_typed_reply,
@@ -3184,9 +3400,11 @@ _RUNNER_REGISTRY = (
     case_prompt_file_exports_given_path,
     case_relative_prompt_file_exports_resolved_absolute_path,
     case_prompt_preamble_is_materialized,
+    case_read_only_review_prompt_omits_custody_block,
     case_sandbox_and_instruction_status_contract_is_composed,
     case_resume_contract_supersedes_nested_prompt_contracts,
-    case_commit_instructions_include_custody_block,
+    case_writable_prompts_include_custody_block,
+    case_do_not_commit_brief_keeps_prohibition_with_custody_block,
     case_remote_ci_prompt_uses_project_command_id,
     case_resume_remote_ci_prompt_is_not_duplicated,
     case_orientation_preamble_is_materialized_when_present,
@@ -3196,6 +3414,7 @@ _RUNNER_REGISTRY = (
     case_grok_prompt_adds_execution_and_terminal_contract,
     case_execution_preamble_does_not_excuse_id_less_success_markers,
     case_codex_prompt_does_not_add_grok_contract,
+    test_worker_seat_root_rule_is_in_every_worker_preamble,
     case_preamble_routing_matrix,
     case_runner_interruption_systemexit_none_is_failure,
     case_runner_interruption_systemexit_zero_is_failure,

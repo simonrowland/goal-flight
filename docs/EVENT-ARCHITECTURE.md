@@ -98,7 +98,7 @@ provides one.
   and *"you have nothing"* are different answers; collapsing them made a
   controller idle for an hour beside 105 unread events. **measured**
 - **Never resolve a recipient by guessing.** A repo-directory-name fallback
-  peeked the `pm2` mailbox for controller `pm2-main` and truthfully reported it
+  peeked the `example-controller` mailbox for controller `example-controller-main` and truthfully reported it
   empty. **measured**
 - **Carry the work, not a pointer to it.** Terminal mail shows the worker's own
   headline; the state string is the fallback. Actionable types
@@ -249,8 +249,8 @@ built for dispatch state. That is an accident of colocation.
   `bt-pins` is a live example: one delivery event, one controller, invisible to
   the four controllers in the parent project's journal.
 - Cross-project mail lands in the **sender's** journal. Two replies from
-  `goal-flight` to `kiln-main` are sitting undelivered right now, including a
-  correction kiln is currently acting against.
+  `goal-flight` to `sample-repo-main` are sitting undelivered right now, including a
+  correction sample-repo is currently acting against.
 - `--project-root` resolves from CWD, so **where a controller happens to stand
   decides which mail universe it lives in.**
 - One journal has no `controller_leases` table at all — an older-schema island

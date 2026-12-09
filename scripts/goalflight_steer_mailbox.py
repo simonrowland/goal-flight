@@ -1291,6 +1291,58 @@ def _worker_wait_replies(
     ]
 
 
+def normalize_worker_wait_id(wait_id: object) -> str:
+    """Canonicalize a reply id and reject malformed question identifiers."""
+    raw_wait_id = str(wait_id or "")
+    if (
+        not raw_wait_id
+        or any(char in raw_wait_id for char in "\r\n/\\")
+        or any(ord(char) < 32 or ord(char) == 127 for char in raw_wait_id)
+    ):
+        raise ValueError("worker wait reply requires a valid question id")
+    normalized_wait_id = raw_wait_id.strip()
+    if not normalized_wait_id:
+        raise ValueError("worker wait reply requires a valid question id")
+    return normalized_wait_id
+
+
+def _worker_wait_question_arm(
+    entries: list[dict],
+    *,
+    dispatch_id: str,
+    wait_id: str,
+) -> dict | None:
+    """Return the arm for a reply id already normalized by its caller."""
+    return next(
+        (
+            entry
+            for entry in reversed(entries)
+            if entry.get("direction", TO_WORKER) == TO_CONTROLLER
+            and entry.get("kind") == WORKER_WAIT_STARTED_KIND
+            and entry.get("dispatch_id") == dispatch_id
+            and entry.get("question_id") == wait_id
+        ),
+        None,
+    )
+
+
+def _worker_wait_question_kind(
+    entries: list[dict],
+    *,
+    dispatch_id: str,
+    wait_id: str,
+) -> str | None:
+    """Return the kind on the exact wait arm used to validate its reply."""
+    arm = _worker_wait_question_arm(
+        entries,
+        dispatch_id=dispatch_id,
+        wait_id=wait_id,
+    )
+    context = arm.get("context") if isinstance(arm, dict) else None
+    question_kind = context.get("question_kind") if isinstance(context, dict) else None
+    return question_kind if isinstance(question_kind, str) else None
+
+
 def _recoverable_worker_wait_reply(
     entries: list[dict],
     *,
@@ -1401,10 +1453,8 @@ def append_worker_wait_reply(
     carrier then fsyncs the typed reply before this writer returns, making that
     row the durable admission authority even when the original waiter is late.
     """
-    wait_id = str(wait_id or "").strip()
+    wait_id = normalize_worker_wait_id(wait_id)
     text = str(text or "").strip()
-    if not wait_id:
-        raise ValueError("worker wait reply requires wait_id")
     if not text or "\n" in text or "\r" in text:
         raise ValueError("worker wait reply text must be one non-empty line")
     normalized_decision = None if decision is None else str(decision).strip().lower()
@@ -1415,16 +1465,10 @@ def append_worker_wait_reply(
         **({"message_id": message_id} if message_id else {}),
     }
     def validate(entries: list[dict]) -> dict | None:
-        arm = next(
-            (
-                entry
-                for entry in reversed(entries)
-                if entry.get("direction", TO_WORKER) == TO_CONTROLLER
-                and entry.get("kind") == WORKER_WAIT_STARTED_KIND
-                and entry.get("dispatch_id") == dispatch_id
-                and entry.get("question_id") == wait_id
-            ),
-            None,
+        arm = _worker_wait_question_arm(
+            entries,
+            dispatch_id=dispatch_id,
+            wait_id=wait_id,
         )
         if arm is None:
             raise ValueError(f"no worker wait {wait_id!r} for dispatch {dispatch_id}")
@@ -1472,7 +1516,11 @@ def append_worker_wait_reply(
                 raise ValueError(f"worker wait {wait_id!r} is already settled")
         if replies:
             raise ValueError(f"worker wait {wait_id!r} already has a reply")
-        question_kind = context.get("question_kind") if isinstance(context, dict) else None
+        question_kind = _worker_wait_question_kind(
+            entries,
+            dispatch_id=dispatch_id,
+            wait_id=wait_id,
+        )
         if question_kind == "USER-CONFIRM":
             if normalized_decision not in USER_CONFIRM_DECISIONS:
                 raise ValueError("USER-CONFIRM reply requires decision=yes or decision=no")

@@ -717,27 +717,31 @@ def test_status_surfaces_milestone_probe_failure_as_unavailable() -> None:
 
 
 def test_status_predicate_modes_skip_milestone_probe() -> None:
+    record = {
+        "dispatch_id": "done1",
+        "project_root": "/repo/A",
+        "state": "complete",
+        "terminal_state": "complete",
+        "classification": "complete",
+        "agent": "codex",
+    }
     payload = {
         "schema": "goalflight.status.aggregate.v1",
         "capacity": {"operating_cap": 16},
         "capacity_state": {"leases": {}, "cooldowns": {}},
-        "dispatch": {
-            "records": [
-                {
-                    "dispatch_id": "done1",
-                    "project_root": "/repo/A",
-                    "classification": "complete",
-                    "agent": "codex",
-                }
-            ],
-            "surplus_processes": [],
-        },
+        "dispatch": {"records": [record], "surplus_processes": []},
     }
     orig_payload = S.status_payload
     orig_root = S.this_project_root
     orig_check = S.goalflight_milestone.check_status
+    orig_read_record = S.goalflight_ledger.read_record
+    orig_reconcile = S.reconcile_fast_plane_record
     S.status_payload = lambda: payload
     S.this_project_root = lambda: "/repo/A"
+    S.goalflight_ledger.read_record = lambda dispatch_id: (
+        record if dispatch_id == "done1" else None
+    )
+    S.reconcile_fast_plane_record = lambda row: row
     S.goalflight_milestone.check_status = lambda **_kwargs: (_ for _ in ()).throw(
         AssertionError("milestone probe should not run")
     )
@@ -752,6 +756,8 @@ def test_status_predicate_modes_skip_milestone_probe() -> None:
     finally:
         S.status_payload = orig_payload
         S.this_project_root = orig_root
+        S.goalflight_ledger.read_record = orig_read_record
+        S.reconcile_fast_plane_record = orig_reconcile
         S.goalflight_milestone.check_status = orig_check
 
 

@@ -18,6 +18,11 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import goalflight_ledger as ledger  # noqa: E402
 import goalflight_status as status  # noqa: E402
+import goalflight_watch as watch  # noqa: E402
+
+
+SYNTHETIC_CODEX_TAIL = ROOT / "tests" / "fixtures" / "watch_worker_ready_tail.txt"
+SYNTHETIC_DISPATCH_ID = "gf-synth-ready-0001"
 
 
 def assert_eq(name: str, got: object, expected: object) -> None:
@@ -156,12 +161,64 @@ def test_no_marker_stays_worker_dead() -> None:
         assert_eq("stays worker_dead", out.get("classification"), "worker_dead")
 
 
+def test_synthetic_codex_tail_harvests_long_ready_markers() -> None:
+    lines = SYNTHETIC_CODEX_TAIL.read_text(encoding="utf-8").splitlines()
+    marker_lines = [
+        (index, line)
+        for index, line in enumerate(lines)
+        if line.startswith(f"!READY: {SYNTHETIC_DISPATCH_ID} ")
+    ]
+    assert_eq("synthetic READY marker count", len(marker_lines), 2)
+    assert_eq(
+        "synthetic READY marker lengths",
+        [len(line) for _, line in marker_lines],
+        [1103, 1103],
+    )
+    assert_eq(
+        "codex renderer line immediately precedes first marker",
+        lines[marker_lines[0][0] - 1],
+        "codex",
+    )
+    assert_eq(
+        "token footer separates markers",
+        lines[marker_lines[1][0] - 2:marker_lines[1][0]],
+        ["synthetic count footer", "100"],
+    )
+    assert_eq("final READY marker is at tail end", marker_lines[-1][0], len(lines) - 1)
+
+    marker = watch._final_terminal_marker(
+        SYNTHETIC_CODEX_TAIL,
+        expected_dispatch_id=SYNTHETIC_DISPATCH_ID,
+    )
+    assert_eq("synthetic tail marker kind", (marker or {}).get("kind"), "READY")
+    assert_eq("synthetic tail final READY line", (marker or {}).get("line"), len(lines))
+
+
+def test_long_complete_marker_is_harvested_before_trailing_output() -> None:
+    with tempfile.TemporaryDirectory(prefix="gf-long-terminal-") as d:
+        tail = Path(d) / "complete.tail"
+        tail.write_text(
+            "worker response\n"
+            + "!COMPLETE: red-green — "
+            + ("extended completion summary " * 50)
+            + "\npost-marker footer\n",
+            encoding="utf-8",
+        )
+        marker = watch._final_terminal_marker(
+            tail,
+            expected_dispatch_id="red-green",
+        )
+    assert_eq("long COMPLETE marker kind", (marker or {}).get("kind"), "COMPLETE")
+
+
 def main() -> None:
     tests = [
         test_marker_followed_by_tldr_promotes_to_complete,
         test_fresh_identity_mismatch_marker_stays_unpromoted,
         test_no_marker_stays_worker_dead,
         test_live_worker_unpromoted_tail_marker_is_not_terminal,
+        test_synthetic_codex_tail_harvests_long_ready_markers,
+        test_long_complete_marker_is_harvested_before_trailing_output,
     ]
     for test in tests:
         test()

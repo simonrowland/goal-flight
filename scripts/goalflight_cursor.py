@@ -20,7 +20,7 @@ def context_mode_enabled(env: dict[str, str]) -> bool:
 
 def isolate_context_mode(
     agent: str, env: dict[str, str], *, cwd: str, dispatch_id: str | None = None,
-) -> None:
+) -> str | None:
     """Disable only context-mode in private Cursor project data.
 
     Cursor 2026.09.18 uses CURSOR_DATA_DIR/projects/<workspace slug> for its
@@ -30,7 +30,7 @@ def isolate_context_mode(
     so unrelated servers retain their capabilities. No checkout files change.
     """
     if agent not in {"cursor", "cursor-agent"} or context_mode_enabled(env):
-        return
+        return None
     # Cursor's utils/git.ts walks lexical parents, without Git or realpath.
     # ACP resolves its session cwd with path.resolve, preserving symlink aliases.
     workspace = os.path.abspath(cwd)
@@ -80,6 +80,7 @@ def isolate_context_mode(
         shutil.rmtree(data)
         raise
     env["CURSOR_DATA_DIR"] = str(data)
+    return str(data)
 
 
 def cleanup_dispatch_data(

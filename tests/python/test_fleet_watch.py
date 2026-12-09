@@ -39,6 +39,7 @@ def _status_payload(
     state: str = "running",
     worker_pid: int | None = None,
     epoch: object | None = None,
+    worktree_path: str | None = None,
 ) -> str:
     payload = {
         "schema": mirror.STATUS_MIRROR_SCHEMA,
@@ -56,6 +57,8 @@ def _status_payload(
             "lstart": "Thu Jun 11 12:00:00 2026",
             "comm": "python3",
         }
+    if worktree_path is not None:
+        payload["worktree_path"] = worktree_path
     return json.dumps(payload)
 
 
@@ -1557,6 +1560,54 @@ def test_until_terminal_self_reported_failed_dirty_worktree_marks_salvage_needed
     _assert_self_reported_failure_dirty_worktree_salvage("failed")
 
 
+def test_terminal_status_supplies_async_worktree_path_for_salvage() -> None:
+    dispatch_id = "acp-watch-async-worktree-path"
+    worktree_path = f"/home/dev/.goal-flight/worktrees/{dispatch_id}"
+    with tempfile.TemporaryDirectory() as td:
+        fleet_dir = Path(td) / "fleet"
+        _fixture_fleet(fleet_dir)
+        status_path = _write_dispatch(fleet_dir, dispatch_id=dispatch_id, seq=7)
+        meta_path = status_path.parent / "meta.json"
+        meta = fleet.read_json(meta_path)
+        meta["worktree_path"] = None
+        fleet._atomic_write_json(meta_path, meta)
+        transport = FakeTransport(
+            {
+                dispatch_id: _status_payload(
+                    dispatch_id=dispatch_id,
+                    seq=8,
+                    state="failed",
+                    worktree_path=worktree_path,
+                )
+            },
+            porcelain_by_worktree={
+                worktree_path: fleet_watch.WorktreePorcelainResult(
+                    ok=True,
+                    dirty=True,
+                    porcelain=" M scripts/example.py",
+                    worktree_path=worktree_path,
+                )
+            },
+        )
+
+        result = fleet_watch.watch_until_terminal(
+            fleet_dir,
+            dispatch_id,
+            transport,
+            timeout_s=10,
+            interval_s=0,
+            jitter_s=0,
+            stale_s=999,
+        )
+
+        assert_true("terminal failure needs salvage", result.state == "salvage_needed")
+        assert_true("async worktree was checked", transport.porcelain_calls == [worktree_path])
+        assert_true(
+            "worktree path saved in dispatch metadata",
+            fleet.read_json(meta_path).get("worktree_path") == worktree_path,
+        )
+
+
 def test_until_terminal_self_reported_tool_timeout_dirty_worktree_marks_salvage_needed() -> None:
     _assert_self_reported_failure_dirty_worktree_salvage("tool_timeout")
 
@@ -1894,6 +1945,7 @@ def main() -> None:
     test_until_terminal_stale_dead_identity_dirty_worktree_marks_salvage_needed()
     test_until_terminal_stale_dead_identity_porcelain_error_marks_salvage_needed()
     test_until_terminal_self_reported_failed_dirty_worktree_marks_salvage_needed()
+    test_terminal_status_supplies_async_worktree_path_for_salvage()
     test_until_terminal_self_reported_tool_timeout_dirty_worktree_marks_salvage_needed()
     test_until_terminal_self_reported_failed_clean_worktree_releases_lock()
     test_until_terminal_complete_does_not_salvage_dirty_worktree()

@@ -3,7 +3,7 @@
 
 A refused journal attempt transition after spawn is a bookkeeping problem,
 not evidence about the worker. The dispatcher must still write the status
-file (the liveness authority), must still run the status export / registry
+file (the liveness authority), must still schedule dashboard refresh / registry
 upsert, and must surface the refusal loudly — while the retryable startup
 race (attempt_not_yet_running) is re-recorded against a bounded deadline
 instead of failing anything at all.
@@ -153,7 +153,12 @@ def _record(
     *,
     worker_pid,
     state: str,
+    worker_group_contract: dict | None = None,
 ) -> dict | None:
+    group_fields = (
+        {"worker_group_contract": worker_group_contract}
+        if worker_group_contract is not None else {}
+    )
     return D._record_ledger(
         args,
         project_root=project,
@@ -163,6 +168,7 @@ def _record(
         lease_id=None,
         worker_pid=worker_pid,
         state=state,
+        **group_fields,
     )
 
 
@@ -321,7 +327,7 @@ def test_prelaunch_refusal_stamps_owner_before_blocked_event_projection(
     assert lease.committed and lease.value is not None
     args = _dispatch_args(project, "prelaunch-owned-refusal")
 
-    def stamp_controller(args, root):
+    def stamp_controller(args, root, *, allow_claim=True):
         assert root == project
         args.controller_label = label
         args.controller_session_id = lease.value.nonce
@@ -386,7 +392,7 @@ def test_reparented_prelaunch_keeps_explicit_label_without_roster_fanout(
     args.controller_label = "example-sim-engine"
     args._requested_controller_label = "example-sim-engine"
 
-    def reparented_stamp(args, _root):
+    def reparented_stamp(args, _root, *, allow_claim=True):
         # A nohup-reparented launcher cannot prove ancestry, but its explicit
         # launch label remains the terminal event's address.
         args.controller_label = None
@@ -428,7 +434,7 @@ def test_acp_prelaunch_refusal_uses_the_same_controller_stamp(
     args.status_json = str(tmp_path / "acp-prelaunch-refusal.status.json")
     label = "acp-prelaunch-controller"
 
-    def stamp_controller(args, _root):
+    def stamp_controller(args, _root, *, allow_claim=True):
         args.controller_label = label
         args.controller_session_id = "acp-session"
         args._controller_beacon_pid = os.getpid()
@@ -458,7 +464,7 @@ def test_unsupported_sandbox_refusal_stamps_controller_before_recording(
     args.status_json = str(tmp_path / "unsupported-sandbox-refusal.status.json")
     args.tail = str(tmp_path / "unsupported-sandbox-refusal.tail")
 
-    def stamp_controller(args, _root):
+    def stamp_controller(args, _root, *, allow_claim=True):
         args.controller_label = "sandbox-refusal-controller"
         args.controller_session_id = "sandbox-refusal-session"
         args._controller_beacon_pid = os.getpid()
@@ -581,9 +587,37 @@ def test_spawned_worker_genuine_refusal_writes_status_and_warns(
     assert warn_payload["spawn_state"] == "spawned"
     assert warn_payload["tail"] == str(tmp_path / f"{args.dispatch_id}.tail")
     assert warn_payload["status_json"] == str(tmp_path / f"{args.dispatch_id}.status.json")
-
-    assert "export" in export_calls
+    assert "refresh" in export_calls
     assert "registry" in export_calls
+
+
+def test_spawned_dispatch_record_persists_group_contract(
+    tmp_path: Path, spawned_worker: subprocess.Popen,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    args = _dispatch_args(project, "dispatch-group-contract")
+    _prepare_starting_attempt(args, project, tmp_path)
+
+    group_contract = D._mark_queue_claim_worker_spawned(args, spawned_worker.pid)
+    assert group_contract is not None
+    assert L.claim_attempt_running(
+        project, args.dispatch_id, spawned_worker.pid,
+    )
+    _record(
+        args, project, tmp_path, worker_pid=spawned_worker.pid,
+        state="running", worker_group_contract=group_contract,
+    )
+
+    record = _ledger_record(args.dispatch_id)
+    assert record["worker_pgid"] == group_contract["worker_pgid"]
+    assert record["worker_pgid"] == spawned_worker.pid
+    leader = record["worker_group_leader_identity"]
+    assert leader["pid"] == spawned_worker.pid
+    assert leader["start_token"]
+    assert isinstance(record["producer_descendants"], list)
+    assert record["producer_group_contract"] is True
+    assert record["producer_group_contract_enforced"] is False
 
 
 def test_explicit_model_is_durable_in_running_ledger_record(
@@ -649,7 +683,7 @@ def test_startup_race_is_retried_and_commits_once_running(
     err = capsys.readouterr().err
     assert "DISPATCH-LEDGER-WARN" not in err
 
-    assert "export" in export_calls
+    assert "refresh" in export_calls
     assert "registry" in export_calls
 
 
@@ -796,7 +830,7 @@ def test_startup_race_budget_exhausted_still_warns_and_writes_status(
     assert warn_payload["spawn_state"] == "spawned"
     assert warn_payload["tail"] == str(tmp_path / f"{args.dispatch_id}.tail")
 
-    assert "export" in export_calls
+    assert "refresh" in export_calls
     assert "registry" in export_calls
 
 
@@ -877,7 +911,7 @@ def test_indeterminate_spawn_state_takes_the_safe_branch(
     assert warn_payload["worker_pid"] == "not-a-pid"
     assert warn_payload["spawn_state"] == "unknown"
     assert warn_payload["tail"] == str(tmp_path / f"{args.dispatch_id}.tail")
-    assert "export" in export_calls
+    assert "refresh" in export_calls
     assert "registry" in export_calls
 
 
@@ -1087,3 +1121,36 @@ def test_importing_module_does_not_mutate_acp_python_env(
     )
     assert proc.returncode == 0, proc.stderr
     assert f"after={configured_python!r}" in proc.stdout
+
+
+def test_record_resolves_project_identity_outside_ledger_lock(tmp_path, monkeypatch, export_calls):
+    held = []
+    resolutions = []
+    original_lock = L.StateLock
+    original_resolve = L.canonicalize_project_root_on_store
+
+    class ObservedLock:
+        def __init__(self):
+            self.lock = original_lock()
+
+        def __enter__(self):
+            self.lock.__enter__()
+            held.append(True)
+            return self
+
+        def __exit__(self, *args):
+            held.pop()
+            return self.lock.__exit__(*args)
+
+    def resolve(root):
+        assert not held, "git project resolution must not hold the global ledger lock"
+        resolutions.append(root)
+        return original_resolve(root)
+
+    monkeypatch.setattr(L, "StateLock", ObservedLock)
+    monkeypatch.setattr(L, "canonicalize_project_root_on_store", resolve)
+    project = tmp_path / "project"
+    project.mkdir()
+    args = _dispatch_args(project, "record-lock-budget")
+    assert _record(args, project, tmp_path, worker_pid=None, state="waiting_capacity") is None
+    assert len(resolutions) == 1

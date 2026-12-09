@@ -40,6 +40,26 @@ import goalflight_adapter_readiness  # noqa: E402
 from goalflight_acp_client import spawn_acp_connection  # noqa: E402
 
 FAKE = ROOT / "tests/fixtures/acp_fake_agent.py"
+_FAKE_AGENT_CHILDREN: list[tuple[asyncio.AbstractEventLoop, asyncio.subprocess.Process]] = []
+
+
+async def _reap_fake_agents_for_loop(loop: asyncio.AbstractEventLoop) -> None:
+    remaining = []
+    for owner_loop, proc in _FAKE_AGENT_CHILDREN:
+        if owner_loop is not loop:
+            remaining.append((owner_loop, proc))
+            continue
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await asyncio.wait_for(proc.wait(), timeout=2)
+        assert proc.returncode is not None, f"fake ACP agent {proc.pid} survived its test"
+    _FAKE_AGENT_CHILDREN[:] = remaining
 
 
 def _write_supported_adapter_manifest(directory: Path, name: str) -> None:
@@ -2037,58 +2057,85 @@ def case_pool_ceiling_fallback(tmp: Path | None = None) -> None:
 
 
 async def amain() -> None:
-    await case_echo_roundtrip()
-    await case_overlimit_frame_drops_and_continues()
-    await case_overlimit_request_gets_safe_error_reply()
-    await case_overlimit_request_late_id_gets_safe_error_reply()
-    await case_overlimit_no_newline_hits_drain_cap()
-    await case_stderr_burst_without_newline_drains()
-    await case_overlimit_response_fails_cleanly()
-    await case_runner_overlimit_response_status_counts_drop()
-    await case_runner_pid_ledger_delay_ignores_poison_without_test_mode()
-    await case_runner_pid_ledger_delay_applies_in_test_mode()
-    await case_runner_tool_error_loop_cap_fails_terminal()
-    await case_runner_tool_error_success_resets_counter()
-    await case_runner_tool_error_progress_resets_counter()
-    await case_runner_tool_error_cap_not_masked_by_later_end_turn()
-    await case_runner_event_cap_fails_terminal()
-    await case_runner_event_cap_not_masked_by_later_end_turn()
-    await case_runner_many_events_completes_under_cap()
-    await case_runner_captures_agent_stderr_on_failure()
-    await case_runner_tail_caps_agent_stderr_on_failure()
-    await case_runner_blocks_probe_required_adapter()
-    await case_runner_blocks_invalid_adapter_manifest()
-    await case_runner_blocks_missing_adapter_manifest()
-    await case_permission_auto_allow()
-    await case_permission_codex_shape_unblocks()
-    await case_permission_reject_first_picks_allow()
-    await case_permission_reject_only_cancels_and_unblocks()
-    await case_permission_auto_allow_false_denies_and_unblocks()
-    await case_permission_elicitation_unblocks()
-    await case_permission_escalate_out_of_worktree()
-    await case_permission_fetch_escalates()
-    await case_permission_inline_allow_authorizes_in_place()
-    await case_permission_inline_deny_cancels_in_place()
-    await case_permission_inline_timeout_auto_declines()
-    await case_permission_inline_ack_extends_to_user_window()
-    await case_permission_inline_ack_then_user_timeout()
-    await case_pool_inline_threading()
-    await case_tool_tracking_closes()
-    await case_fine_chunks_vendor_no_dup_marker()
-    await case_blocked_none_signoff_completes()
-    await case_user_need_none_signoff_completes()
-    await case_realtime_blocked_cancels_before_prompt_resolves()
-    await case_realtime_blocked_cancel_rebuilds_pool_connection()
-    await case_run_prompt_cancel_marks_unreusable()
-    await case_goal_marker_extraction()
-    await case_managed_pool_sdk_connection()
-    await case_pool_context_mode_rebuild()
-    await case_pool_cwd_rebuild()
+    cases = (
+        case_echo_roundtrip,
+        case_overlimit_frame_drops_and_continues,
+        case_overlimit_request_gets_safe_error_reply,
+        case_overlimit_request_late_id_gets_safe_error_reply,
+        case_overlimit_no_newline_hits_drain_cap,
+        case_stderr_burst_without_newline_drains,
+        case_overlimit_response_fails_cleanly,
+        case_runner_overlimit_response_status_counts_drop,
+        case_runner_pid_ledger_delay_ignores_poison_without_test_mode,
+        case_runner_pid_ledger_delay_applies_in_test_mode,
+        case_runner_tool_error_loop_cap_fails_terminal,
+        case_runner_tool_error_success_resets_counter,
+        case_runner_tool_error_progress_resets_counter,
+        case_runner_tool_error_cap_not_masked_by_later_end_turn,
+        case_runner_event_cap_fails_terminal,
+        case_runner_event_cap_not_masked_by_later_end_turn,
+        case_runner_many_events_completes_under_cap,
+        case_runner_captures_agent_stderr_on_failure,
+        case_runner_tail_caps_agent_stderr_on_failure,
+        case_runner_blocks_probe_required_adapter,
+        case_runner_blocks_invalid_adapter_manifest,
+        case_runner_blocks_missing_adapter_manifest,
+        case_permission_auto_allow,
+        case_permission_codex_shape_unblocks,
+        case_permission_reject_first_picks_allow,
+        case_permission_reject_only_cancels_and_unblocks,
+        case_permission_auto_allow_false_denies_and_unblocks,
+        case_permission_elicitation_unblocks,
+        case_permission_escalate_out_of_worktree,
+        case_permission_fetch_escalates,
+        case_permission_inline_allow_authorizes_in_place,
+        case_permission_inline_deny_cancels_in_place,
+        case_permission_inline_timeout_auto_declines,
+        case_permission_inline_ack_extends_to_user_window,
+        case_permission_inline_ack_then_user_timeout,
+        case_pool_inline_threading,
+        case_tool_tracking_closes,
+        case_fine_chunks_vendor_no_dup_marker,
+        case_blocked_none_signoff_completes,
+        case_user_need_none_signoff_completes,
+        case_realtime_blocked_cancels_before_prompt_resolves,
+        case_realtime_blocked_cancel_rebuilds_pool_connection,
+        case_run_prompt_cancel_marks_unreusable,
+        case_goal_marker_extraction,
+        case_managed_pool_sdk_connection,
+        case_pool_context_mode_rebuild,
+        case_pool_cwd_rebuild,
+    )
+    for case in cases:
+        try:
+            await case()
+        finally:
+            await _reap_fake_agents_for_loop(asyncio.get_running_loop())
 
 
 def main() -> None:
     ipc_env = ("GOALFLIGHT_STEER_FILE", "GOAL_FLIGHT_PERMISSION_DIR")
     old_ipc_env = {key: os.environ.pop(key, None) for key in ipc_env}
+    real_create_subprocess_exec = asyncio.create_subprocess_exec
+    real_asyncio_run = asyncio.run
+
+    async def tracked_create_subprocess_exec(*args, **kwargs):
+        proc = await real_create_subprocess_exec(*args, **kwargs)
+        if str(FAKE) in " ".join(str(arg) for arg in args):
+            _FAKE_AGENT_CHILDREN.append((asyncio.get_running_loop(), proc))
+        return proc
+
+    def asyncio_run_with_fake_agent_reaper(coro, *args, **kwargs):
+        async def run_and_reap():
+            try:
+                return await coro
+            finally:
+                await _reap_fake_agents_for_loop(asyncio.get_running_loop())
+
+        return real_asyncio_run(run_and_reap(), *args, **kwargs)
+
+    asyncio.create_subprocess_exec = tracked_create_subprocess_exec
+    asyncio.run = asyncio_run_with_fake_agent_reaper
     try:
         case_marker_parser()
         case_ready_marker_parser()
@@ -2115,13 +2162,17 @@ def main() -> None:
         case_direct_default_status_uses_dispatch_state_dir()
         case_direct_explicit_status_json_wins()
         asyncio.run(amain())
+        assert not _FAKE_AGENT_CHILDREN, "a fake ACP agent child survived the test module"
         print("OK: ACP SDK pipe tests pass")
     finally:
+        asyncio.create_subprocess_exec = real_create_subprocess_exec
+        asyncio.run = real_asyncio_run
         for key, value in old_ipc_env.items():
             if value is None:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        assert not _FAKE_AGENT_CHILDREN, "a fake ACP agent child survived the test module"
 
 
 if __name__ == "__main__":

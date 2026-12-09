@@ -28,6 +28,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
@@ -39,6 +40,7 @@ sys.path.insert(0, str(SCRIPTS))
 import goalflight_watch  # noqa: E402
 import goalflight_dispatch  # noqa: E402
 import goalflight_dispatch_paths  # noqa: E402
+import goalflight_journal  # noqa: E402
 import goalflight_steer_mailbox  # noqa: E402
 import goalflight_terminal  # noqa: E402
 
@@ -46,7 +48,7 @@ import goalflight_terminal  # noqa: E402
 CODEX_BANNER_14 = (
     "OpenAI Codex v0.137.0\n"
     "--------\n"
-    "workdir: /Users/simonrowland/Repos/goal-flight\n"
+    "workdir: /Users/example-user/Repos/goal-flight\n"
     "model: gpt-5.5\n"
     "provider: openai\n"
     "approval: never\n"
@@ -144,7 +146,8 @@ def _run_watcher(
         # existing-status half of that startup contract.
         if not status.exists():
             status.write_text("{}\n", encoding="utf-8")
-    env = _watcher_env(status)
+    project = project_root or ROOT
+    env = _owned_watcher_env(status, dispatch_id, worker_pid, project_root=project)
     t0 = time.time()
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=40, env=env)
     elapsed = time.time() - t0
@@ -166,6 +169,43 @@ def _watcher_env(status: Path) -> dict[str, str]:
     env["GOALFLIGHT_MESSAGES_DIR"] = str(status.parent / "messages")
     env["GOALFLIGHT_WAKE_LEDGER_DIR"] = str(status.parent / "wake-ledger")
     env["GOAL_FLIGHT_PIDFILE_DIR"] = str(status.parent / "pids")
+    return env
+
+
+def _owned_watcher_env(
+    status: Path,
+    dispatch_id: str,
+    worker_pid: int,
+    *,
+    project_root: Path = ROOT,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    env = dict(base_env) if base_env is not None else _watcher_env(status)
+    owner_label = "watch-prompt-echo-test-controller"
+    # b-650-ownerless-attempts.md: watcher terminal tests need the dispatch-time owner.
+    with patch.dict(os.environ, env, clear=False):
+        authority = goalflight_journal.open_or_create_journal(project_root)
+        owner = authority.claim_or_renew_lease(
+            owner_label, principal={"principal_id": owner_label}
+        )
+        assert owner.committed and owner.value is not None, owner
+        prepared = authority.prepare_attempt(
+            dispatch_id,
+            owner_controller_label=owner_label,
+            owner_session_nonce=owner.value.nonce,
+        )
+        assert prepared.committed and prepared.value is not None, prepared
+        started = authority.start_attempt(
+            prepared.value.attempt_id, prepared.value.launch_token
+        )
+        assert started.committed, started
+        claimed = goalflight_watch.goalflight_ledger.claim_attempt_running(
+            project_root, dispatch_id, worker_pid
+        )
+        assert claimed.lifecycle_state == goalflight_journal.ATTEMPT_RUNNING, claimed
+    env["GOALFLIGHT_PROJECT_ROOT"] = str(project_root)
+    env["GOALFLIGHT_CONTROLLER_LABEL"] = owner_label
+    env["GOALFLIGHT_CONTROLLER_LEASE_NONCE"] = owner.value.nonce
     return env
 
 
@@ -825,7 +865,8 @@ def test_quiet_result_does_not_kill_a_worker_that_is_still_active() -> None:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            env=_watcher_env(status),
+            # b-650-ownerless-attempts.md: keep the owning attempt for live RESULT handling.
+            env=_owned_watcher_env(status, dispatch_id, worker.pid),
         )
         try:
             _wait_for_status_matching(
@@ -895,6 +936,8 @@ def test_result_candidate_survives_ordinary_tail_growth_until_discard() -> None:
                 start_new_session=True,
                 env=env,
             )
+        # b-650-ownerless-attempts.md: model the recorded owner for live terminal handling.
+        env = _owned_watcher_env(status, dispatch_id, worker.pid, base_env=env)
         watcher_args = _watcher_command(
             tail=tail,
             status=status,
@@ -1033,6 +1076,8 @@ def test_recovery_watcher_reloads_same_mtime_atomic_prompt_replacement() -> None
         finally:
             sink.close()
 
+        # b-650-ownerless-attempts.md: recovery terminalization requires its recorded owner.
+        watcher_env = _owned_watcher_env(status, dispatch_id, worker.pid)
         watcher_cmd = _watcher_command(
             tail=tail,
             status=status,
@@ -1046,7 +1091,7 @@ def test_recovery_watcher_reloads_same_mtime_atomic_prompt_replacement() -> None
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            env=_watcher_env(status),
+            env=watcher_env,
         )
         try:
             _wait_for_status_matching(
@@ -1209,6 +1254,8 @@ def test_prompt_reload_does_not_resurrect_same_offset_vetoed_candidate() -> None
         finally:
             sink.close()
 
+        # b-650-ownerless-attempts.md: prompt reload terminalization requires its recorded owner.
+        watcher_env = _owned_watcher_env(status, dispatch_id, worker.pid)
         watcher = subprocess.Popen(
             _watcher_command(
                 tail=tail,
@@ -1223,7 +1270,7 @@ def test_prompt_reload_does_not_resurrect_same_offset_vetoed_candidate() -> None
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
-            env=_watcher_env(status),
+            env=watcher_env,
         )
         output_lines: list[str] = []
         discard_seen = threading.Event()
@@ -1480,42 +1527,41 @@ def test_superseded_terminal_does_not_project_task_completion() -> None:
         assert json.loads(derived.stdout)["items"][0]["derived_status"] == "pending"
 
 
-PYNEC_OBSERVED_TAIL = """
-RESULT: W-pynec-fixes-2
-- `short_dipole`: max_gain_dbi `1.7496324917822492`, directivity/gain linear `1.4961090471558036`
-- `half_wave_dipole`: max_gain_dbi `2.17743874914555`, directivity/gain linear `1.6509878413064911`
-- `small_loop_screen`: max_gain_dbi `1.7429620750016896`, gain linear `1.4938129068081143`
-- Grading remains honestly `BLOCKED(pynec-source-unresolved)` / `REPORT_ONLY`; no literature numbers fabricated.
+BARE_COMPLETE_OBSERVED_TAIL = """
+RESULT: W-sample-task-2
+- The fixture contains a generic summary line.
+- A second line confirms this is synthetic parser input.
+- Follow-up review remains pending; no unsupported result is claimed.
 
-COMPLETE: W-pynec-fixes-2
+COMPLETE: W-sample-task-2
 
-No commit made. `GOALFLIGHT_STEER_FILE` was unset in this process, so no steer ack was possible.
+Additional output after the marker does not change its result.
 
 """
 
-RF_B5_OBSERVED_TRAILER = """- [live-grade-2026-06-11-round5.md](/Users/simonrowland/Repos/kiln/docs-private/research/2026-06-11-battery-blast/rf-b5/live-grade-2026-06-11-round5.md)
+STATUS_COMPLETE_OBSERVED_TRAILER = """- [sample-report.md](docs/example/sample-report.md)
 
 Verification:
-- `PYTHONPATH=$PWD:$HOME/Repos python3 -m pytest templates/tests/test_analytic_plasma_decks.py -q`
-- `48 passed, 11 skipped`
+- `python3 -m pytest tests/example_parser.py -q`
+- `2 passed`
 - `git diff --check` clean
 
-Production controller should run production RF-B5 variants: base, half-ne, double-ne, double-b, flip-b, vacuum, then grade with `grade_rf_faraday_openpmd` in an environment with `h5py`.
+Controller review can check the configured examples in sequence and report any missing input.
 
-FARR/PyNEC files were not touched; FARR P1 must align to this family Faraday sign convention in follow-up.
+No source files outside the selected tests were touched; follow-up can confirm the shared parser rule.
 
 """
 
-SYNCHRAD_OBSERVED_TAIL = """- Run-spec env coverage.
-- No-device fail-closed test without real `pyopencl`.
+BACKTICK_COMPLETE_OBSERVED_TAIL = """- Environment-configuration coverage.
+- Missing-dependency fail-closed behavior.
 
 Verification:
-- `PYTHONPATH=$PWD:$HOME/Repos python3 -m pytest templates/tests/test_rf_synchrad_larmor.py -q` -> `12 passed in 0.75s`
+- `python3 -m pytest tests/example_configuration.py -q` -> `3 passed`
 - `git diff --check` clean for target files.
-- `RESULT: W-synchrad-ctx pytest exit=0`
-- `COMPLETE: W-synchrad-ctx tests`
+- `RESULT: W-sample-task-4 pytest exit=0`
+- `COMPLETE: W-sample-task-4 tests`
 
-No live SynchRad run. No commit. `$GOALFLIGHT_STEER_FILE` was unset in tool env, so no steer messages to ack.
+No external service was contacted.
 
 """
 
@@ -2142,6 +2188,10 @@ def test_restored_same_prompt_signature_reenables_classification() -> None:
             [sys.executable, "-c", "import time; time.sleep(30)"],
             start_new_session=True,
         )
+        # b-650-ownerless-attempts.md: dead-worker classification uses its recorded attempt owner.
+        watcher_env = _owned_watcher_env(
+            status, "prompt-provenance-restored", worker.pid
+        )
         cmd = _watcher_command(
             tail=tail,
             status=status,
@@ -2155,7 +2205,7 @@ def test_restored_same_prompt_signature_reenables_classification() -> None:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env=_watcher_env(status),
+            env=watcher_env,
         )
         try:
             _wait_for_status_matching(status, lambda payload: payload.get("state") == "running")
@@ -2649,6 +2699,17 @@ def test_dead_path_attention_only_own_final_unquoted_line() -> None:
         assert trailer_payload.get("state") == "blocked", f"trailer {kind}: {trailer_payload}"
         assert trailer_term.get("kind") == kind, f"trailer {kind}: {trailer_term}"
         assert trailer_term.get("text") == excerpt, f"trailer {kind}: {trailer_term}"
+
+
+def test_dead_path_rejects_quoted_dispatch_bound_complete() -> None:
+    dispatch_id = "watch-quoted-bound-complete"
+    rc, _elapsed, term, payload = _run_dead_worker_tail(
+        f"worker copied prior output\n> !COMPLETE: {dispatch_id} — quoted example\n",
+        dispatch_id=dispatch_id,
+    )
+    assert rc == 1, f"quoted dispatch-bound COMPLETE must not complete, got {payload}"
+    assert payload.get("state") == "worker_dead", payload
+    assert not term, term
 
 
 def _attention_surface_bundle(tail_text: str, dispatch_id: str) -> dict:
@@ -3774,15 +3835,15 @@ def case_dead_pid_usage_limit_mentions_with_failure_markers_stay_blocked() -> No
 
 def case_worker_dead_final_reconciliation_observed_shapes() -> None:
     cases = [
-        ("pynec bare complete", PYNEC_OBSERVED_TAIL, "W-pynec-fixes-2"),
+        ("bare completion marker", BARE_COMPLETE_OBSERVED_TAIL, "W-sample-task-2"),
         (
-            "rf status complete",
-            "STATUS: COMPLETE: W-rf-b5-round5\n"
+            "status completion marker",
+            "STATUS: COMPLETE: W-sample-task-3\n"
             + "".join(f"post-marker summary line {idx}\n" for idx in range(1, 13))
-            + RF_B5_OBSERVED_TRAILER,
-            "W-rf-b5-round5",
+            + STATUS_COMPLETE_OBSERVED_TRAILER,
+            "W-sample-task-3",
         ),
-        ("synchrad bullet backtick complete", SYNCHRAD_OBSERVED_TAIL, "W-synchrad-ctx tests"),
+        ("bullet completion marker", BACKTICK_COMPLETE_OBSERVED_TAIL, "W-sample-task-4 tests"),
     ]
     for label, tail_text, expected_text in cases:
         rc, _elapsed, term, payload = _run_dead_worker_tail(tail_text)
@@ -4239,6 +4300,7 @@ def main() -> None:
     case_dead_pid_unbound_attention_markers_block_not_die()
     test_worker_dead_reason_does_not_claim_no_evidence_for_blocked_transcript()
     test_dead_path_attention_only_own_final_unquoted_line()
+    test_dead_path_rejects_quoted_dispatch_bound_complete()
     test_list_item_blocked_is_not_an_escalation_on_any_surface()
     test_quoted_and_mid_tail_blocked_are_not_harvest_or_outbox_escalations()
     test_genuine_last_line_blocked_still_terminalizes_and_headlines()

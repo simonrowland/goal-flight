@@ -3125,10 +3125,12 @@ class GoalflightAcpConnection:
     pass_fds: tuple[int, ...] = ()
     lock_holder: str | None = None
     lock_holder_warning: str | None = None
+    engine_pid: int | None = None
     reusable: bool = True
     last_active: float = field(default_factory=time.time)
     session_reset: bool = False
     _started_identity: dict[str, Any] | None = None
+    _credential_env: dict[str, str] | None = None
     _stderr_task: asyncio.Task | None = None
     _registered: bool = False
     # Set when the runner intentionally DETACHES this worker on a non-destructive
@@ -3186,6 +3188,7 @@ class GoalflightAcpConnection:
 
     async def new_session(self, cwd: str, timeout: float = 60.0) -> str:
         require_acp_sdk()
+        self._recheck_grok_binding(cwd)
         self.cwd = cwd
         try:
             response = await asyncio.wait_for(
@@ -3206,6 +3209,7 @@ class GoalflightAcpConnection:
     ) -> str:
         """Resume an existing ACP session. Reuses the recorded id; never forks."""
         require_acp_sdk()
+        self._recheck_grok_binding(cwd)
         self.cwd = cwd
         loader = getattr(self.conn, "load_session", None)
         if loader is None:
@@ -3228,6 +3232,18 @@ class GoalflightAcpConnection:
         loaded = getattr(response, "session_id", None) or session_id
         self.acp_session_id = loaded
         return self.acp_session_id
+
+    def _recheck_grok_binding(self, cwd: str) -> None:
+        try:
+            import goalflight_dispatch
+
+            goalflight_dispatch.bind_grok_worker_credentials(
+                self._credential_env or {}, cwd=cwd, agent_label=self.agent
+            )
+        except Exception as exc:
+            raise AcpError(
+                f"ACP session cwd credential admission refused: {exc}"
+            ) from exc
 
     async def session_new(self, cwd: str, timeout: float = 60.0) -> str:
         return await self.new_session(cwd, timeout=timeout)
@@ -3508,6 +3524,7 @@ async def spawn_acp_connection(
     permission_user_timeout_s: float | None = None,
     context_mode: bool = True,
     os_sandbox: str = OS_SANDBOX_OFF,
+    cursor_data_dir: str | None = None,
     env: dict[str, str] | None = None,
     pass_fds: tuple[int, ...] = (),
 ) -> GoalflightAcpConnection:
@@ -3545,6 +3562,7 @@ async def spawn_acp_connection(
         os_sandbox=os_sandbox,
         agent=agent,
         environment=child_env,
+        cursor_data_dir=cursor_data_dir,
     )
     # Inject a DEDICATED goal-flight provenance marker into the spawned shim's
     # environment. This GUARANTEES every goal-flight-launched shim is positively
@@ -3555,6 +3573,21 @@ async def spawn_acp_connection(
     # non-claude-acp agents) so the guarantee can't be defeated by an agent-type
     # branch drifting out of sync.
     child_env[GOALFLIGHT_ACP_SHIM_OWNER_ENV] = _shim_owner_marker()
+    try:
+        import goalflight_dispatch
+
+        child_env = goalflight_dispatch.bind_grok_worker_credentials(
+            child_env, cwd=cwd, agent_label=agent
+        )
+    except Exception as exc:
+        if isinstance(exc, AcpError):
+            raise
+        if type(exc).__name__ == "DispatchUsageError":
+            raise AcpError(str(exc)) from exc
+        raise AcpError(
+            "ACP account admission could not be verified before spawn: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
     proc = await asyncio.create_subprocess_exec(
         sandboxed.command,
         *sandboxed.args,
@@ -3707,9 +3740,15 @@ async def spawn_acp_connection(
             os_sandbox=sandboxed.profile,
             os_sandbox_metadata=sandboxed.metadata(),
             cwd=cwd,
+            _credential_env=dict(child_env),
             pass_fds=validated_pass_fds,
             lock_holder=lock_holder,
             lock_holder_warning=lock_holder_warning,
+            engine_pid=(
+                proc.pid
+                if lock_holder == "native" and not sandboxed.enabled
+                else None
+            ),
         )
     except Exception as exc:
         try:

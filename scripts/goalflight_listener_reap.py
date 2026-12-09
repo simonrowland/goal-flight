@@ -87,7 +87,7 @@ def listener_processes_by_nonce(project_root: Path) -> dict[str, list[dict[str, 
         return None
     try:
         result = subprocess.run(
-            ["ps", "-axo", "pid=,uid=,comm="],
+            ["ps", "-axo", "pid=,uid=,stat=,comm="],
             capture_output=True,
             text=True,
             timeout=PS_TIMEOUT_S,
@@ -107,13 +107,13 @@ def listener_processes_by_nonce(project_root: Path) -> dict[str, list[dict[str, 
 
     found: dict[str, list[dict[str, object]]] = {}
     for line in listing.splitlines():
-        columns = line.split(None, 2)
-        if len(columns) != 3 or not columns[0].isdigit() or not columns[1].isdigit():
+        columns = line.split(None, 3)
+        if len(columns) != 4 or not columns[0].isdigit() or not columns[1].isdigit():
             continue
         pid = int(columns[0])
-        if int(columns[1]) != current_uid or not goalflight_wake._is_python_interpreter(
-            columns[2]
-        ):
+        if int(columns[1]) != current_uid or columns[2].upper().startswith("Z"):
+            continue
+        if not goalflight_wake._is_python_interpreter(columns[3]):
             continue
         identity = goalflight_compat.process_start_identity(pid)
         if not isinstance(identity, dict) or not identity.get("start_token"):

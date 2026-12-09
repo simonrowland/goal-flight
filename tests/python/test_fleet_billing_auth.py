@@ -460,7 +460,7 @@ def test_remote_auth_probe_uses_node_venv_python() -> None:
         _fixture_fleet(fleet_dir, node_id="remote-node")
         fleet_doc = fleet.read_json(fleet_dir / "fleet.json")
         node = fleet_doc["nodes"]["remote-node"]
-        node["ssh"] = {"alias": "mac-studio-test", "hostname": "10.0.0.10"}
+        node["ssh"] = {"alias": "studio.example", "hostname": "10.0.0.10"}
         node["state_dir"] = "/Users/dev/.goal-flight"
         fleet._atomic_write_json(fleet_dir / "fleet.json", fleet_doc)
 
@@ -478,6 +478,119 @@ def test_remote_auth_probe_uses_node_venv_python() -> None:
         )
 
 
+def test_remote_auth_probe_passes_provider_for_short_account_key() -> None:
+    captured: list[list[str]] = []
+
+    def ssh_runner(argv: list[str]) -> tuple[int, str, str]:
+        captured.append(list(argv))
+        return (
+            0,
+            json.dumps(
+                {
+                    "schema": billing.AUTH_PROBE_SCHEMA,
+                    "account_key": "openai/000001",
+                    "provider": "openai",
+                    "status": "green",
+                }
+            ),
+            "",
+        )
+
+    with tempfile.TemporaryDirectory() as td:
+        fleet_dir = Path(td) / "fleet"
+        _fixture_fleet(fleet_dir, node_id="remote-node")
+        fleet_doc = fleet.read_json(fleet_dir / "fleet.json")
+        fleet_doc["nodes"]["remote-node"]["ssh"] = {
+            "alias": "studio.example",
+            "hostname": "10.0.0.10",
+        }
+        fleet._atomic_write_json(fleet_dir / "fleet.json", fleet_doc)
+        billing_doc = {
+            "accounts": [{"account_key": "000001", "provider": "openai"}]
+        }
+
+        result = billing.run_node_auth_probe(
+            fleet_dir,
+            "remote-node",
+            "000001",
+            billing_doc=billing_doc,
+            ssh_runner=ssh_runner,
+            write_artifact=False,
+        )
+
+        assert_true("remote auth command ran", bool(captured))
+        assert_true(
+            "provider is encoded in existing account-key form",
+            "--account-key openai/000001" in captured[0][-1],
+        )
+        assert_true("controller account key restored", result["account_key"] == "000001")
+        assert_true("provider preserved", result["provider"] == "openai")
+
+
+def test_remote_auth_probe_refuses_version_mismatch_clearly() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        fleet_dir = Path(td) / "fleet"
+        _fixture_fleet(fleet_dir, node_id="remote-node")
+        fleet_doc = fleet.read_json(fleet_dir / "fleet.json")
+        fleet_doc["nodes"]["remote-node"]["ssh"] = {
+            "alias": "studio.example",
+            "hostname": "10.0.0.10",
+        }
+        fleet._atomic_write_json(fleet_dir / "fleet.json", fleet_doc)
+
+        try:
+            billing.run_node_auth_probe(
+                fleet_dir,
+                "remote-node",
+                "000001",
+                billing_doc={
+                    "accounts": [{"account_key": "000001", "provider": "openai"}]
+                },
+                ssh_runner=lambda _argv: (
+                    69,
+                    "",
+                    "node code too old or wire-incompatible: node VERSION=1.7.4, "
+                    "controller VERSION=1.7.5; run: git -C /srv/goal-flight pull --ff-only",
+                ),
+                write_artifact=False,
+            )
+            assert_true("version mismatch must refuse", False)
+        except ValueError as exc:
+            assert_true("clear version refusal", "node code too old" in str(exc))
+            assert_true("update command included", "git -C" in str(exc))
+
+
+def test_remote_auth_probe_refuses_version_preflight_timeout() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        fleet_dir = Path(td) / "fleet"
+        _fixture_fleet(fleet_dir, node_id="remote-node")
+        fleet_doc = fleet.read_json(fleet_dir / "fleet.json")
+        fleet_doc["nodes"]["remote-node"]["ssh"] = {
+            "alias": "studio.example",
+            "hostname": "10.0.0.10",
+        }
+        fleet._atomic_write_json(fleet_dir / "fleet.json", fleet_doc)
+
+        try:
+            billing.run_node_auth_probe(
+                fleet_dir,
+                "remote-node",
+                "000001",
+                billing_doc={
+                    "accounts": [{"account_key": "000001", "provider": "openai"}]
+                },
+                ssh_runner=lambda _argv: (
+                    124,
+                    "",
+                    "node unreachable: VERSION preflight timed out after 8s",
+                ),
+                write_artifact=False,
+            )
+            assert_true("version preflight timeout must refuse", False)
+        except ValueError as exc:
+            assert_true("clear unreachable refusal", "node unreachable" in str(exc))
+
+
 def test_tooling_auth_probe_is_inconclusive_not_red() -> None:
     payload = billing.run_local_auth_probe(
         "openai/default",
@@ -492,7 +605,7 @@ def test_remote_tooling_probe_reprobes_instead_of_cached_red() -> None:
         _fixture_fleet(fleet_dir, node_id="remote-node")
         fleet_doc = fleet.read_json(fleet_dir / "fleet.json")
         node = fleet_doc["nodes"]["remote-node"]
-        node["ssh"] = {"alias": "mac-studio-test", "hostname": "10.0.0.10"}
+        node["ssh"] = {"alias": "studio.example", "hostname": "10.0.0.10"}
         node["state_dir"] = "/Users/dev/.goal-flight"
         fleet._atomic_write_json(fleet_dir / "fleet.json", fleet_doc)
 
@@ -543,7 +656,7 @@ def test_remote_auth_denied_json_can_cache_red() -> None:
         _fixture_fleet(fleet_dir, node_id="remote-node")
         fleet_doc = fleet.read_json(fleet_dir / "fleet.json")
         node = fleet_doc["nodes"]["remote-node"]
-        node["ssh"] = {"alias": "mac-studio-test", "hostname": "10.0.0.10"}
+        node["ssh"] = {"alias": "studio.example", "hostname": "10.0.0.10"}
         fleet._atomic_write_json(fleet_dir / "fleet.json", fleet_doc)
 
         result = billing.link_account_to_node(
@@ -738,6 +851,9 @@ def main() -> None:
         test_account_unlink_removes_link_and_artifact,
         test_doctor_cli_fleet_json,
         test_remote_auth_probe_uses_node_venv_python,
+        test_remote_auth_probe_passes_provider_for_short_account_key,
+        test_remote_auth_probe_refuses_version_mismatch_clearly,
+        test_remote_auth_probe_refuses_version_preflight_timeout,
         test_tooling_auth_probe_is_inconclusive_not_red,
         test_remote_tooling_probe_reprobes_instead_of_cached_red,
         test_remote_auth_denied_json_can_cache_red,

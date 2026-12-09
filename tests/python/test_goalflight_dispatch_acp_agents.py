@@ -10,6 +10,7 @@ import io
 import json
 import os
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -85,6 +86,201 @@ def _base_acp_args(tmp: Path, *, agent: str, dispatch_id: str) -> SimpleNamespac
     )
 
 
+def _git_identity_test_repo(tmp_path: Path) -> tuple[Path, Path, Path]:
+    project = tmp_path / "project"
+    operator_home = tmp_path / "operator-home"
+    worker_home = tmp_path / "worker-home"
+    project.mkdir()
+    operator_home.mkdir()
+    worker_home.mkdir()
+    subprocess.run(
+        ["git", "init", str(project)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (operator_home / ".gitconfig").write_text(
+        "[user]\n"
+        "\tname = Operator Test\n"
+        "\temail = operator-test@example.invalid\n",
+        encoding="utf-8",
+    )
+    return project, operator_home, worker_home
+
+
+def _assert_git_identity(
+    cwd: Path, env: dict[str, str], *, name: str, email: str,
+) -> None:
+    for variable in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
+        result = subprocess.run(
+            ["git", "var", variable],
+            cwd=cwd,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert result.stdout.startswith(f"{name} <{email}> "), result.stdout
+
+
+def test_worker_git_identity_survives_account_home_for_all_engine_shapes(
+    tmp_path, monkeypatch,
+) -> None:
+    project, operator_home, worker_home = _git_identity_test_repo(tmp_path)
+    monkeypatch.setenv("HOME", str(operator_home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+
+    identity = dispatch_mod._worker_git_identity_env(project)
+    assert identity == {
+        "GIT_AUTHOR_NAME": "Operator Test",
+        "GIT_AUTHOR_EMAIL": "operator-test@example.invalid",
+        "GIT_COMMITTER_NAME": "Operator Test",
+        "GIT_COMMITTER_EMAIL": "operator-test@example.invalid",
+    }
+
+    account_env = {"HOME": str(worker_home), **identity}
+    for agent in ("codex", "grok-code", "grok-research", "cursor", "muse"):
+        worker_env = os.environ.copy()
+        worker_env.update(account_env)
+        _assert_git_identity(
+            project,
+            worker_env,
+            name="Operator Test",
+            email="operator-test@example.invalid",
+        )
+
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GOALFLIGHT_DISPATCH_DIR", str(tmp_path / "dispatch"))
+    captured: dict[str, dict[str, str]] = {}
+
+    async def fake_run(cfg):
+        captured[cfg.agent] = goalflight_acp_run._worker_spawn_env(cfg, None)
+        return {
+            "state": "complete",
+            "dispatch_id": cfg.dispatch_id,
+            "agent": cfg.agent,
+            "worker_pid": None,
+            "worker_alive": False,
+        }
+
+    monkeypatch.setattr(goalflight_acp_run, "run_acp_dispatch", fake_run)
+    for agent in ("codex-acp", "grok-acp", "cursor", "claude"):
+        args = _base_acp_args(
+            project, agent=agent, dispatch_id=f"identity-{agent}",
+        )
+        args.project_root = str(project)
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert dispatch_mod._run_acp_shape(
+                args,
+                base=tmp_path / "dispatch",
+                account_env=account_env,
+            ) == 0
+        worker_env = captured[agent]
+        assert worker_env["HOME"] == str(worker_home)
+        _assert_git_identity(
+            project,
+            worker_env,
+            name="Operator Test",
+            email="operator-test@example.invalid",
+        )
+
+
+def test_worker_git_identity_resolution_refuses_missing_config(tmp_path, monkeypatch) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    subprocess.run(
+        ["git", "init", str(project)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "empty.gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+
+    try:
+        dispatch_mod._worker_git_identity_env(project)
+    except dispatch_mod.DispatchUsageError as exc:
+        assert "Git user.name and user.email must both resolve" in str(exc)
+        assert "refusing to launch worker" in str(exc)
+    else:
+        raise AssertionError("dispatch accepted a missing Git identity")
+
+
+def test_launch_shapes_refuse_missing_git_identity(tmp_path, monkeypatch, capsys) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    subprocess.run(
+        ["git", "init", str(project)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "empty.gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GOALFLIGHT_DISPATCH_DIR", str(tmp_path / "dispatch"))
+    monkeypatch.setenv("GOALFLIGHT_JOURNAL_DIR", str(tmp_path / "journal"))
+    monkeypatch.setenv("GOALFLIGHT_MESSAGES_DIR", str(tmp_path / "messages"))
+    monkeypatch.setenv("GOALFLIGHT_TASK_STORE", str(tmp_path / "task-store"))
+    monkeypatch.setenv("GOALFLIGHT_WAKE_LEDGER", str(tmp_path / "wake.jsonl"))
+    monkeypatch.setenv("GOALFLIGHT_PIDFILE_DIR", str(tmp_path / "pids"))
+    monkeypatch.setenv("GOALFLIGHT_CAPACITY_CONF", "/dev/null")
+    monkeypatch.delenv("GOALFLIGHT_DISPATCH_ID", raising=False)
+    for key in dispatch_mod._WORKER_GIT_IDENTITY_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+    async def unexpected_worker(_cfg):
+        raise AssertionError("worker launched without a Git identity")
+
+    monkeypatch.setattr(goalflight_acp_run, "run_acp_dispatch", unexpected_worker)
+    monkeypatch.setattr(
+        dispatch_mod,
+        "_spawn_daemonized_process",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("worker launched without a Git identity")
+        ),
+    )
+    launches = (
+        (
+            "bash",
+            ["--shape", "bash", "--agent", "test-worker"],
+            ["--", sys.executable, "-c", "raise SystemExit(0)"],
+        ),
+        ("acp", ["--shape", "acp", "--agent", "codex-acp"], []),
+    )
+    for name, shape_args, raw_args in launches:
+        dispatch_id = f"missing-git-identity-{name}"
+        code = dispatch_mod.main(
+            [
+                "--unregistered-forced",
+                *shape_args,
+                "--cwd", str(project),
+                "--in-place",
+                "--foreground",
+                "--dispatch-id", dispatch_id,
+                "--prompt", "identity refusal probe",
+                "--tail", str(tmp_path / f"{dispatch_id}.tail"),
+                "--status-json", str(tmp_path / f"{dispatch_id}.status.json"),
+                *raw_args,
+            ]
+        )
+        captured = capsys.readouterr()
+        output = captured.out + captured.err
+        assert code == 64, output
+        assert "Git user.name and user.email must both resolve" in output
+        assert "refusing to launch worker" in output
+
+
 def _make_repo(root: Path) -> Path:
     repo = root / "repo"
     repo.mkdir()
@@ -154,6 +350,81 @@ def test_build_acp_cfg_agent_liveness_defaults() -> None:
             + "\n\n"
             + dispatch_mod.RESUME_CONTRACT_SUPERSESSION_PREAMBLE
         )
+
+
+def test_acp_commit_custody_preamble_tracks_write_mode_and_resume(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GOALFLIGHT_DISPATCH_DIR", str(tmp_path / "dispatch"))
+    monkeypatch.delenv("GOALFLIGHT_REMOTE_CI_CONFIG", raising=False)
+
+    writable = _base_acp_args(
+        tmp_path, agent="codex-acp", dispatch_id="custody-writable",
+    )
+    writable.prompt = "Commit with explicit pathspecs."
+    writable_cfg = dispatch_mod._build_acp_cfg(
+        writable,
+        status_json=tmp_path / "dispatch" / "custody-writable.status.json",
+    )
+    assert dispatch_mod.COMMIT_CUSTODY_PREAMBLE in writable_cfg.prompt_text
+    assert "Your commit is the review subject" in writable_cfg.prompt_text
+
+    no_commit = _base_acp_args(
+        tmp_path, agent="codex-acp", dispatch_id="custody-no-commit",
+    )
+    no_commit.prompt = "Make the requested fix; do not commit."
+    no_commit_cfg = dispatch_mod._build_acp_cfg(
+        no_commit,
+        status_json=tmp_path / "dispatch" / "custody-no-commit.status.json",
+    )
+    assert dispatch_mod.COMMIT_CUSTODY_PREAMBLE in no_commit_cfg.prompt_text
+    assert "Make the requested fix; do not commit." in no_commit_cfg.prompt_text
+    assert (
+        "Your commit is the review subject"
+        in no_commit_cfg.prompt_text
+    )
+    assert (
+        "If your brief explicitly says not to commit, do not commit."
+        in no_commit_cfg.prompt_text
+    )
+
+    read_only = _base_acp_args(
+        tmp_path, agent="codex-acp", dispatch_id="custody-read-only",
+    )
+    read_only.prompt = "Review the change and report findings."
+    read_only.read_only = True
+    read_only_cfg = dispatch_mod._build_acp_cfg(
+        read_only,
+        status_json=tmp_path / "dispatch" / "custody-read-only.status.json",
+    )
+    assert dispatch_mod.COMMIT_CUSTODY_PREAMBLE not in read_only_cfg.prompt_text
+
+    resumed = _base_acp_args(
+        tmp_path, agent="codex-acp", dispatch_id="custody-resume",
+    )
+    resumed.parent_dispatch_id = "custody-parent"
+    resumed.prompt = "Commit with explicit pathspecs."
+    resumed_cfg = dispatch_mod._build_acp_cfg(
+        resumed,
+        status_json=tmp_path / "dispatch" / "custody-resume.status.json",
+    )
+    assert dispatch_mod.RESUME_CONTRACT_SUPERSESSION_PREAMBLE in resumed_cfg.prompt_text
+    assert dispatch_mod.COMMIT_CUSTODY_PREAMBLE in resumed_cfg.prompt_text
+
+    resumed_read_only = _base_acp_args(
+        tmp_path, agent="codex-acp", dispatch_id="custody-resume-read-only",
+    )
+    resumed_read_only.parent_dispatch_id = "custody-parent"
+    resumed_read_only.prompt = "Review the change and report findings."
+    resumed_read_only.read_only = True
+    resumed_read_only_cfg = dispatch_mod._build_acp_cfg(
+        resumed_read_only,
+        status_json=tmp_path / "dispatch" / "custody-resume-read-only.status.json",
+    )
+    assert dispatch_mod.RESUME_CONTRACT_SUPERSESSION_PREAMBLE in resumed_read_only_cfg.prompt_text
+    assert dispatch_mod.COMMIT_CUSTODY_PREAMBLE not in resumed_read_only_cfg.prompt_text
 
 
 def test_macos_codex_acp_read_only_uses_shared_checkout() -> None:
@@ -274,7 +545,7 @@ def test_acp_help_describes_repository_worktree_pool() -> None:
 
 
 def test_direct_acp_entry_checks_floor_before_runner(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, capsys
 ) -> None:
     called = []
     monkeypatch.setattr(dispatch_mod, "_admit_dispatch_disk_floor", lambda: False)
@@ -290,6 +561,7 @@ def test_direct_acp_entry_checks_floor_before_runner(
 
     assert result == 75
     assert called == []
+    assert "NOT LAUNCHED: launch refused or failed before allocation or spawn" in capsys.readouterr().out
 
 
 def test_dispatcher_bound_acp_uses_one_seat_and_records_actual_cwd() -> None:
@@ -655,7 +927,7 @@ def test_detached_acp_launcher_propagates_child_dispatch_refusal(
         dispatch_mod.goalflight_compat, "pid_alive", lambda _pid: False
     )
     monkeypatch.setattr(
-        dispatch_mod, "_release_worktree_occupancy_lock", lambda *_args: None
+        dispatch_mod, "_release_worktree_occupancy_lock", lambda *_args, **_kwargs: None
     )
     monkeypatch.setattr(
         dispatch_mod, "_release_redispatch_store_lock", lambda *_args: None
@@ -703,6 +975,8 @@ def test_build_acp_cfg_injects_orientation_prompt_text(
         assert dispatch_mod.PROJECT_ORIENTATION_SCOPE_RULE in cfg.prompt_text
         assert "Do ACP work." in cfg.prompt_text
         assert dispatch_mod.SEARCH_SCOPE_PREAMBLE in cfg.prompt_text
+        assert "Stay inside your seat: never run `find`, `ls`, `du`, `grep`, `rg`, `fd`" in cfg.prompt_text
+        assert "Self-review means reading your own `git diff` / `git diff --cached`." in cfg.prompt_text
 
         args.no_orientation = True
         suppressed = dispatch_mod._build_acp_cfg(args, status_json=tmp / "suppressed.json")
@@ -711,7 +985,9 @@ def test_build_acp_cfg_injects_orientation_prompt_text(
             f"{dispatch_mod.WORKER_ONLY_PREAMBLE}\n\n"
             f"{dispatch_mod.SEARCH_SCOPE_PREAMBLE}\n\n"
             f"{dispatch_mod.SCOPE_GUARD_PREAMBLE}\n\n"
-            f"{dispatch_mod.INSTRUCTION_REFUSAL_PREAMBLE}\n\nDo ACP work.\n"
+            f"{dispatch_mod.INSTRUCTION_REFUSAL_PREAMBLE}\n\n"
+            f"{dispatch_mod.REMOTE_SHELL_PREAMBLE}\n\n"
+            f"{dispatch_mod.COMMIT_CUSTODY_PREAMBLE}\n\nDo ACP work.\n"
         )
         assert suppressed.original_prompt_file == str(prompt.resolve())
 
@@ -855,6 +1131,8 @@ def test_acp_inline_prompt_uses_same_assembled_prompt_path(
             f"{dispatch_mod.SEARCH_SCOPE_PREAMBLE}\n\n"
             f"{dispatch_mod.SCOPE_GUARD_PREAMBLE}\n\n"
             f"{dispatch_mod.INSTRUCTION_REFUSAL_PREAMBLE}\n\n"
+            f"{dispatch_mod.REMOTE_SHELL_PREAMBLE}\n\n"
+            f"{dispatch_mod.COMMIT_CUSTODY_PREAMBLE}\n\n"
             f"{args.prompt}"
         )
 
@@ -1365,7 +1643,7 @@ def _acp_cfg(tmp: Path, *, dispatch_id: str, status_json: Path, capacity_wait_s:
 
 @contextlib.contextmanager
 def _registered_acp_test_controller():
-    def stamp_controller(args, _project_root):
+    def stamp_controller(args, _project_root, *, allow_claim=True):
         args.controller_label = "acp-test"
         args.controller_session_id = "acp-test-session"
         args._controller_beacon_pid = 41001
@@ -1466,7 +1744,7 @@ def test_acp_prelaunch_refusals_are_delivered_to_launching_controller() -> None:
                 }
                 assert active_labels == {owner_label, "observer"}, active_labels
 
-                def stamp_controller(args, _project_root):
+                def stamp_controller(args, _project_root, *, allow_claim=True):
                     args.controller_label = owner_label
                     args.controller_session_id = owner_nonce
                     args._controller_beacon_pid = owner_pid
@@ -1776,6 +2054,7 @@ def _write_grok_resume_parent(
         "terminal_state": "complete",
         "project_root": str(repo),
         "worker_cwd": str(repo),
+        "hostname": socket.gethostname(),
         "worker_pid": None,
         "account": "seat-g",
         "effective_account": "seat-g",
@@ -2789,6 +3068,10 @@ def test_acp_resume_losing_sweep_race_refuses_and_terminalizes(
         lambda *_args, **_kwargs: (sys.executable, []),
     )
     monkeypatch.setattr(retention, "DISPATCH_ARTIFACT_BUDGET_BYTES", 0)
+    monkeypatch.setattr(
+        retention, "_scratch_process_group_alive",
+        lambda *_args, **_kwargs: False,
+    )
     legacy_scratch = tmp_path / "legacy-claude-scratch"
     legacy_scratch.mkdir()
     original_lock = dispatch_mod._resume_publication_lock
@@ -3249,6 +3532,7 @@ def _main_capture_for(agent: str) -> tuple[int, dict[str, object]]:
     old_run = dispatch_mod._run_acp_shape
     old_assign_session = dispatch_mod._ensure_assigned_engine_session
     old_auth_preflight = dispatch_mod._validate_claude_auth_before_attempt
+    old_git_identity = dispatch_mod._worker_git_identity_env
     old_state_dir = os.environ.get("GOALFLIGHT_STATE_DIR")
 
     class ShapeResolved(Exception):
@@ -3275,6 +3559,12 @@ def _main_capture_for(agent: str) -> tuple[int, dict[str, object]]:
             dispatch_mod._run_acp_shape = fake_run
             dispatch_mod._ensure_assigned_engine_session = stop_before_bash_launch
             dispatch_mod._validate_claude_auth_before_attempt = lambda *_args, **_kwargs: None
+            dispatch_mod._worker_git_identity_env = lambda *_args, **_kwargs: {
+                "GIT_AUTHOR_NAME": "Goal Flight Test",
+                "GIT_AUTHOR_EMAIL": "goalflight-test@example.invalid",
+                "GIT_COMMITTER_NAME": "Goal Flight Test",
+                "GIT_COMMITTER_EMAIL": "goalflight-test@example.invalid",
+            }
             sys.argv = [
                 "goalflight_dispatch.py",
                 "--agent",
@@ -3293,6 +3583,7 @@ def _main_capture_for(agent: str) -> tuple[int, dict[str, object]]:
             dispatch_mod._run_acp_shape = old_run
             dispatch_mod._ensure_assigned_engine_session = old_assign_session
             dispatch_mod._validate_claude_auth_before_attempt = old_auth_preflight
+            dispatch_mod._worker_git_identity_env = old_git_identity
             sys.argv = old_argv
             if old_state_dir is None:
                 os.environ.pop("GOALFLIGHT_STATE_DIR", None)
@@ -3369,6 +3660,16 @@ def test_claude_auth_preflight_refuses_before_attempt() -> None:
                     "_validate_claude_auth_before_attempt",
                     side_effect=fake_auth_preflight,
                 ),
+                    patch.object(
+                        dispatch_mod,
+                        "_worker_git_identity_env",
+                        return_value={
+                            "GIT_AUTHOR_NAME": "Goal Flight Test",
+                            "GIT_AUTHOR_EMAIL": "goalflight-test@example.invalid",
+                            "GIT_COMMITTER_NAME": "Goal Flight Test",
+                            "GIT_COMMITTER_EMAIL": "goalflight-test@example.invalid",
+                        },
+                    ),
                 patch.object(
                     dispatch_mod,
                     "_run_acp_shape",

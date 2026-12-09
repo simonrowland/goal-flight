@@ -431,6 +431,7 @@ def refresh_states(
             "probe_state": probe_state,
             "auth_state": auth_state,
             "used_percent": record.get("used_percent"),
+            "reset_at": record.get("reset_at"),
             "error": record.get("error"),
         }
     document = {"version": 1, "updated_at": current, "seats": seats}

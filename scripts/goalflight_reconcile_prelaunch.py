@@ -105,8 +105,18 @@ def _candidate(record: object) -> dict | None:
             )
             for row in rows:
                 raw_identity = row["worker_instance_json"]
-                if raw_identity and _has_value(json.loads(str(raw_identity))):
-                    return None
+                if raw_identity:
+                    worker = json.loads(str(raw_identity))
+                    if isinstance(worker, dict):
+                        # The journal also stores host and resume metadata here;
+                        # those fields do not prove that a worker process launched.
+                        worker = {
+                            key: value
+                            for key, value in worker.items()
+                            if key not in {"machine_id", "resume_metadata"}
+                        }
+                    if _has_value(worker):
+                        return None
     except Exception:
         return None
 

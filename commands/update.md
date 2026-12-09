@@ -132,6 +132,7 @@ unless the host skill path is a symlink; doctor JSON reports
    cursor-agent --version
    claude --version
    claude-code-cli-acp --version 2>&1 || npm list -g claude-code-cli-acp --depth=0
+   MUSE_NO_AUTO_UPDATE=1 muse --version
    ```
 
 3. Before each CLI update, run the idle preflight for that CLI. The helper
@@ -183,6 +184,7 @@ PY
    | cursor-agent | `cursor`, `cursor-agent` |
    | claude | `claude`, `claude-acp` |
    | claude-code-cli-acp | `claude`, `claude-acp` |
+   | muse | `muse` |
 
 4. Run each CLI's update command after its preflight passes or after
    explicit `--force`. Background-dispatch each — grok is ~5s, codex /
@@ -196,6 +198,7 @@ PY
    | cursor-agent | `cursor-agent update` |
    | claude | `claude update` |
    | claude-code-cli-acp | `npm update -g claude-code-cli-acp` |
+   | muse | `MUSE_SYNC_UPDATE=1 muse --version` (or re-run the Muse installer) |
 
 5. After each update completes, re-capture the version.
 

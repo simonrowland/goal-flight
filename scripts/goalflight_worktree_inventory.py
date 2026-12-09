@@ -2,7 +2,7 @@
 """Read-only census of git worktrees and the indexer load they create.
 
 Worktrees are cheap to make and invisible once made, so they accumulate silently.
-Measured 2026-08-23 on one box: `battery-tool-v2` held 456 registered worktrees
+Measured 2026-08-23 on one box: `sample-tool-v2` held 456 registered worktrees
 with 605 MB of `.git/worktrees` admin metadata, and none of them were prunable —
 git considered every one legitimate because the directories still existed.
 

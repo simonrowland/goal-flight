@@ -337,6 +337,31 @@ def test_worker_pids_are_loaded_from_each_state_root(tmp_path: Path) -> None:
     assert sources.pids == {501, 502, 503}
 
 
+def test_worker_pid_scan_skips_record_deleted_after_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state"
+    runs = state / "runs.d"
+    runs.mkdir(parents=True)
+    vanished = runs / "vanished.json"
+    survivor = runs / "survivor.json"
+    vanished.write_text('{"worker_pid": 501}', encoding="utf-8")
+    survivor.write_text('{"worker_pid": 502}', encoding="utf-8")
+    original = Path.read_text
+
+    def delete_during_read(path: Path, *args, **kwargs):
+        if path == vanished:
+            path.unlink()
+            raise FileNotFoundError(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", delete_during_read)
+    sources = census.worker_pid_sources([state])
+
+    assert sources.complete
+    assert sources.pids == {502}
+
+
 def test_npx_registration_resolves_only_invoked_cached_package_script(tmp_path: Path) -> None:
     package = tmp_path / ".npm" / "_npx" / "cache" / "node_modules" / "demo-mcp"
     (package / "dist").mkdir(parents=True)

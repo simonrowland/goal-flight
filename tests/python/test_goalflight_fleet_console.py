@@ -30,6 +30,28 @@ import goalflight_ledger
 LAST_FAST_PLANE_MEASUREMENT: dict[str, float | int] = {}
 
 
+def test_queue_summary_skips_entry_deleted_after_listing(tmp_path: Path) -> None:
+    queue = tmp_path / "dispatch-queue"
+    queue.mkdir()
+    vanished = queue / "vanished.json"
+    survivor = queue / "survivor.json"
+    vanished.write_text(json.dumps({"project_root": str(tmp_path), "agent": "codex"}))
+    survivor.write_text(json.dumps({"project_root": str(tmp_path), "agent": "claude"}))
+    original = Path.read_text
+
+    def delete_during_read(path: Path, *args, **kwargs):
+        if path == vanished:
+            path.unlink()
+            raise FileNotFoundError(path)
+        return original(path, *args, **kwargs)
+
+    with mock.patch.object(Path, "read_text", delete_during_read):
+        summary, total = F._queue_summary({"dispatch": {"state_dir": str(tmp_path)}})
+
+    assert total == 1
+    assert summary[str(tmp_path)]["depth"] == 1
+
+
 def assert_true(name: str, condition: bool) -> None:
     if not condition:
         raise AssertionError(name)
@@ -3031,7 +3053,7 @@ def test_controller_panel_lists_live_first_and_shows_retire_command() -> None:
                 principal={"principal_id": "battery-live"},
             )
             leftover = authority.claim_or_renew_lease(
-                "battery-tool-v2",
+                "sample-tool-v2",
                 principal={"principal_id": "battery-legacy"},
             )
             assert_true("live lease claimed", live.committed and live.value is not None)
@@ -3041,7 +3063,7 @@ def test_controller_panel_lists_live_first_and_shows_retire_command() -> None:
             assert live_lease is not None and leftover_lease is not None
             leftover_holder = F.goalflight_wake.register_lease_holder(
                 project_root,
-                controller_label="battery-tool-v2",
+                controller_label="sample-tool-v2",
                 lease_nonce=leftover_lease.nonce,
             )
             leftover_holder.close()
@@ -3103,13 +3125,13 @@ def test_controller_panel_lists_live_first_and_shows_retire_command() -> None:
         LAST_FAST_PLANE_MEASUREMENT["controller_panel_seconds"] = elapsed
         rows = fleet["controllers"]
         labels = [row["label"] for row in rows]
-        assert_true("both lease labels are projected", labels == ["battery-main", "battery-tool-v2"])
+        assert_true("both lease labels are projected", labels == ["battery-main", "sample-tool-v2"])
         assert_true("live controller is classified ALIVE", rows[0]["controller_liveness_state"] == "ALIVE")
         assert_true("legacy leftover is classified DEAD", rows[1]["controller_liveness_state"] == "DEAD")
         assert_true(
             "DEAD row carries the real retire command",
             rows[1]["retire_command"]
-            == "python3 scripts/goalflight_session_status.py --retire battery-tool-v2",
+            == "python3 scripts/goalflight_session_status.py --retire sample-tool-v2",
         )
         assert_true("live row has no retire command", rows[0]["retire_command"] is None)
         assert_true(
@@ -3128,7 +3150,7 @@ def test_controller_panel_aggregates_owned_workers_across_worktrees() -> None:
     """Owner labels roll up worktree projects without publishing their paths."""
     with tempfile.TemporaryDirectory() as td:
         temp_root = Path(td)
-        parent = (temp_root / "battery-tool-v2").resolve()
+        parent = (temp_root / "sample-tool-v2").resolve()
         worktree = (temp_root / "bt-adapter").resolve()
         parent.mkdir()
         subprocess.run(
@@ -3312,15 +3334,15 @@ def test_fast_plane_carries_cached_repo_identity_without_guessing_mutation_pair(
     """Registry cache is the only identity source; missing stays unknown."""
     with tempfile.TemporaryDirectory() as td:
         temp_root = Path(td)
-        clone_a = (temp_root / "battery-tool-v2").resolve()
+        clone_a = (temp_root / "sample-tool-v2").resolve()
         clone_b = (temp_root / "bt-verify").resolve()
         unlinked_a = (temp_root / "left" / "scratch").resolve()
         unlinked_b = (temp_root / "right" / "scratch").resolve()
-        kiln = (temp_root / "kiln").resolve()
-        for root in (clone_a, clone_b, unlinked_a, unlinked_b, kiln):
+        sample_repo = (temp_root / "sample-repo").resolve()
+        for root in (clone_a, clone_b, unlinked_a, unlinked_b, sample_repo):
             root.mkdir(parents=True)
-        shared = "github.com/timdrpp/battery-tool-v2"
-        kiln_identity = "github.com/simonrowland/kiln"
+        shared = "github.com/sample-org/sample-tool-v2"
+        sample_repo_identity = "github.com/simonrowland/sample-repo"
         registry = [
             {
                 "project_root": str(clone_a),
@@ -3345,10 +3367,10 @@ def test_fast_plane_carries_cached_repo_identity_without_guessing_mutation_pair(
                 "skill_version": "test",
             },
             {
-                "project_root": str(kiln),
+                "project_root": str(sample_repo),
                 "last_seen": "2030-01-01T00:00:00+00:00",
                 "skill_version": "test",
-                "repo_identity": kiln_identity,
+                "repo_identity": sample_repo_identity,
             },
         ]
         records = [
@@ -3360,7 +3382,7 @@ def test_fast_plane_carries_cached_repo_identity_without_guessing_mutation_pair(
                 "state": "running",
                 "classification": "expected_live",
             }
-            for root in (clone_a, clone_b, unlinked_a, unlinked_b, kiln)
+            for root in (clone_a, clone_b, unlinked_a, unlinked_b, sample_repo)
         ]
         fleet, elapsed = _build_constructed_repo_lens_fleet(
             temp_root, registry, records, generation_id="repo-identity-cache"
@@ -3377,7 +3399,7 @@ def test_fast_plane_carries_cached_repo_identity_without_guessing_mutation_pair(
         for project in fleet["projects"]
         if project["name"] == "scratch"
     ]
-    kiln_row = next(project for project in fleet["projects"] if project["name"] == "kiln")
+    sample_repo_row = next(project for project in fleet["projects"] if project["name"] == "sample-repo")
     assert_true("constructed set keeps every checkout as its own project row", len(fleet["projects"]) == 5)
     assert_true("two clones share the cached GitHub identity", len(clones) == 2)
     assert_true(
@@ -3399,7 +3421,7 @@ def test_fast_plane_carries_cached_repo_identity_without_guessing_mutation_pair(
     )
     assert_true(
         "a single-checkout repo is its own band (renderer flattens the nest)",
-        band_keys.count(f"repo|{kiln_identity}") == 1 and kiln_row["repo_identity"] == kiln_identity,
+        band_keys.count(f"repo|{sample_repo_identity}") == 1 and sample_repo_row["repo_identity"] == sample_repo_identity,
     )
     encoded = json.dumps(fleet)
     assert_true("constructed repo-lens plane publishes no absolute paths", str(clone_a) not in encoded)
@@ -3424,7 +3446,7 @@ def test_controllers_aggregate_by_owner_label_across_repos_mutation_pair() -> No
         {
             "project_id": "clone-a",
             "parent_project_id": "clone-a",
-            "repo_identity": "github.com/timdrpp/battery-tool-v2",
+            "repo_identity": "github.com/sample-org/sample-tool-v2",
             "workers": [
                 {"controller_label": "webui", "is_terminal": False, "dispatch_id": "a"},
             ],
@@ -3432,15 +3454,15 @@ def test_controllers_aggregate_by_owner_label_across_repos_mutation_pair() -> No
         {
             "project_id": "clone-b",
             "parent_project_id": "clone-b",
-            "repo_identity": "github.com/timdrpp/battery-tool-v2",
+            "repo_identity": "github.com/sample-org/sample-tool-v2",
             "workers": [
                 {"controller_label": "webui", "is_terminal": False, "dispatch_id": "b"},
             ],
         },
         {
-            "project_id": "kiln",
-            "parent_project_id": "kiln",
-            "repo_identity": "github.com/simonrowland/kiln",
+            "project_id": "sample-repo",
+            "parent_project_id": "sample-repo",
+            "repo_identity": "github.com/simonrowland/sample-repo",
             "workers": [
                 {"controller_label": "webui", "is_terminal": False, "dispatch_id": "k"},
             ],
@@ -3451,8 +3473,8 @@ def test_controllers_aggregate_by_owner_label_across_repos_mutation_pair() -> No
             "label": "webui",
             "parent_project_id": "clone-a",
             "project_id": "clone-a",
-            "project_name": "battery-tool-v2",
-            "parent_name": "battery-tool-v2",
+            "project_name": "sample-tool-v2",
+            "parent_name": "sample-tool-v2",
             "controller_liveness_state": "ALIVE",
             "in_flight_count": 1,
             "owned_live": 0,
@@ -3463,17 +3485,17 @@ def test_controllers_aggregate_by_owner_label_across_repos_mutation_pair() -> No
         },
         {
             "label": "webui",
-            "parent_project_id": "kiln",
-            "project_id": "kiln",
-            "project_name": "kiln",
-            "parent_name": "kiln",
+            "parent_project_id": "sample-repo",
+            "project_id": "sample-repo",
+            "project_name": "sample-repo",
+            "parent_name": "sample-repo",
             "controller_liveness_state": "ALIVE",
             "in_flight_count": 1,
             "owned_live": 0,
             "last_seen": "2030-01-02T00:00:00+00:00",
             "generation": 2,
             "retire_command": None,
-            "controller_key": "kiln:webui",
+            "controller_key": "sample-repo:webui",
         },
     ]
 
@@ -3504,7 +3526,7 @@ def test_controllers_aggregate_by_owner_label_across_repos_mutation_pair() -> No
     legacy = parent_keyed_counts(projects, [], [])
     assert_true(
         "parent-keyed mutation splits the same workers across two repos",
-        legacy == {("clone-a", "webui"): 1, ("clone-b", "webui"): 1, ("kiln", "webui"): 1},
+        legacy == {("clone-a", "webui"): 1, ("clone-b", "webui"): 1, ("sample-repo", "webui"): 1},
     )
     assert_true("label-keyed counts are not the parent-keyed mutation", owned != legacy)
 
@@ -3513,9 +3535,9 @@ def test_one_repo_several_controllers_keep_workers_partitioned_mutation_pair() -
     """battery-main/bugs/webui workers stay that controller's, not a merged bag."""
     projects = [
         {
-            "project_id": "battery-tool-v2",
-            "parent_project_id": "battery-tool-v2",
-            "repo_identity": "github.com/timdrpp/battery-tool-v2",
+            "project_id": "sample-tool-v2",
+            "parent_project_id": "sample-tool-v2",
+            "repo_identity": "github.com/sample-org/sample-tool-v2",
             "workers": [
                 {"controller_label": "battery-main", "is_terminal": False, "dispatch_id": "main-a"},
                 {"controller_label": "battery-bugs", "is_terminal": False, "dispatch_id": "bugs-a"},
@@ -3528,17 +3550,17 @@ def test_one_repo_several_controllers_keep_workers_partitioned_mutation_pair() -
     rows = [
         {
             "label": label,
-            "parent_project_id": "battery-tool-v2",
-            "project_id": "battery-tool-v2",
-            "project_name": "battery-tool-v2",
-            "parent_name": "battery-tool-v2",
+            "parent_project_id": "sample-tool-v2",
+            "project_id": "sample-tool-v2",
+            "project_name": "sample-tool-v2",
+            "parent_name": "sample-tool-v2",
             "controller_liveness_state": "ALIVE",
             "in_flight_count": 1,
             "owned_live": 0,
             "last_seen": "2030-01-01T00:00:00+00:00",
             "generation": 1,
             "retire_command": None,
-            "controller_key": f"battery-tool-v2:{label}",
+            "controller_key": f"sample-tool-v2:{label}",
         }
         for label in ("battery-main", "battery-bugs", "battery-webui")
     ]
@@ -3620,9 +3642,9 @@ def test_omitted_names_prefer_repo_identity_and_disambiguate_generics_mutation_p
     """Omitted labels must tell the operator which root was skipped."""
     registry = [
         {
-            "project_root": "/tmp/kiln",
+            "project_root": "/tmp/sample-repo",
             "last_seen": "2026-08-17T16:00:00+00:00",
-            "repo_identity": "github.com/simonrowland/kiln",
+            "repo_identity": "github.com/simonrowland/sample-repo",
         },
         {
             "project_root": "/tmp/left/project",
@@ -3650,7 +3672,7 @@ def test_omitted_names_prefer_repo_identity_and_disambiguate_generics_mutation_p
     left_id = F._project_id(str(Path("/tmp/left/project")))
     right_id = F._project_id(str(Path("/tmp/right/project")))
     proj_id = F._project_id(str(Path("/tmp/proj")))
-    assert_true("cached owner/name is the display label", "simonrowland/kiln" in names)
+    assert_true("cached owner/name is the display label", "simonrowland/sample-repo" in names)
     assert_true(
         "generic leftover names keep a short project_id suffix",
         by_id[left_id] == f"project · {left_id.rsplit('-', 1)[-1]}"

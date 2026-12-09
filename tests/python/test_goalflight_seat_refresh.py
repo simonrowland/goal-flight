@@ -1,0 +1,1272 @@
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+import goalflight_worktree_gc as gc
+import goalflight_worktree_pool as pool
+import goalflight_seat_refresh as refresh
+
+
+def _git(root: Path, *args: str) -> str:
+    result = subprocess.run(["git", "-C", str(root), *args], check=True, text=True,
+                            capture_output=True)
+    return result.stdout.strip()
+
+
+def _repo(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init", str(root)], check=True, capture_output=True)
+    _git(root, "config", "user.name", "Seat Refresh Test")
+    _git(root, "config", "user.email", "seat-refresh@example.invalid")
+    _git(root, "branch", "-M", "main")
+    (root / "base.txt").write_text("base\n", encoding="utf-8")
+    _git(root, "add", "base.txt")
+    _git(root, "commit", "-m", "base")
+    return root
+
+
+def _seat(root: Path, name: str = "s-1") -> Path:
+    path = root / "worktrees" / "worker" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _git(root, "worktree", "add", "-b", f"worktree/{name}", str(path), "HEAD")
+    common = pool._git_common_dir(root)
+    seat_lock = common / "goalflight-worktree-seat-locks" / "worker" / f"{name}.lock"
+    seat_lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = pool._open_registered_lock(seat_lock, os.O_RDWR | os.O_CREAT,
+                                    registry_root=common, allow_create=True)
+    os.close(fd)
+    occupancy = pool._try_acquire_worktree_path_lock(
+        path, "test-seed", shared=False
+    )
+    occupancy.release()
+    pool.worktree_path_lock_path(path).write_text("{}\n", encoding="utf-8")
+    return path
+
+
+def _safe_survey(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(refresh.gc, "ledger_index_for_dir", lambda *_a, **_k: gc.LedgerIndex([], []))
+    monkeypatch.setattr(pool, "_native_process_cwd_snapshot", lambda **_k: [])
+    monkeypatch.setattr(refresh, "_unowned", lambda *_a, **_k: (True, ""))
+    monkeypatch.setattr(refresh.reap, "_pending_codex_home_resume_ids", lambda: set())
+
+
+def _awake_clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
+    clock = {"uptime": 1000.0, "wall": 1000.0}
+    monkeypatch.setattr(
+        refresh.goalflight_awake, "_clock_sample",
+        lambda: ("boot-a", clock["uptime"]),
+    )
+    monkeypatch.setattr(refresh.goalflight_awake.time, "time", lambda: clock["wall"])
+    return clock
+
+
+def _seed_awake_ages(state_home: Path, ages: dict[str, float]) -> Path:
+    refresh.goalflight_awake.sweep_home_awake_ages(
+        {key: key for key in ages}, ages, namespace="seats",
+    )
+    state_path = refresh.goalflight_awake._namespace_paths(state_home, "seats")[0]
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    for key, age in ages.items():
+        state["homes"][key]["awake_seconds"] = age
+    state_path.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+    return state_path
+
+
+def _run_overrun_sweep(
+    monkeypatch: pytest.MonkeyPatch, projects: list[Path], seat_key: str, *,
+    busy: bool = False, budget: float = 0.08,
+) -> int:
+    def process(project: Path, _args, _home: Path, state: dict, deadline: float):
+        if project == projects[0]:
+            state.setdefault("surveyed_seats", set()).add(seat_key)
+            if busy:
+                state.setdefault("busy_seats", set()).add(seat_key)
+                state["seats"].pop(seat_key, None)
+            else:
+                state.setdefault("busy_seats", set()).discard(seat_key)
+            time.sleep(max(0.0, deadline - time.monotonic()) + 0.002)
+        return project, {}, []
+
+    monkeypatch.setattr(refresh, "_process", process)
+    return refresh.main([
+        *(argument for project in projects for argument in ("--project-root", str(project))),
+        "--budget-seconds", str(budget), "--apply",
+    ])
+
+
+def _overrun_projects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[Path], Path, list[str]]:
+    projects = [tmp_path / "project-1", tmp_path / "project-2"]
+    for project in projects:
+        project.mkdir()
+    state_home = tmp_path / "awake-state"
+    monkeypatch.setenv("GOALFLIGHT_CODEX_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(state_home))
+    monkeypatch.setattr(refresh, "_git", lambda project, *_a, **_k: str(project))
+    monkeypatch.setattr(
+        pool, "_registered_worktree_paths",
+        lambda root, **_k: [root, root / "worktrees" / "worker" / "s-1"],
+    )
+    keys = [refresh._seat_state_key(project / "worktrees" / "worker" / "s-1", project)
+            for project in projects]
+    return projects, state_home, keys
+
+
+def test_unknown_lock_owner_without_live_process_does_not_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pool, "_lock_identity_liveness", lambda *_a: None)
+    clear, reason = refresh._holder_clear(_repo(tmp_path), tmp_path, [{"pid": 123}], resumable_ok=False)
+    assert clear and reason == ""
+
+
+def test_provably_live_lock_owner_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pool, "_lock_identity_liveness", lambda *_a: True)
+    clear, reason = refresh._holder_clear(_repo(tmp_path), tmp_path, [{"pid": 123}], resumable_ok=False)
+    assert not clear and "live" in reason
+
+
+def test_resume_queue_blocks_known_lineage(monkeypatch: pytest.MonkeyPatch) -> None:
+    records = [
+        {"dispatch_id": "parent", "parent_dispatch_id": None},
+        {"dispatch_id": "child", "parent_dispatch_id": "parent"},
+    ]
+    monkeypatch.setattr(refresh.reap, "_pending_codex_home_resume_ids", lambda: {"child"})
+    blocked, reason = refresh._resume_blocked(Path("/seat"), {"parent"}, gc.LedgerIndex(records, []))
+    assert blocked and "pending resume" in reason
+
+
+def test_unknown_resume_lineage_does_not_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(refresh.reap, "_pending_codex_home_resume_ids", lambda: set())
+    records = [{"dispatch_id": "parent", "parent_dispatch_id": "missing"}]
+    blocked, reason = refresh._resume_blocked(Path("/seat"), {"parent"}, gc.LedgerIndex(records, []))
+    assert not blocked and reason == ""
+
+
+def test_unrelated_queued_resume_does_not_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(refresh.reap, "_pending_codex_home_resume_ids", lambda: {"other-seat"})
+    blocked, reason = refresh._resume_blocked(Path("/seat"), {"seat-owner"}, gc.LedgerIndex([], []))
+    assert not blocked and reason == ""
+
+
+def test_unreadable_resume_queue_blocks_seat(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(refresh.reap, "_pending_codex_home_resume_ids", lambda: None)
+    blocked, reason = refresh._resume_blocked(Path("/seat"), {"seat-owner"}, gc.LedgerIndex([], []))
+    assert blocked and reason == "resume queue unreadable"
+
+
+@pytest.mark.parametrize("raw", ["[]", '{"dispatch_id": 7}', '{"dispatch_id": null}'])
+def test_malformed_resume_queue_blocks_retirement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    queue = tmp_path / "dispatch-queue"
+    queue.mkdir()
+    (queue / "entry.json").write_text(raw, encoding="utf-8")
+    monkeypatch.setattr(refresh.reap.goalflight_dispatch_paths, "dispatch_queue_dir", lambda *_a: queue)
+    assert refresh.reap._pending_codex_home_resume_ids() is None
+
+
+def test_resume_queue_listing_error_is_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    import goalflight_dispatch
+
+    monkeypatch.setattr(refresh.reap.goalflight_dispatch_paths, "dispatch_queue_dir", lambda *_a: Path("/queue"))
+    monkeypatch.setattr(
+        goalflight_dispatch, "_queue_dir_listing",
+        lambda *_a: (_ for _ in ()).throw(PermissionError("queue unreadable")),
+    )
+    assert refresh.reap._pending_codex_home_resume_ids() is None
+
+
+def test_unreadable_resume_queue_blocks_every_surveyed_seat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repo(tmp_path)
+    seats = [_seat(root, "s-1"), _seat(root, "s-2")]
+    _safe_survey(monkeypatch)
+    monkeypatch.setattr(refresh.reap, "_pending_codex_home_resume_ids", lambda: None)
+    state = {"seats": {refresh._seat_state_key(seat, root): 1.0 for seat in seats}}
+    items, _counts = refresh._survey(
+        root, pool._git_common_dir(root), time.monotonic() + 30, state, False,
+        dry_run=True,
+    )
+    rows = [item for item in items if item["path"] in seats]
+    assert len(rows) == 2
+    assert all(not row["free"] and row["reason"] == "resume queue unreadable" for row in rows)
+    keys = {refresh._seat_state_key(seat, root) for seat in seats}
+    assert state["surveyed_seats"] == keys
+    assert state["busy_seats"] == keys
+
+
+def test_survey_skips_claude_scratchpad_worktrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repo(tmp_path)
+    scratchpad = Path("/private/tmp/claude-501/scratchpad/hop-test/pm2")
+    assert refresh._is_claude_session_scratchpad(scratchpad)
+    _safe_survey(monkeypatch)
+    monkeypatch.setattr(pool, "_registered_worktree_paths", lambda *_a, **_k: [root, scratchpad])
+    monkeypatch.setattr(
+        pool, "read_only_worktree_path_verdict",
+        lambda *_a, **_k: pytest.fail("scratchpad worktree must not be inspected"),
+    )
+    items, counts = refresh._survey(
+        root, pool._git_common_dir(root), time.monotonic() + 30, {}, False,
+        dry_run=True,
+    )
+    assert items == []
+    assert counts["seats_total"] == 0
+
+
+@pytest.mark.parametrize(
+    "raw", ["", '{"pid":', '[]', '{"pid":"123"}', '{"pid":null}',
+            '{"dispatch_id":"worker"}'],
+)
+def test_malformed_holder_metadata_is_busy(tmp_path: Path, raw: str) -> None:
+    metadata = refresh._metadata(io.StringIO(raw))
+    assert metadata is None
+    clear, reason = refresh._holder_clear(
+        _repo(tmp_path), tmp_path, [metadata], resumable_ok=False,
+    )
+    assert not clear and reason == "holder metadata is malformed"
+
+
+def test_dirty_checkout_is_not_clean_and_has_report_detail(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    (root / "base.txt").write_text("staged version\n", encoding="utf-8")
+    _git(root, "add", "base.txt")
+    (root / "base.txt").write_text("unstaged version\n", encoding="utf-8")
+    (root / "new.txt").write_text("untracked\n", encoding="utf-8")
+    clean, detail = refresh._clean(root, time.monotonic() + 30)
+    assert not clean
+    assert detail["changed_entries"] == 2
+
+
+@pytest.mark.parametrize(
+    ("flag", "kind"),
+    [("--skip-worktree", "skip_worktree"), ("--assume-unchanged", "assume_unchanged")],
+)
+def test_hidden_index_flag_is_dirty_and_reported_in_pins(
+    tmp_path: Path, flag: str, kind: str
+) -> None:
+    root = _repo(tmp_path)
+    _git(root, "update-index", flag, "base.txt")
+    (root / "base.txt").write_text("hidden edit\n", encoding="utf-8")
+    clean, details = refresh._clean(root, time.monotonic() + 30)
+    assert not clean
+    assert details["index_flags"][kind] == ["base.txt"]
+    assert details["index_flagged_entries"] == 1
+
+    home = tmp_path / "state"
+    refresh._dirty_row(home, root, root, [], gc.LedgerIndex([], []), details,
+                       time.monotonic() + 30)
+    with (home / "harvest-ledger" / "pins.tsv").open(encoding="utf-8") as stream:
+        row = list(csv.reader(stream, delimiter="\t"))[1]
+    assert row[4] == "1"
+    assert json.loads(row[6])["index_flags"][kind] == ["base.txt"]
+
+
+def test_filemode_change_is_dirty_when_git_config_disables_detection(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _git(root, "config", "core.fileMode", "false")
+    file = root / "base.txt"
+    file.chmod(file.stat().st_mode | 0o100)
+    clean, detail = refresh._clean(root, time.monotonic() + 30)
+    assert not clean
+    assert detail["changed_entries"] == 1
+
+
+def test_ignored_docs_private_content_is_pinned_in_a_commit(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    (root / ".gitignore").write_text("docs-private/\n", encoding="utf-8")
+    _git(root, "add", ".gitignore")
+    _git(root, "commit", "-m", "ignore private reports")
+    seat = _seat(root)
+    (seat / "docs-private").mkdir()
+    (seat / "docs-private" / "report.md").write_text("report\n", encoding="utf-8")
+    clean, detail = refresh._clean(seat, time.monotonic() + 30)
+    assert clean
+    assert detail["ignored_docs_private"] > 0
+    head = _git(seat, "rev-parse", "HEAD")
+    ref, original_head = refresh._pin(root, seat, time.monotonic() + 30)
+    assert original_head == head
+    assert _git(root, "show", f"{ref}:docs-private/report.md") == "report"
+    assert _git(root, "rev-parse", ref) != head
+
+
+def test_large_ignored_docs_private_file_is_listed_and_dropped(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    (root / ".gitignore").write_text("docs-private/\n", encoding="utf-8")
+    _git(root, "add", ".gitignore")
+    _git(root, "commit", "-m", "ignore private reports")
+    seat = _seat(root)
+    large = seat / "docs-private" / "large.bin"
+    large.parent.mkdir()
+    size = refresh.PRIVATE_FILE_LIMIT + 1
+    with large.open("wb") as stream:
+        stream.truncate(size)
+    digest = hashlib.sha256()
+    with large.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    clean, _detail = refresh._clean(seat, time.monotonic() + 60)
+    assert clean
+    ref, _head = refresh._pin(root, seat, time.monotonic() + 60)
+    message = _git(root, "show", "-s", "--format=%B", ref)
+    assert json.dumps({"path": "docs-private/large.bin", "size_bytes": size,
+                       "sha256": digest.hexdigest()}, sort_keys=True) in message
+    omitted = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "-e", f"{ref}:docs-private/large.bin"],
+        capture_output=True,
+    )
+    assert omitted.returncode != 0
+
+
+def test_nested_checkout_is_not_clean(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    nested = root / "vendor" / "nested"
+    nested.mkdir(parents=True)
+    (nested / ".git").write_text("gitdir: ../.git/modules/nested\n", encoding="utf-8")
+    another = root / "vendor" / "another"
+    another.mkdir()
+    (another / ".git").mkdir()
+    clean, detail = refresh._clean(root, time.monotonic() + 30)
+    assert not clean
+    assert set(detail["nested_checkouts"]) == {"vendor/another", "vendor/nested"}
+
+
+def test_dangling_docs_private_symlink_is_dirty(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    (root / ".gitignore").write_text("docs-private/\n", encoding="utf-8")
+    _git(root, "add", ".gitignore")
+    _git(root, "commit", "-m", "ignore private reports")
+    (root / "docs-private").symlink_to("missing-target")
+    clean, detail = refresh._clean(root, time.monotonic() + 30)
+    assert not clean
+    assert detail["changed_entries"] + detail["ignored_docs_private"] > 0
+
+
+def test_clean_pin_is_a_plain_ref_to_head(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    seat = _seat(root)
+    head = _git(seat, "rev-parse", "HEAD")
+    ref, pinned = refresh._pin(root, seat, time.monotonic() + 30)
+    assert ref.startswith("refs/keep/seat-refresh/")
+    assert pinned == head
+    assert _git(root, "rev-parse", ref) == head
+
+
+def test_busy_occupancy_lock_is_reported_as_held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _repo(tmp_path)
+    seat = _seat(root)
+    key = refresh._seat_state_key(seat, root)
+    held = pool.try_acquire_worktree_path_lock(seat, "live-worker")
+    _safe_survey(monkeypatch)
+    registry = pool._git_common_dir(root)
+    state = {"seats": {key: 80000.0}}
+    items, counts = refresh._survey(root, registry, time.monotonic() + 30, state, False, dry_run=True)
+    row = next(item for item in items if item["path"] == seat)
+    held.release()
+    assert not row["free"]
+    assert counts["seats_held"] == 1
+    assert key not in state["seats"]
+    assert refresh._activity(seat, root, state, time.monotonic() + 30)[0] is None
+
+
+def test_survey_time_budget_skip_omits_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _repo(tmp_path)
+    seat = _seat(root)
+    _safe_survey(monkeypatch)
+    monkeypatch.setattr(pool, "_registered_worktree_paths", lambda *_a, **_k: [root, seat])
+    with pytest.raises(TimeoutError, match="time budget"):
+        refresh._survey(root, pool._git_common_dir(root), time.monotonic() - 1, {}, False,
+                        dry_run=True)
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    row = next(event for event in events if event.get("path") == str(seat))
+    assert row["reason"] == "skipped: time budget"
+    assert "lock" not in row
+
+    monkeypatch.setattr(pool, "_registered_worktree_paths", lambda *_a, **_k: [root, seat])
+    monkeypatch.setattr(pool, "_registered_pool_seat_lock_info", lambda *_a, **_k: (pool.YES, "", None, None))
+    monkeypatch.setattr(refresh, "_locks", lambda *_a, **_k: (_ for _ in ()).throw(TimeoutError("deadline expired")))
+    refresh._survey(root, pool._git_common_dir(root), time.monotonic() + 30, {}, False, dry_run=True)
+    survey_event = next(
+        event for event in (json.loads(line) for line in capsys.readouterr().out.splitlines())
+        if event.get("event") == "survey" and event.get("path") == str(seat)
+    )
+    assert survey_event["reason"] == "skipped: time budget"
+    assert "lock" not in survey_event
+
+
+def test_survey_deadline_unknown_lock_preserves_idle_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _repo(tmp_path)
+    seat = _seat(root)
+    key = refresh._seat_state_key(seat, root)
+    state_home = tmp_path / "awake-state"
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(state_home))
+    _awake_clock(monkeypatch)
+    state_path = _seed_awake_ages(state_home, {key: 7200.0})
+    state = {"seats": {key: 7200.0}}
+    _safe_survey(monkeypatch)
+    monkeypatch.setattr(pool, "_registered_worktree_paths", lambda *_a, **_k: [root, seat])
+    monkeypatch.setattr(pool, "read_only_worktree_path_verdict", lambda *_a, **_k: (pool.NO, ""))
+    monkeypatch.setattr(
+        pool, "_registered_pool_seat_lock_info",
+        lambda *_a, **_k: (pool.UNKNOWN, "occupancy lock lookup deadline expired", None, None),
+    )
+
+    refresh._survey(
+        root, pool._git_common_dir(root), time.monotonic() + 30, state, False,
+        dry_run=True,
+    )
+
+    assert state["seats"][key] == 7200.0
+    assert key not in state.get("surveyed_seats", set())
+    assert key not in state.get("busy_seats", set())
+    refresh.goalflight_awake.sweep_home_awake_ages(
+        {}, {key}, namespace="seats",
+    )
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted["homes"][key] == {"finished_key": key, "awake_seconds": 7200.0}
+
+
+def test_live_cwd_keeps_seat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seat = tmp_path / "seat"
+    monkeypatch.setattr(pool, "_process_cwd_under_seat", lambda _snapshot, _path: True)
+    ok, reason = refresh._unowned(_repo(tmp_path), seat, gc.LedgerIndex([], []), [],
+                                  resumable_ok=False, deadline=time.monotonic() + 30)
+    assert not ok and "cwd" in reason
+
+
+def test_live_nonterminal_dispatch_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root, seat = _repo(tmp_path), tmp_path / "seat"
+    monkeypatch.setattr(pool, "_process_cwd_under_seat", lambda *_a: False)
+    monkeypatch.setattr(gc, "_record_cwd_matches", lambda *_a, **_k: True)
+    monkeypatch.setattr(gc, "_identity_live", lambda *_a: True)
+    index = gc.LedgerIndex([{"dispatch_id": "running", "state": "running"}], [])
+    ok, reason = refresh._unowned(root, seat, index, [], resumable_ok=False,
+                                  deadline=time.monotonic() + 30)
+    assert not ok and "live" in reason
+
+
+def test_unknown_nonterminal_dispatch_does_not_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root, seat = _repo(tmp_path), tmp_path / "seat"
+    monkeypatch.setattr(pool, "_process_cwd_under_seat", lambda *_a: None)
+    monkeypatch.setattr(gc, "_record_cwd_matches", lambda *_a, **_k: True)
+    monkeypatch.setattr(gc, "_identity_live", lambda *_a: None)
+    index = gc.LedgerIndex([{"dispatch_id": "unknown", "state": "running"}], [])
+    ok, reason = refresh._unowned(root, seat, index, [], resumable_ok=False,
+                                  deadline=time.monotonic() + 30)
+    assert ok and reason == ""
+
+
+def test_unknown_process_cwd_does_not_prove_a_live_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, seat = _repo(tmp_path), tmp_path / "seat"
+    monkeypatch.setattr(pool, "_process_cwd_under_seat", lambda *_a: None)
+    ok, reason = refresh._unowned(root, seat, gc.LedgerIndex([], []), None,
+                                  resumable_ok=False, deadline=time.monotonic() + 30)
+    assert ok and reason == ""
+
+
+def test_cleanup_hold_keeps_seat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Lock:
+        _lock_file = __import__("io").StringIO("{}")
+    monkeypatch.setattr(refresh, "_metadata", lambda *_a, **_k: {})
+    monkeypatch.setattr(pool, "_native_process_cwd_snapshot", lambda **_k: [])
+    monkeypatch.setattr(refresh, "_unowned", lambda *_a, **_k: (True, ""))
+    monkeypatch.setattr(refresh, "_resume_blocked", lambda *_a: (False, ""))
+    monkeypatch.setattr(refresh.reap, "_cleanup_hold_reason", lambda *_a, **_k: "held")
+    seat = tmp_path / "seat"
+    seat.mkdir()
+    ok, reason, *_ = refresh._verify(Path("/repo"), seat, (Lock(), Lock(), None),
+                                     gc.LedgerIndex([], []), resumable_ok=False,
+                                     deadline=time.monotonic() + 30)
+    assert not ok and reason == "cleanup hold"
+
+
+def test_activity_reads_awake_age_from_shared_module_state(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    path = root / "seat"
+    path.mkdir()
+    key = refresh._seat_state_key(path, root)
+    state = {"seats": {key: 6300.0}}
+    idle, _ = refresh._activity(path, root, state, time.monotonic() + 30)
+    assert idle == 6300.0
+
+
+def test_concurrent_apply_sweeps_do_not_double_or_lose_awake_delta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repo(tmp_path)
+    seat = root / "seat"
+    seat.mkdir()
+    home, awake_home = tmp_path / "state", tmp_path / "awake-state"
+    monkeypatch.setenv("GOALFLIGHT_CODEX_STATE_DIR", str(home))
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(awake_home))
+    monkeypatch.setattr(pool, "_registered_worktree_paths", lambda *_a, **_k: [root, seat])
+    clock = {"uptime": 1000.0, "wall": 1000.0}
+    monkeypatch.setattr(
+        refresh.goalflight_awake, "_clock_sample",
+        lambda: ("boot-a", clock["uptime"]),
+    )
+    monkeypatch.setattr(refresh.goalflight_awake.time, "time", lambda: clock["wall"])
+    awake_ages = []
+    real_awake_sweep = refresh.goalflight_awake.sweep_home_awake_ages
+
+    def awake_sweep(finished_keys, existing_ids, *, namespace, persist=True):
+        result = real_awake_sweep(
+            finished_keys, existing_ids, namespace=namespace, persist=persist,
+        )
+        if persist and threading.current_thread().name == "first":
+            clock.update(uptime=3700.0, wall=3700.0)
+        return result
+
+    monkeypatch.setattr(refresh.goalflight_awake, "sweep_home_awake_ages", awake_sweep)
+    first_entered, second_lock_attempted, continue_first = threading.Event(), threading.Event(), threading.Event()
+    process_lock, process_calls = threading.Lock(), 0
+    counts = {"seats_total": 1, "seats_free": 1, "seats_held": 0,
+              "private_bytes": None, "private_bytes_sampled": 0}
+    seat_key = refresh._seat_state_key(seat, root)
+
+    def process(_project: Path, _args, _home: Path, state: dict, _deadline: float):
+        nonlocal process_calls
+        with process_lock:
+            process_calls += 1
+            number = process_calls
+        state.setdefault("surveyed_seats", set()).add(seat_key)
+        if number == 1:
+            first_entered.set()
+            assert continue_first.wait(5)
+        awake_ages.append(refresh._activity(seat, root, state, time.monotonic() + 30)[0])
+        return root, counts, []
+
+    monkeypatch.setattr(refresh, "_process", process)
+    original_flock = refresh.fcntl.flock
+
+    def observed_flock(fd: int, operation: int) -> None:
+        if (threading.current_thread().name == "second"
+                and operation == (refresh.fcntl.LOCK_EX | refresh.fcntl.LOCK_NB)):
+            second_lock_attempted.set()
+        original_flock(fd, operation)
+
+    monkeypatch.setattr(refresh.fcntl, "flock", observed_flock)
+    results, errors = [], []
+
+    def run(name: str) -> None:
+        try:
+            results.append(refresh.main(["--project-root", str(root), "--apply"]))
+        except BaseException as exc:
+            errors.append(exc)
+
+    first = threading.Thread(target=run, args=("first",), name="first")
+    second = threading.Thread(target=run, args=("second",), name="second")
+    first.start()
+    assert first_entered.wait(5)
+    second.start()
+    try:
+        assert second_lock_attempted.wait(5)
+    finally:
+        continue_first.set()
+    first.join(5)
+    second.join(5)
+    assert not first.is_alive() and not second.is_alive()
+    assert not errors and results == [0, 0]
+    state = json.loads(
+        refresh.goalflight_awake._namespace_paths(awake_home, "seats")[0].read_text(encoding="utf-8")
+    )
+    assert awake_ages == [0.0, 2700.0]
+    assert state["homes"][seat_key] == {"finished_key": seat_key, "awake_seconds": 2700.0}
+
+
+def test_warm_cap_chooses_oldest_free_writer_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _repo(tmp_path)
+    items = [{"path": root / name, "kind": "writer", "free": True, "oldest": age, "idle": 0}
+             for name, age in (("s-new", 30), ("s-old", 10), ("s-mid", 20))]
+    monkeypatch.setattr(refresh, "_survey", lambda *_a, **_k: (
+        items, {"seats_total": 3, "seats_free": 3, "seats_held": 0,
+                "private_bytes": None, "private_bytes_sampled": 0}))
+    args = SimpleNamespace(budget_seconds=30, apply=False, warm=2, idle_hours=0, resumable_ok=False)
+    refresh._process(root, args, tmp_path / "state", {}, time.monotonic() + args.budget_seconds)
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [row["path"] for row in events if row["event"] == "would-retire"] == [str(root / "s-old")]
+
+
+def test_apply_keeps_warm_seats_when_idle_hours_is_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repo(tmp_path)
+    seats = [_seat(root, name) for name in ("s-new", "s-old", "s-mid")]
+    items = [
+        {"path": seat, "kind": "writer", "free": True, "oldest": age, "idle": 0}
+        for seat, age in zip(seats, (30, 10, 20))
+    ]
+    counts = {"seats_total": 3, "seats_free": 3, "seats_held": 0,
+              "private_bytes": None, "private_bytes_sampled": 0}
+    monkeypatch.setattr(pool, "default_seat_base", lambda *_a, **_k: "HEAD")
+    monkeypatch.setattr(pool, "_cow_prepare_outside_locks", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(refresh, "_survey", lambda *_a, **_k: (items, counts))
+    monkeypatch.setattr(refresh, "_locks", lambda *_a, **_k: (None, SimpleNamespace(), None))
+    monkeypatch.setattr(refresh, "_release", lambda *_a: None)
+    head = _git(root, "rev-parse", "HEAD")
+    monkeypatch.setattr(refresh, "_verify", lambda *_a, **_k: (True, "", [{}, {}], {}, head))
+    monkeypatch.setattr(refresh, "_pin", lambda *_a, **_k: ("refs/keep/seat-refresh/s-1-test", head))
+    monkeypatch.setattr(refresh, "_unmerged", lambda *_a, **_k: 0)
+    monkeypatch.setattr(refresh.gc, "ledger_index_for_dir", lambda *_a, **_k: gc.LedgerIndex([], []))
+    markers = []
+
+    def mark(path: Path) -> Path:
+        marker = tmp_path / f"{path.name}.unusable"
+        marker.write_text("unusable\n", encoding="utf-8")
+        markers.append(marker)
+        return marker
+
+    monkeypatch.setattr(refresh, "_marker", mark)
+    retired = []
+    monkeypatch.setattr(pool, "_retire_seat_worktree", lambda _root, path, **_k: retired.append(path))
+    monkeypatch.setattr(pool, "_fsync_directory", lambda *_a: None)
+    args = SimpleNamespace(budget_seconds=30, apply=True, warm=2, idle_hours=0, resumable_ok=False)
+    refresh._process(root, args, tmp_path / "state", {}, time.monotonic() + args.budget_seconds)
+    assert retired == [seats[1]]
+    assert len(markers) == 1
+
+
+def test_project_has_one_common_dir_resolution_and_budget_error_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repo(tmp_path)
+    original = pool._git_common_dir
+    calls = []
+    monkeypatch.setattr(pool, "_git_common_dir", lambda *a, **k: (calls.append(1) or original(*a, **k)))
+    counts = {"seats_total": 0, "seats_free": 0, "seats_held": 0,
+              "private_bytes": None, "private_bytes_sampled": 0}
+    monkeypatch.setattr(refresh, "_survey", lambda *_a, **_k: ([], counts))
+    args = SimpleNamespace(budget_seconds=30, apply=False, warm=4, idle_hours=24, resumable_ok=False)
+    refresh._process(root, args, tmp_path / "state", {}, time.monotonic() + args.budget_seconds)
+    assert len(calls) == 1
+    assert refresh._budget("pool worktree action lock unavailable: worktree lock directory deadline expired",
+                           time.monotonic() + 30) == "skipped: time budget"
+
+
+def _apply_stubs(root: Path, monkeypatch: pytest.MonkeyPatch, path: Path,
+                 marker: Path, *, fail_marker: bool = False,
+                 fail_retire: bool = False) -> list[bool]:
+    monkeypatch.setattr(pool, "default_seat_base", lambda *_a, **_k: "HEAD")
+    monkeypatch.setattr(pool, "_cow_prepare_outside_locks", lambda *_a, **_k: (None, None))
+    item = {"path": path, "kind": "writer", "free": True, "oldest": 1, "idle": 86400}
+    counts = {"seats_total": 1, "seats_free": 1, "seats_held": 0,
+              "private_bytes": None, "private_bytes_sampled": 0}
+    monkeypatch.setattr(refresh, "_survey", lambda *_a, **_k: ([item], counts))
+    monkeypatch.setattr(refresh, "_locks", lambda *_a, **_k: (None, SimpleNamespace(), None))
+    monkeypatch.setattr(refresh, "_release", lambda *_a: None)
+    head = _git(root, "rev-parse", "HEAD")
+    monkeypatch.setattr(refresh, "_verify", lambda *_a, **_k: (True, "", [{}, {}], {}, head))
+    monkeypatch.setattr(refresh, "_activity", lambda *_a, **_k: (86400, 1))
+    monkeypatch.setattr(refresh, "_pin", lambda *_a, **_k: ("refs/keep/seat-refresh/s-1-test", head))
+    monkeypatch.setattr(refresh, "_unmerged", lambda *_a, **_k: 0)
+    def mark(*_a, **_k):
+        if fail_marker:
+            raise OSError("marker refused")
+        marker.write_text("unusable\n", encoding="utf-8")
+        return marker
+    monkeypatch.setattr(refresh, "_marker", mark)
+    called = []
+    def retire(*_a, **_k):
+        called.append(marker.exists())
+        assert marker.exists()
+        if fail_retire:
+            raise pool.WorktreeSeatResetRefused("simulated partial retirement")
+    monkeypatch.setattr(pool, "_retire_seat_worktree", retire)
+    return called
+
+
+@pytest.mark.parametrize("outcome", ["dirty", "reverify-dirty", "held", "retired"])
+def test_retirement_outcome_resets_idle_age_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    root = _repo(tmp_path)
+    seat = root / "worktrees" / "worker" / "s-1"
+    marker = tmp_path / "s-1.unusable"
+    retired = _apply_stubs(root, monkeypatch, seat, marker)
+    key = refresh._seat_state_key(seat, root)
+    state_home = tmp_path / "awake-state"
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(state_home))
+    _awake_clock(monkeypatch)
+    state_path = _seed_awake_ages(state_home, {key: 7200.0})
+    state = {
+        "seats": {key: 7200.0},
+        "surveyed_seats": set(),
+        "busy_seats": set(),
+    }
+    item = {"path": seat, "kind": "writer", "free": True, "oldest": 1, "idle": 86400}
+    counts = {"seats_total": 1, "seats_free": 1, "seats_held": 0,
+              "private_bytes": None, "private_bytes_sampled": 0}
+
+    def survey(_root, _common, _deadline, shared_state, *_a, **_k):
+        refresh._record_survey(shared_state, key, free=True)
+        return [item], counts
+
+    monkeypatch.setattr(refresh, "_survey", survey)
+    monkeypatch.setattr(refresh, "_dirty_row", lambda *_a, **_k: None)
+    head = _git(root, "rev-parse", "HEAD")
+    verify_calls = 0
+
+    def verify(*_a, **_k):
+        nonlocal verify_calls
+        verify_calls += 1
+        if outcome == "dirty" or (outcome == "reverify-dirty" and verify_calls == 2):
+            return False, 'dirty: {"changed_entries":1}', [{}, {}], {"changed_entries": 1}, head
+        return True, "", [{}, {}], {}, head
+
+    monkeypatch.setattr(refresh, "_verify", verify)
+    if outcome == "held":
+        monkeypatch.setattr(
+            refresh, "_locks",
+            lambda *_a, **_k: (_ for _ in ()).throw(refresh._SeatBecameHeld("held")),
+        )
+
+    args = SimpleNamespace(budget_seconds=30, apply=True, warm=0, idle_hours=0, resumable_ok=False)
+    refresh._process(root, args, tmp_path / "state", state, time.monotonic() + 30)
+
+    assert key not in state["seats"]
+    assert key in state["busy_seats"]
+    finished_keys = {
+        surveyed: f"{surveyed}:busy:test" if surveyed in state["busy_seats"] else surveyed
+        for surveyed in state["surveyed_seats"]
+    }
+    refresh.goalflight_awake.sweep_home_awake_ages(
+        finished_keys, {key}, namespace="seats",
+    )
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted["homes"][key]["awake_seconds"] == 0.0
+    assert ":busy:" in persisted["homes"][key]["finished_key"]
+    assert bool(retired) == (outcome == "retired")
+
+
+def test_main_shares_budget_across_projects_and_stops_before_unreached_projects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    projects = [tmp_path / f"project-{number}" for number in range(1, 4)]
+    for project in projects:
+        project.mkdir()
+    monkeypatch.setenv("GOALFLIGHT_CODEX_STATE_DIR", str(tmp_path / "state"))
+    awake_home = tmp_path / "awake-state"
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(awake_home))
+    _awake_clock(monkeypatch)
+    monkeypatch.setattr(refresh, "_git", lambda project, *_a, **_k: str(project))
+    monkeypatch.setattr(
+        pool, "_registered_worktree_paths",
+        lambda root, **_k: [root, root / "worktrees" / "worker" / "s-1"],
+    )
+    monkeypatch.setattr(pool, "_git_common_dir", lambda root, **_k: root)
+    monkeypatch.setattr(pool, "default_seat_base", lambda *_a, **_k: "HEAD")
+
+    prepared: list[Path] = []
+    preparation_seconds = 0.35
+
+    def prepare(root: Path, _base: str, *, deadline: float):
+        prepared.append(root)
+        remaining = max(0.0, deadline - time.monotonic())
+        time.sleep(min(preparation_seconds, remaining))
+        if time.monotonic() >= deadline:
+            raise TimeoutError("deadline expired")
+        return None, None
+
+    monkeypatch.setattr(pool, "_cow_prepare_outside_locks", prepare)
+    counts = {"seats_total": 1, "seats_free": 1, "seats_held": 0,
+              "private_bytes": None, "private_bytes_sampled": 0}
+    surveyed: list[Path] = []
+
+    def survey(root: Path, _common: Path, _deadline: float, state: dict, *_a, **_k):
+        surveyed.append(root)
+        path = root / "worktrees" / "worker" / "s-1"
+        state_key = refresh._seat_state_key(path, root)
+        state["surveyed_seats"].add(state_key)
+        return ([{"path": path, "kind": "writer", "free": True,
+                  "oldest": 1, "idle": 86400}], counts)
+
+    monkeypatch.setattr(refresh, "_survey", survey)
+    monkeypatch.setattr(refresh.gc, "ledger_index_for_dir", lambda *_a, **_k: gc.LedgerIndex([], []))
+    monkeypatch.setattr(refresh, "_locks", lambda *_a, **_k: (None, SimpleNamespace(), None))
+    monkeypatch.setattr(refresh, "_release", lambda *_a: None)
+    monkeypatch.setattr(refresh, "_verify", lambda *_a, **_k: (True, "", [{}, {}], {}, "head"))
+    monkeypatch.setattr(refresh, "_pin", lambda *_a, **_k: ("refs/keep/seat-refresh/test", "head"))
+    monkeypatch.setattr(refresh, "_unmerged", lambda *_a, **_k: 0)
+    marker_dir = tmp_path / "markers"
+    marker_dir.mkdir()
+    markers: list[Path] = []
+
+    def mark(_path: Path) -> Path:
+        marker = marker_dir / f"{len(markers)}.unusable"
+        marker.write_text("unusable\n", encoding="utf-8")
+        markers.append(marker)
+        return marker
+
+    monkeypatch.setattr(refresh, "_marker", mark)
+    monkeypatch.setattr(pool, "_fsync_directory", lambda *_a: None)
+    retired: list[Path] = []
+    monkeypatch.setattr(pool, "_retire_seat_worktree", lambda _root, path, **_k: retired.append(path))
+    monkeypatch.setattr(refresh, "_census", lambda *_a, **_k: None)
+
+    budget = 0.5
+    started = time.monotonic()
+    result = refresh.main([
+        *(argument for project in projects for argument in ("--project-root", str(project))),
+        "--budget-seconds", str(budget), "--warm", "0", "--idle-hours", "0", "--apply",
+    ])
+    elapsed = time.monotonic() - started
+
+    assert result == 1
+    assert elapsed <= budget + 0.15
+    assert prepared == projects[:2]
+    assert surveyed == projects[:1]
+    assert retired == [projects[0] / "worktrees" / "worker" / "s-1"]
+    error = capsys.readouterr().err
+    assert f"projects not reached: {projects[2]}" in error
+    assert f"while processing {projects[1]}" in error
+    awake_state = json.loads(
+        refresh.goalflight_awake._namespace_paths(awake_home, "seats")[0].read_text(encoding="utf-8")
+    )
+    first_key = refresh._seat_state_key(projects[0] / "worktrees" / "worker" / "s-1", projects[0])
+    assert awake_state["homes"][first_key]["awake_seconds"] == 0.0
+    assert ":busy:" in awake_state["homes"][first_key]["finished_key"]
+
+
+def test_overrun_persists_surveyed_age_and_preserves_unreached_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    projects, state_home, (surveyed, unreached) = _overrun_projects(tmp_path, monkeypatch)
+    clock = _awake_clock(monkeypatch)
+    state_path = _seed_awake_ages(state_home, {surveyed: 3600.0, unreached: 7200.0})
+    clock.update(uptime=4600.0, wall=4600.0)
+
+    result = _run_overrun_sweep(monkeypatch, projects, surveyed)
+
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert result == 1
+    assert state["homes"][surveyed] == {"finished_key": surveyed, "awake_seconds": 7200.0}
+    assert state["homes"][unreached] == {"finished_key": unreached, "awake_seconds": 7200.0}
+
+
+def test_idle_seat_crosses_24_hours_across_overrun_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    projects, state_home, (surveyed, unreached) = _overrun_projects(tmp_path, monkeypatch)
+    clock = _awake_clock(monkeypatch)
+    state_path = _seed_awake_ages(
+        state_home, {surveyed: 22.5 * 3600, unreached: 0.0},
+    )
+
+    for expected_age in (23.5 * 3600, 24.5 * 3600):
+        clock["uptime"] += 3600
+        clock["wall"] += 3600
+        assert _run_overrun_sweep(monkeypatch, projects, surveyed) == 1
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        assert state["homes"][surveyed]["awake_seconds"] == expected_age
+        assert state["homes"][unreached]["awake_seconds"] == 0.0
+
+
+def test_busy_seat_is_not_credited_idle_time_on_next_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    projects, state_home, (seat_key, _unreached) = _overrun_projects(tmp_path, monkeypatch)
+    clock = _awake_clock(monkeypatch)
+    state_path = _seed_awake_ages(state_home, {seat_key: 5 * 3600.0})
+    clock.update(uptime=4600.0, wall=4600.0)
+
+    assert _run_overrun_sweep(monkeypatch, projects, seat_key, busy=True) == 1
+    busy_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert busy_state["homes"][seat_key]["awake_seconds"] == 0.0
+    assert ":busy:" in busy_state["homes"][seat_key]["finished_key"]
+
+    clock.update(uptime=11800.0, wall=11800.0)
+    assert _run_overrun_sweep(monkeypatch, projects, seat_key) == 1
+    next_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert next_state["homes"][seat_key] == {"finished_key": seat_key, "awake_seconds": 0.0}
+
+
+def test_scan_overrun_reports_only_unreached_project_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    projects = [tmp_path / f"project-{index}" for index in range(1, 4)]
+    for project in projects:
+        project.mkdir()
+    monkeypatch.setenv("GOALFLIGHT_CODEX_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(refresh, "_git", lambda project, *_a, **_k: str(project))
+    deadline = {"at": 0.0}
+
+    def registered(root: Path, **_kwargs):
+        if root == projects[1]:
+            time.sleep(max(0.0, deadline["at"] - time.monotonic()) + 0.002)
+        return [root]
+
+    monkeypatch.setattr(pool, "_registered_worktree_paths", registered)
+    budget = 0.15
+    start = time.monotonic()
+    deadline["at"] = start + budget
+
+    result = refresh.main([
+        *(argument for project in projects for argument in ("--project-root", str(project))),
+        "--budget-seconds", str(budget),
+    ])
+
+    error = capsys.readouterr().err
+    assert result == 1
+    assert time.monotonic() - start <= budget + 0.1
+    assert f"projects not reached: {projects[2]}" in error
+    assert str(projects[0]) not in error
+    unreached = error.split("projects not reached:", 1)[1]
+    assert str(projects[1]) not in unreached
+
+
+def test_apply_activity_lock_wait_uses_run_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "state"
+    home.mkdir(parents=True, exist_ok=True)
+    lock_path = home / "seat-refresh-activity.lock"
+    holder = lock_path.open("a+")
+    refresh.fcntl.flock(holder.fileno(), refresh.fcntl.LOCK_EX | refresh.fcntl.LOCK_NB)
+    monkeypatch.setenv("GOALFLIGHT_CODEX_STATE_DIR", str(home))
+    project = tmp_path / "unreached-project"
+    started = time.monotonic()
+    try:
+        result = refresh.main([
+            "--project-root", str(project), "--budget-seconds", "0.1", "--apply",
+        ])
+    finally:
+        refresh.fcntl.flock(holder.fileno(), refresh.fcntl.LOCK_UN)
+        holder.close()
+
+    assert result == 1
+    assert time.monotonic() - started <= 0.25
+    assert f"projects not reached: {project}" in capsys.readouterr().err
+
+
+def test_apply_does_not_retire_after_a_partial_survey(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = _repo(tmp_path)
+    first, second = _seat(root, "s-1"), _seat(root, "s-2")
+    _safe_survey(monkeypatch)
+    monkeypatch.setattr(refresh, "_git", lambda *_a, **_k: str(root))
+    monkeypatch.setattr(pool, "_git_common_dir", lambda *_a, **_k: root)
+    monkeypatch.setattr(pool, "_registered_worktree_paths", lambda *_a, **_k: [root, first, second])
+    monkeypatch.setattr(pool, "_registered_pool_seat_lock_info", lambda *_a, **_k: (pool.YES, "", None, None))
+    monkeypatch.setattr(pool, "read_only_worktree_path_verdict", lambda *_a, **_k: (pool.NO, ""))
+    monkeypatch.setattr(pool, "default_seat_base", lambda *_a, **_k: "HEAD")
+    monkeypatch.setattr(pool, "_cow_prepare_outside_locks", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(refresh, "_locks", lambda *_a, **_k: (None, SimpleNamespace(), None))
+    monkeypatch.setattr(refresh, "_release", lambda *_a: None)
+    head = _git(root, "rev-parse", "HEAD")
+    monkeypatch.setattr(refresh, "_verify", lambda *_a, **_k: (True, "", [{}, {}], {}, head))
+    deadline = time.monotonic() + 0.3
+
+    def expire_after_first_seat(path: Path, *_a, **_k):
+        if path == first:
+            time.sleep(max(0.0, deadline - time.monotonic()) + 0.005)
+        return 86400, 1
+
+    monkeypatch.setattr(refresh, "_activity", expire_after_first_seat)
+    monkeypatch.setattr(
+        pool, "_retire_seat_worktree",
+        lambda *_a, **_k: pytest.fail("a partial survey must not retire seats"),
+    )
+    args = SimpleNamespace(
+        budget_seconds=1, apply=True, warm=0, idle_hours=0, resumable_ok=False,
+    )
+    state = {}
+
+    processed_root, counts, errors = refresh._process(
+        root, args, tmp_path / "state", state, deadline,
+    )
+
+    assert processed_root == root
+    assert counts["retired"] == 0
+    assert errors == ["skipped: time budget"]
+    assert state["surveyed_seats"] == {refresh._seat_state_key(first, root)}
+    assert state["busy_seats"] == set()
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    first_survey = next(event for event in events if event.get("path") == str(first))
+    assert first_survey["event"] == "survey" and first_survey["free"]
+
+
+def test_json_event_is_flushed_before_subprocess_is_killed(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    ready = tmp_path / "event-written"
+    output = tmp_path / "seat-refresh.out"
+    source = """
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import goalflight_seat_refresh as refresh
+root = Path(sys.argv[2])
+ready = Path(sys.argv[3])
+refresh.pool._registered_worktree_paths = lambda project, **kwargs: [project]
+def survey(*args, **kwargs):
+    refresh._skip(Path('/seat-before-kill'), 'test event')
+    ready.touch()
+    time.sleep(30)
+    return [], {'seats_total': 0, 'seats_free': 0, 'seats_held': 0,
+                'private_bytes': None, 'private_bytes_sampled': 0}
+refresh._survey = survey
+raise SystemExit(refresh.main(['--project-root', str(root), '--budget-seconds', '60']))
+"""
+    env = {
+        **os.environ,
+        "GOALFLIGHT_CODEX_STATE_DIR": str(tmp_path / "state"),
+        "GOALFLIGHT_STATE_DIR": str(tmp_path / "awake-state"),
+    }
+    with output.open("w", encoding="utf-8") as stream:
+        process = subprocess.Popen(
+            [sys.executable, "-c", source, str(ROOT / "scripts"), str(root), str(ready)],
+            stdout=stream, stderr=subprocess.DEVNULL, env=env,
+        )
+        deadline = time.monotonic() + 10
+        try:
+            while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), "the subprocess did not reach its pause after writing the event"
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
+
+    assert json.loads(output.read_text(encoding="utf-8").splitlines()[0]) == {
+        "event": "skip", "path": "/seat-before-kill", "reason": "test event",
+        "lock": "busy/unknown",
+    }
+
+
+def test_apply_skips_seat_claimed_after_survey(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = _repo(tmp_path)
+    seat = _seat(root)
+    state_home, awake_home = tmp_path / "state", tmp_path / "awake-state"
+    monkeypatch.setenv("GOALFLIGHT_CODEX_STATE_DIR", str(state_home))
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(awake_home))
+    monkeypatch.setattr(pool, "_registered_worktree_paths", lambda *_a, **_k: [root, seat])
+    monkeypatch.setattr(pool, "default_seat_base", lambda *_a, **_k: "HEAD")
+    monkeypatch.setattr(pool, "_cow_prepare_outside_locks", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(refresh.goalflight_ledger, "runs_dir", lambda **_k: tmp_path / "ledger")
+    monkeypatch.setattr(gc, "ledger_index_for_dir", lambda *_a, **_k: gc.LedgerIndex([], []))
+    counts = {"seats_total": 1, "seats_free": 1, "seats_held": 0,
+              "private_bytes": None, "private_bytes_sampled": 0}
+    claim_locks = []
+
+    def survey(*_a, **_k):
+        lock_path = (pool._git_common_dir(root) / "goalflight-worktree-seat-locks"
+                     / "worker" / f"{seat.name}.lock")
+        lock_file = lock_path.open("r+", encoding="utf-8")
+        refresh.fcntl.flock(lock_file.fileno(), refresh.fcntl.LOCK_EX | refresh.fcntl.LOCK_NB)
+        claim_locks.append(lock_file)
+        item = {"path": seat, "kind": "writer", "free": True,
+                "oldest": 1, "idle": 86400}
+        return [item], counts
+
+    monkeypatch.setattr(refresh, "_survey", survey)
+    try:
+        result = refresh.main([
+            "--project-root", str(root), "--budget-seconds", "30",
+            "--idle-hours", "0", "--warm", "0", "--apply",
+        ])
+    finally:
+        for lock_file in claim_locks:
+            refresh.fcntl.flock(lock_file.fileno(), refresh.fcntl.LOCK_UN)
+            lock_file.close()
+
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert result == 0
+    assert {"event": "skip", "path": str(seat),
+            "reason": "registered pool worktree became held before action",
+            "lock": "busy/unknown"} in events
+
+
+def test_apply_reports_genuine_action_error_as_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = _repo(tmp_path)
+    seat = _seat(root)
+    _apply_stubs(root, monkeypatch, seat, tmp_path / "s-1.unusable")
+    monkeypatch.setenv("GOALFLIGHT_CODEX_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(tmp_path / "awake-state"))
+    monkeypatch.setattr(pool, "_registered_worktree_paths", lambda *_a, **_k: [root, seat])
+    monkeypatch.setattr(refresh.goalflight_ledger, "runs_dir", lambda **_k: tmp_path / "ledger")
+    monkeypatch.setattr(gc, "ledger_index_for_dir", lambda *_a, **_k: gc.LedgerIndex([], []))
+
+    def fail_locks(*_a, **_k):
+        raise OSError("simulated action failure")
+
+    monkeypatch.setattr(refresh, "_locks", fail_locks)
+    result = refresh.main([
+        "--project-root", str(root), "--budget-seconds", "30",
+        "--idle-hours", "0", "--warm", "0", "--apply",
+    ])
+
+    assert result == 1
+    assert f"seat refresh: {seat}: simulated action failure" in capsys.readouterr().err
+
+
+def test_loose_checkout_failure_does_not_skip_writer_seats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = _repo(tmp_path)
+    writer = root / "worktrees" / "worker" / "s-1"
+    loose = tmp_path / "loose-worktree"
+    marker = tmp_path / "s-1.unusable"
+    called = _apply_stubs(root, monkeypatch, writer, marker)
+    counts = {"seats_total": 1, "seats_free": 1, "seats_held": 0,
+              "private_bytes": None, "private_bytes_sampled": 0}
+    monkeypatch.setattr(refresh, "_survey", lambda *_a, **_k: (
+        [{"path": loose, "kind": "loose", "free": False},
+         {"path": writer, "kind": "writer", "free": True, "oldest": 1, "idle": 0}],
+        counts,
+    ))
+    monkeypatch.setattr(
+        refresh, "_clean",
+        lambda path, _deadline: (_ for _ in ()).throw(OSError("git status failed"))
+        if path == loose else (True, {}),
+    )
+    args = SimpleNamespace(budget_seconds=30, apply=True, warm=0, idle_hours=0, resumable_ok=False)
+    _root, _counts, errors = refresh._process(
+        root, args, tmp_path / "state", {}, time.monotonic() + args.budget_seconds,
+    )
+    assert errors == []
+    assert called == [True]
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert {"event": "loose-skip", "path": str(loose), "reason": "git status failed"} in events
+
+
+def test_unusable_marker_precedes_pool_retirement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _repo(tmp_path)
+    marker = tmp_path / "s-1.unusable"
+    called = _apply_stubs(root, monkeypatch, root / "worktrees" / "worker" / "s-1", marker)
+    args = SimpleNamespace(budget_seconds=30, apply=True, warm=0, idle_hours=24, resumable_ok=False)
+    refresh._process(root, args, tmp_path / "state", {}, time.monotonic() + args.budget_seconds)
+    assert called == [True]
+    assert not marker.exists()
+
+
+def test_apply_retires_warm_cap_without_resampling_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _repo(tmp_path)
+    marker = tmp_path / "s-1.unusable"
+    called = _apply_stubs(root, monkeypatch, root / "worktrees" / "worker" / "s-1", marker)
+    monkeypatch.setattr(refresh, "_activity", lambda *_a, **_k: pytest.fail("apply must use survey idle"))
+    args = SimpleNamespace(budget_seconds=30, apply=True, warm=0, idle_hours=24, resumable_ok=False)
+    refresh._process(root, args, tmp_path / "state", {}, time.monotonic() + args.budget_seconds)
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    retired = next(event for event in events if event["event"] == "retired")
+    assert retired["reason"] == "warm-cap"
+    assert called == [True]
+
+
+def test_marker_failure_never_calls_retirement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _repo(tmp_path)
+    called = _apply_stubs(root, monkeypatch, root / "seat", tmp_path / "marker", fail_marker=True)
+    args = SimpleNamespace(budget_seconds=30, apply=True, warm=0, idle_hours=24, resumable_ok=False)
+    refresh._process(root, args, tmp_path / "state", {}, time.monotonic() + args.budget_seconds)
+    assert called == []
+
+
+def test_failed_retirement_leaves_seat_unusable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _repo(tmp_path)
+    seat = _seat(root)
+    marker = pool._worktree_seat_unusable_path(seat)
+    called = _apply_stubs(root, monkeypatch, seat, marker, fail_retire=True)
+    args = SimpleNamespace(budget_seconds=30, apply=True, warm=0, idle_hours=24, resumable_ok=False)
+    refresh._process(root, args, tmp_path / "state", {}, time.monotonic() + args.budget_seconds)
+    assert called == [True]
+    assert marker.exists()
+    with pytest.raises(pool.WorktreeSeatError, match="marked unusable"):
+        pool._verify_existing_seat(root, seat)
+
+
+def test_dirty_seat_is_reported_without_pin_or_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repo(tmp_path)
+    seat = root / "worktrees" / "worker" / "s-dirty"
+    item = {"path": seat, "kind": "writer", "free": False,
+            "reason": 'dirty: {"changed_entries":1}', "metadata": [{}, {}],
+            "details": {"changed_entries": 1, "ignored_docs_private": 0, "nested_checkouts": []}}
+    counts = {"seats_total": 1, "seats_free": 0, "seats_held": 1,
+              "private_bytes": None, "private_bytes_sampled": 0}
+    monkeypatch.setattr(pool, "default_seat_base", lambda *_a, **_k: "HEAD")
+    monkeypatch.setattr(pool, "_cow_prepare_outside_locks", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(refresh, "_survey", lambda *_a, **_k: ([item], counts))
+    monkeypatch.setattr(refresh.gc, "ledger_index_for_dir", lambda *_a, **_k: gc.LedgerIndex([], []))
+    monkeypatch.setattr(refresh, "_unmerged", lambda *_a, **_k: 0)
+    monkeypatch.setattr(refresh, "_pin", lambda *_a, **_k: pytest.fail("dirty seat must not be pinned"))
+    monkeypatch.setattr(pool, "_retire_seat_worktree", lambda *_a, **_k: pytest.fail("dirty seat must not retire"))
+    args = SimpleNamespace(budget_seconds=30, apply=True, warm=0, idle_hours=0, resumable_ok=False)
+    home = tmp_path / "state"
+    refresh._process(root, args, home, {}, time.monotonic() + args.budget_seconds)
+    rows = (home / "harvest-ledger" / "pins.tsv").read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 2 and "changed_entries" in rows[1]
+
+
+def test_dry_run_writes_no_state_or_lock_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _repo(tmp_path)
+    _seat(root)
+    home, awake_home = tmp_path / "state", tmp_path / "awake-state"
+    monkeypatch.setenv("GOALFLIGHT_CODEX_STATE_DIR", str(home))
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(awake_home))
+    _safe_survey(monkeypatch)
+    def tree_state(path: Path):
+        if not path.exists():
+            return None
+        return sorted(
+            (str(item.relative_to(path)), item.is_dir(), item.is_symlink(),
+             item.lstat().st_mtime_ns,
+             item.read_bytes() if item.is_file() else None)
+            for item in path.rglob("*")
+        )
+    before_git, before_state = tree_state(root / ".git"), tree_state(home)
+    assert refresh.main(["--project-root", str(root), "--budget-seconds", "30"]) == 0
+    assert tree_state(root / ".git") == before_git
+    assert tree_state(home) == before_state
+    assert not awake_home.exists()
+
+
+def test_census_warns_after_growth(tmp_path: Path) -> None:
+    home, root = tmp_path / "state", tmp_path / "repo"
+    root.mkdir()
+    old = {"type": "census", "timestamp": (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).isoformat(),
+           "project_root": str(root), "seats_total": 5, "private_bytes": 100,
+           "private_bytes_sampled": 5}
+    home.mkdir(exist_ok=True)
+    (home / "seat-census.jsonl").write_text(json.dumps(old) + "\n", encoding="utf-8")
+    refresh._census(home, root, {"seats_total": 7, "seats_free": 4, "seats_held": 3,
+                                 "private_bytes": 130, "private_bytes_sampled": 7, "retired": 0})
+    rows = [json.loads(line) for line in (home / "seat-census.jsonl").read_text().splitlines()]
+    assert any(row["type"] == "warning" and "seats_total" in row["warning"] for row in rows)

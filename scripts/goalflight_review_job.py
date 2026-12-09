@@ -47,13 +47,35 @@ def _now() -> str:
 def _commit_early_terminal(payload: dict, *, project_root: str) -> None:
     """Journal-first terminalization for review failures before launch setup."""
     state = str(payload.get("state") or "failed")
+    controller_attribution = goalflight_ledger.controller_attribution_from_active_lease(
+        project_root, ambient_is_dispatcher=True
+    )
+    if not controller_attribution:
+        attention = goalflight_ledger._record_terminal_owner_gap(
+            project_root,
+            dispatch_id=str(payload["dispatch_id"]),
+            state=state,
+            reason=payload.get("reason") or payload.get("error"),
+            source="review_job",
+            owner_controller_label=payload.get("controller_label"),
+        )
+        attention_id = (
+            str(attention.value["item_id"])
+            if attention.committed and attention.value
+            else None
+        )
+        payload["terminal_pending_state"] = state
+        payload["state"] = "terminal_pending"
+        payload["terminal_commit_error"] = (
+            "refusing to mint a terminal attempt without a controller owner"
+            + (f"; attention item {attention_id}" if attention_id else "")
+        )
+        return
     result = goalflight_ledger.commit_terminal_authority(
         {
             "dispatch_id": str(payload["dispatch_id"]),
             "project_root": project_root,
-            **goalflight_ledger.controller_attribution_from_active_lease(
-                project_root, ambient_is_dispatcher=True
-            ),
+            **controller_attribution,
         },
         state=state,
         reason=payload.get("reason") or payload.get("error"),

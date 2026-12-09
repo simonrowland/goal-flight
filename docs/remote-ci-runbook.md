@@ -2,15 +2,20 @@
 
 The controller runs `scripts/goalflight_remote_ci.py`. Admission and run state
 lives on the configured node; no shared filesystem mount is required. The node
-needs the configured Python interpreter, Node, Git, flock, and `launchctl submit`
-for a per-run coalition. Missing Python, Node, or Git makes the box unhealthy.
+needs the configured Python interpreter, Node, and Git. It launches each
+workload as a detached process group, so health and execution do not require a
+GUI login. Missing Python, Node, or Git makes the box unhealthy.
 
 ## Configuration (v2)
 
 Commands are argv arrays. `remote_exec` is the sole transport primitive: execute
 its `{script}` argument on the named box and return stdout, stderr, and exit
-code. For SSH, use `["ssh", "{host}", "{script}"]`; SSH passes the snippet to the
-remote shell. The controller installs the node helper under
+code. For SSH, use `["ssh", "{host}", "{script}"]`; OpenSSH passes the command
+string through the remote shell, so the controller builds it as one line with
+individual arguments shell-quoted. Keep `{script}` a single command. Send
+multi-line scripts on stdin (`ssh HOST bash -s <<'EOF'`) instead of embedding
+them in a `bash -c` or `sh -c` argument. The controller installs the node
+helper under
 `<managed-root>/helpers/remote-ci/` at a content-addressed path, verifies its
 SHA-256 before every operation, and atomically reinstalls missing, mismatched,
 or unreadable copies. Direct SSH operations reuse established connections where
@@ -19,15 +24,22 @@ available; otherwise they open a fresh connection.
 `runner.command` is a **node-local foreground argv**, not an SSH command. The
 wrapper submits the repository root, relative cwd, command, and allowlisted
 environment through the laptop spool. Matched-pair gates use the existing
-`goalflight_remote_ci` gate CLI. The laptop daemon
-snapshots modified and untracked non-ignored files, deletions, renames, execute
-bits, and symlinks into a commit. Once a box is selected and the run has a
-lease, it asks that box for a lease-pinned confirmed bundle basis and creates
-an incremental bundle when the basis is an ancestor of the snapshot. First
-contact, unknown bases, and divergent history use a self-contained bundle. The
-node verifies and fetches the bundle before confirming the new basis. The
-bundle is shipped over the configured SSH transport. The Studio needs no
-access to a remote Git repository. Ignored files are not shipped, so suites that depend on ignored
+`goalflight_remote_ci` gate CLI. By default the laptop daemon snapshots
+modified and untracked non-ignored files, deletions, renames, execute bits, and
+symlinks into a commit, then ships an incremental or self-contained bundle over
+the configured SSH transport. The node verifies and fetches the bundle before
+confirming the new basis. The Studio needs no access to a remote Git repository.
+With `git_push_transport: true`, clean commits stream with `git push` to a
+lease-specific ref in the node's existing project mirror. The node clones its
+current base checkout with `cp -c -R`, checks out that arm's commit, verifies
+the Git tree, and launches from that lease checkout. Dirty snapshots always use
+the bundle path before any push. A missing mirror or base, unsupported node,
+push failure, or tree mismatch uses the bundle path. Pair base arms also push
+the candidate commit needed for their test overlay. The switch defaults to
+`false` and must remain off until every daemon has this helper version.
+Resident tickets and project profiles that need base overlays or seat-sibling
+links continue to use the bundle path in this phase.
+Ignored files are not shipped, so suites that depend on ignored
 build output must build it. Tracked submodule gitlinks, Git LFS pointers, or
 symlinks that target outside the snapshot (absolute or relative) run locally
 with a fallback reason. Untracked nested Git checkouts are omitted from the
@@ -95,6 +107,7 @@ heavy for remote routing. Override values are not included in receipts.
   },
   "repo": "<stable-repository-id>",
   "repo_url": "<private-git-url>",
+  "git_push_transport": false,
   "test_requirements": "requirements-test.txt",
   "admission": {"queue_wait_seconds": 1, "max_wait_seconds": 30},
   "local_env": {"PATH": null},
@@ -182,10 +195,9 @@ The shared directory contains `tokens/`, `tickets/`, a monotonic
 `<managed-root>/admission/runs/` are still listed, statused, cancelled, and
 cleared, and a non-released one still reserves its token index. Persistent
 token sentinels must never be unlinked. The holder keeps a separate
-incarnation lock. The holder keeps the token flock; launchd cannot inherit
-it. SIGKILL of the holder drops that flock, and the lease stays `running`
-or `draining` until cleanup proves the coalition empty and writes
-`released` under `queue.lock`. A second admission cannot
+incarnation lock and the token flock. SIGKILL of the holder drops that flock,
+and the lease stays `running` or `draining` until cleanup proves the recorded
+process group empty and writes `released` under `queue.lock`. A second admission cannot
 take the token or the slot while that lease is unresolved. Numbered tickets
 are allocated under the shared queue lock;
 project request names and controller clocks do not determine cross-project
@@ -222,7 +234,7 @@ KiB. A receipt marks legacy retained runs with missing captures as unavailable.
 ### Project profiles
 
 `boxes` is also the per-project host allowlist: a project can name only the
-boxes it may use. Keep every project that targets one physical Studio on the
+boxes it may use. Keep every project that targets one physical host on the
 same managed root and P-core/token defaults.
 
 Choose one `environment` recipe per project:
@@ -309,11 +321,12 @@ by repository pytest configuration are not covered, so use a project marker or
 configuration for those selections.
 
 The node does not provision external project inputs. The project controller
-must configure their required paths and receipt probes. The example project policy
-in `configs/remote-ci-example-sim.example.json` declares copied `docs-private`
-and `example-data/config.toml` overlays, a `.venv` symlink, and the external
-example dependency `PYTHONPATH`. It pins dependency configuration and cache versions, the imported example
-dependency path and tree commit, and NumPy before the workload starts.
+must configure their required paths and receipt probes. The example project
+policy in `configs/remote-ci-example-sim.example.json` declares copied
+`private-data` and `example-data/config.toml` overlays, a `.venv` symlink, and
+the external example dependency `PYTHONPATH`. It pins dependency configuration
+and cache versions, the imported example dependency path and tree commit, and
+NumPy before the workload starts.
 An absent or mismatched pin is a typed setup failure. Its `fallback=queue`
 policy returns `RemoteUnavailable` after the bounded admission wait instead
 of starting the command on the controller.
@@ -331,8 +344,8 @@ the hermetic fake node:
 - Run each opted-in focused test locally and remotely on the allowed Studio,
   compare verdicts and relevant imported module paths, and confirm missing or
   mismatched inputs follow the configured fallback policy.
-- Verify the allowlist excludes studio-1 for project-a/pm2 and excludes studio-1
-  and studio-3 for example-sim.
+- Verify the example-sim allowlist uses the configured `example-box` and
+  `example-box-2` boxes.
 
 One managed root per box holds the whole lifecycle:
 
@@ -357,7 +370,7 @@ The node command receives `GOALFLIGHT_REMOTE_CI_SLOT_DIR` for the leased seat
 and `GOALFLIGHT_REMOTE_CI_CHECKOUT_DIR` for the repository checkout inside it
 (equal to the seat unless `checkout_basename` is set). It
 also receives `GOALFLIGHT_REMOTE_CI_RUN_DIR` and
-`GOALFLIGHT_REMOTE_CI_RESULT_INDEX`. Adapters (battery, pm2, kiln) must use
+`GOALFLIGHT_REMOTE_CI_RESULT_INDEX`. Adapters (battery, pm2, sample-repo) must use
 `checkout_dir` for repository operations and keep the checkout inside the
 assigned slot. They must not `git worktree add` a per-SHA path or write a
 checkout under `$HOME`. Migrating those scripts is a later change; this runner
@@ -375,9 +388,13 @@ The node then does not exec, releases the token, and records `capacity-refused`.
 On release the node appends one JSON line to `results/index.jsonl`
 (`run_id`, `repo`, `sha`, `slot`, `host`, `start`, `finish`, `status`,
 `exit_code`, `body_path`, `bytes`), fsyncs that file, and fsyncs the results
-directory on every append, before any body is removed. GC deletes only
-a released body that already has that line, has no live `pid + start_token +
-run_dir`, and has no process whose cwd is the run directory. Successful
+directory on every append, before any body is removed. The index rotates by
+size and retains `index.jsonl` plus `index.jsonl.1`; its row is not a
+prerequisite for body cleanup. GC uses the released lease marker's timestamp,
+then a retained index timestamp, then `result.json` mtime to establish age. It
+deletes only released bodies with no live `pid + start_token + run_dir` and no
+process whose cwd is the run directory. If either retained index segment is
+unreadable, output and run-body cleanup are deferred for that pass. Successful
 bodies are kept for 7 days and the newest 20. Other terminal bodies are kept
 for 14 days and the newest 50. Unknown, unreadable, or live bodies stay.
 `gc` prints `class`, `bytes`, and `path`; `gc --apply` deletes eligible
@@ -414,7 +431,9 @@ behind `runner.command` as node-local argv. v2 rejects `token_key` and
 Move live caps to the node file above.
 
 Remove `watch_command`, `collect_command`, and `cancel_command`: the node
-holder records output, watches completion, and cancels that job's coalition.
+holder records output, watches completion, and cancels the recorded process
+group. Leases from the earlier launchd path keep using their coalition cleanup
+compatibility path until they drain.
 Remove `chunk_size` and `verbose_option`. Their former helper was never
 connected to execution. The canon no longer claims automatic chunking;
 project test policy can explicitly select `-v` and bounded selections.
@@ -443,6 +462,9 @@ python3 scripts/goalflight_remote_ci.py --config .goal-flight/remote-ci.json rea
 python3 scripts/goalflight_remote_ci.py --config .goal-flight/remote-ci.json clear \
   --box <box-id> --run-dir <run-dir> --lease-token <lease-token> \
   --pid <holder-pid> --start-token <start-token>
+# For a launch proven never to have started, omit both identity options:
+python3 scripts/goalflight_remote_ci.py --config .goal-flight/remote-ci.json clear \
+  --box <box-id> --run-dir <run-dir> --lease-token <lease-token>
 python3 scripts/goalflight_remote_ci.py --config .goal-flight/remote-ci.json gc
 python3 scripts/goalflight_remote_ci.py --config .goal-flight/remote-ci.json gc --apply
 python3 scripts/goalflight_remote_ci.py --config .goal-flight/remote-ci.json \
@@ -455,14 +477,21 @@ python3 scripts/goalflight_remote_ci.py --config .goal-flight/remote-ci.json \
 `result_dir/<request-id>.json`; workers write request files only. The wrapper
 prints the receipt and returns the verified command exit status, or runs the
 local command with `runner.timeout_seconds` after any non-verdict remote error.
+A clear without `--pid` and `--start-token` is accepted only when the node
+proves the launch never started, no wrapper identity exists, and the gate is
+closed. Older launchd leases also require the recorded launchd job to be absent
+and the holder coalition to be empty. Supply both identity options together
+when clearing any other lease. Each clear
+records the caller, whether identity was absent, and whether it was kept,
+cleared, or refused in the node admission audit log.
 A targeted GREEN never replaces the
 controller's matched BASE/CANDIDATE gate. See
 [the controller protocol](../protocols/remote-ci.md) for requests and receipts.
 
 ### Copy-on-write repo pool
 
-The example project policy enables two seats each on `example-box` and
-`studio-3`; `studio-1` is disabled for this pilot.
+The example fleet config enables two seats each on `example-box` and
+`example-box-3`; `example-box-1` is disabled for this pilot.
 
 Each configured box stores one bare mirror per repo at
 `<managed-root>/repos/<repo>/mirror.git`. The per-repo `pool.lock` serializes
@@ -508,31 +537,35 @@ Cancellation checks all three fields against the node record and requires
 controller. When the wrapper falls back, it leaves a cancellation marker in the
 spool; the daemon checks it while waiting and best-effort cancels the remote run.
 Daemon startup and polling reap runs owned by a dead daemon. The wrapper ignores
-a late remote result. The holder reads the
-cancellation request and kills the workload's launchd
-coalition, one pid at a time. It re-reads coalition membership together with
-that pid's start time before SIGTERM and again before SIGKILL, and does not
-signal a pid whose incarnation changed. No controller process signals a
-guessed or reused node PID. The job label is stored on the lease before
-`launchctl submit`, and the workload does not exec until the coalition id is
-stored too. Exit status is read from `launchctl list` before the job is
-removed. A missing status is not success. A failed `launchctl remove` leaves
-the label on the draining lease so reap can retry it.
+a late remote result. For current leases, the parent records the detached
+workload's PID, start token, and process group before opening the command gate.
+The command inherits a unique per-lease environment marker. Cleanup checks
+same-uid process arguments through macOS `KERN_PROCARGS2`, checks every PID
+against its start token, and also scans the recorded process group for ordinary
+children. It signals each verified PID and holds capacity until both censuses
+are empty. No controller process signals a guessed or reused node PID. A
+descendant that clears its marker, starts a separate session, and leaves the
+managed seat can escape both censuses; the existing cwd check blocks release
+while a process still uses the seat as its current directory.
 
-Unknown identity stays unknown and is kept. A dead holder is kept until the
-command deadline stored on the lease. After that deadline, reap sets the
-lease to `draining` and signals every member of the coalition recorded when
-the workload was submitted to launchd. Descendants stay in that coalition
-across `setsid` and after the parent is reparented. The login session's
-coalition is not a kill target. Each member's pid and start time is kept on
-the lease and checked again, with its coalition, before SIGKILL. A failed or
-partial member read is unknown, not an empty tree. The token is released only
-after a complete enumeration shows nobody left and the launchd job is verified
-gone. If the job never got a private coalition, or the pid list cannot be
-read, the lease stays `draining`. `clear` is the same kill for a holder
-that is already dead. It writes `<managed-root>/admission/audit.log`. A live
-holder is not cleared. The controller does not keep a request-state mirror
-beside `result_dir`.
+Older leases with a launchd label continue through the compatibility path. It
+reads both `gui/<uid>` and `user/<uid>` domains, checks the recorded coalition
+and each member's PID/start token before signalling, captures exit status,
+removes the label, and keeps the lease `draining` when any evidence is unknown.
+The node's global launchd GC also continues to remove orphaned per-run labels.
+The token is released only after the old coalition is empty and the label is
+verified gone. `clear` applies the matching cleanup for a holder that is already
+dead and writes `<managed-root>/admission/audit.log`. A live holder is not
+cleared. The controller does not keep a request-state mirror beside
+`result_dir`.
+
+Health, enqueue, and status each run a bounded reap pass for process-group
+leases, so their recovery does not depend on the resident GUI admit-loop agent.
+An older node helper cannot reap a `launch_method: process-group` lease and
+fails closed. Before rolling back the helper, clear each such lease with the
+current helper using its run directory and lease token, then confirm status is
+`released`; if rollback already happened, reinstall the current content-addressed
+helper first. Do not remove the lease or free its token by hand.
 
 The reaper reads node leases directly. It acts only when the owning controller
 PID is proven absent on its recorded controller hostname. A different
@@ -548,12 +581,12 @@ has disappeared.
 
 ## First live run
 
-Before routing the full gate, verify remote health for each configured Studio.
+Before routing the full gate, verify remote health for each configured host.
 Admitted runs keep using the server that was verified at admission. Confirm
 `/opt/homebrew/bin/python3 --version`, `node --version`, and
 `git --version` work in the non-login SSH environment, and that the node can
 write under `~/.goal-flight/remote-ci-managed` (or the configured managed root).
-Source arrives in a Git bundle from the laptop, so the Studio does not need
+Source arrives in a Git bundle from the controller, so the remote host does not need
 repository access. Confirm package-index
 access or a complete cache for the configured requirements, including nested
 `-r`/`--requirement` and `-c`/`--constraint` files.
@@ -568,8 +601,9 @@ first live gate, require `route=studio`, successful remote health verification,
 the worker `HEAD` and snapshot SHA, and a non-empty requirements hash. Admitted
 runs keep using the server that was verified at admission. Completed receipts
 retain the admitted `box_id` and `expected_hostname` alongside the actual
-`measured_hostname`. Check the
-expected command id, box id, CPU/wall time, and load at start/end. A local-fallback
+`measured_hostname`. Follow-up operations stay pinned to the measured SSH peer
+address from verification; control operations also check the expected hostname.
+Check the expected command id, box id, CPU/wall time, and load at start/end. A local-fallback
 receipt is useful evidence that fallback works, but it does not verify the
 Studio.
 Before expanding the heavy-command allowlist, drill an SSH drop, daemon death,

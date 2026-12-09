@@ -1204,17 +1204,17 @@ def case_ambiguous_pool_label_does_not_reduce_unrelated_seat_lane() -> None:
     billing = {
         "accounts": [
             {
-                "account_key": "25ca6b",
+                "account_key": "000001",
                 "limit_pool_id": "openai-simon",
                 "agent_labels": shared_labels,
             },
             {
-                "account_key": "cf9f50",
+                "account_key": "000002",
                 "limit_pool_id": "openai-tim",
                 "agent_labels": shared_labels,
             },
             {
-                "account_key": "d78343",
+                "account_key": "000003",
                 "limit_pool_id": "openai-default",
                 "agent_labels": shared_labels,
             },
@@ -1289,7 +1289,7 @@ def case_ambiguous_pool_label_does_not_reduce_unrelated_seat_lane() -> None:
     # Account-scoped pressure still emits no actuatable caps and does not
     # change label capacity (sibling-seat isolation).
     account_pressure = cap.goalflight_rate_pressure.recommend(
-        {"account:openai:cf9f50": 3},
+        {"account:openai:000002": 3},
         caps,
         threshold=3,
         pool_map=pool_map,
@@ -1307,8 +1307,8 @@ def case_real_quota_tail_hard_stops_only_ledger_account(state_dir: Path) -> None
     """Real billing/ledger vocabulary must never widen one seat into label caps.
 
     Input path:
-      blocked_session_limit records with effective_account=cf9f50 + exhausted
-      tail prose → pressure_per_provider → account:openai:cf9f50 → recommend
+      blocked_session_limit records with effective_account=000002 + exhausted
+      tail prose → pressure_per_provider → account:openai:000002 → recommend
       (scope=account) → decorate_pressure_payload (stuck tails, hard_stop kinds).
     """
     isolated_state = state_dir / "real-quota-vocabulary"
@@ -1342,10 +1342,10 @@ def case_real_quota_tail_hard_stops_only_ledger_account(state_dir: Path) -> None
         )
 
     for idx in range(3):
-        write_record(idx, "cf9f50", "tim")
+        write_record(idx, "000002", "tim")
     # A recognized tail on another OpenAI seat must not be attached to the
-    # thresholded cf9f50 entry merely because both records use label "codex".
-    write_record(0, "25ca6b", "simon")
+    # thresholded 000002 entry merely because both records use label "codex".
+    write_record(0, "000001", "simon")
 
     billing = {
         "accounts": [
@@ -1378,8 +1378,8 @@ def case_real_quota_tail_hard_stops_only_ledger_account(state_dir: Path) -> None
             os.environ["GOALFLIGHT_STATE_DIR"] = old_state
 
     entries = {entry["budget_key"]: entry for entry in pressure["providers_under_pressure"]}
-    assert set(entries) == {"account:openai:cf9f50"}, entries
-    entry = entries["account:openai:cf9f50"]
+    assert set(entries) == {"account:openai:000002"}, entries
+    entry = entries["account:openai:000002"]
     assert entry["scope"] == "account", entry
     assert entry["provider"] == "openai", entry
     assert entry["label_resolution"]["status"] == "resolved_with_warning", entry
@@ -1394,12 +1394,12 @@ def case_real_quota_tail_hard_stops_only_ledger_account(state_dir: Path) -> None
     advisory = entry.get("account_quota_advisory")
     assert isinstance(advisory, dict), entry
     assert advisory.get("enforced_by_capacity") is False, advisory
-    assert advisory.get("account_key") == "cf9f50", advisory
+    assert advisory.get("account_key") == "000002", advisory
     assert advisory.get("provider") == "openai", advisory
     assert "no automated consumer" in str(advisory.get("message") or ""), advisory
     assert "not enforced by the capacity gate" in str(advisory.get("message") or ""), advisory
     assert entry["stuck_worker_count"] == 3, entry
-    assert {item["effective_account"] for item in entry["stuck_workers"]} == {"cf9f50"}, entry
+    assert {item["effective_account"] for item in entry["stuck_workers"]} == {"000002"}, entry
 
     # Advisory text must not claim a hold capacity does not perform.
     advisory_text = cap.goalflight_quota_stuck.advisory_payload(entry)["text"]
@@ -1457,17 +1457,17 @@ def case_cross_label_exhausted_tail_does_not_hard_stop_ambiguous_lane(
     billing = {
         "accounts": [
             {
-                "account_key": "25ca6b",
+                "account_key": "000001",
                 "limit_pool_id": "openai-simon",
                 "agent_labels": shared_labels,
             },
             {
-                "account_key": "cf9f50",
+                "account_key": "000002",
                 "limit_pool_id": "openai-tim",
                 "agent_labels": shared_labels,
             },
             {
-                "account_key": "d78343",
+                "account_key": "000003",
                 "limit_pool_id": "openai-default",
                 "agent_labels": shared_labels,
             },
@@ -1693,17 +1693,17 @@ def case_matching_exhausted_tail_still_hard_stops_own_labels(
     billing = {
         "accounts": [
             {
-                "account_key": "25ca6b",
+                "account_key": "000001",
                 "limit_pool_id": "openai-simon",
                 "agent_labels": shared_labels,
             },
             {
-                "account_key": "cf9f50",
+                "account_key": "000002",
                 "limit_pool_id": "openai-tim",
                 "agent_labels": shared_labels,
             },
             {
-                "account_key": "d78343",
+                "account_key": "000003",
                 "limit_pool_id": "openai-default",
                 "agent_labels": shared_labels,
             },
@@ -1782,12 +1782,12 @@ def case_label_set_match_hard_stops_when_budget_key_path_unavailable() -> None:
     billing = {
         "accounts": [
             {
-                "account_key": "25ca6b",
+                "account_key": "000001",
                 "limit_pool_id": "openai-simon",
                 "agent_labels": shared_labels,
             },
             {
-                "account_key": "cf9f50",
+                "account_key": "000002",
                 "limit_pool_id": "openai-tim",
                 "agent_labels": shared_labels,
             },

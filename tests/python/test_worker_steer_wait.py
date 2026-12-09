@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -1227,12 +1228,46 @@ def _env(tmp: Path) -> dict[str, str]:
             "PYTHONPATH": str(SCRIPTS) + os.pathsep + env.get("PYTHONPATH", ""),
         }
     )
+    project_root = tmp / "canonical-root"
+    project_root.mkdir(parents=True, exist_ok=True)
+    owner_label = "worker-steer-test-controller"
+    # b-650-ownerless-attempts.md: watcher protocol tests need a recorded owner for terminal markers.
+    with patch.dict(os.environ, env, clear=False):
+        authority = watch.goalflight_journal.open_or_create_journal(project_root)
+        owner = authority.claim_or_renew_lease(
+            owner_label, principal={"principal_id": owner_label}
+        )
+    assert owner.committed and owner.value is not None, owner
+    env.update(
+        {
+            "GOALFLIGHT_PROJECT_ROOT": str(project_root),
+            "GOALFLIGHT_CONTROLLER_LABEL": owner_label,
+            "GOALFLIGHT_CONTROLLER_LEASE_NONCE": owner.value.nonce,
+        }
+    )
     return env
 
 
 def _prepare_question_outbox(env: dict[str, str], dispatch_id: str) -> Path:
     outbox = Path(env["GOALFLIGHT_DISPATCH_DIR"]) / f"{dispatch_id}.questions"
     outbox.mkdir(parents=True, exist_ok=True)
+    # b-650-ownerless-attempts.md: worker-wait terminal tests need the owned attempt from dispatch setup.
+    owner_label = env["GOALFLIGHT_CONTROLLER_LABEL"]
+    owner_nonce = env["GOALFLIGHT_CONTROLLER_LEASE_NONCE"]
+    project_root = Path(env["GOALFLIGHT_PROJECT_ROOT"])
+    with patch.dict(os.environ, env, clear=False):
+        authority = watch.goalflight_journal.open_or_create_journal(project_root)
+        rows = authority.read_all(
+            "SELECT owner_controller_label FROM dispatch_attempts WHERE dispatch_id = ?",
+            (dispatch_id,),
+        )
+        if not rows:
+            prepared = authority.prepare_attempt(
+                dispatch_id,
+                owner_controller_label=owner_label,
+                owner_session_nonce=owner_nonce,
+            )
+            assert prepared.committed and prepared.value is not None, prepared
     return outbox
 
 
@@ -3170,6 +3205,7 @@ def test_tracked_worker_user_need_still_blocks_dispatch(tmp_path: Path) -> None:
     """
     dispatch_id = "tracked-user-need-blocks"
     env = _env(tmp_path)
+    _prepare_question_outbox(env, dispatch_id)
     tail = tmp_path / "tracked-need.tail"
     status = tmp_path / "tracked-need.status.json"
     worker_code = r'''

@@ -9,6 +9,7 @@ import builtins
 from contextlib import nullcontext
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -38,13 +39,57 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture(autouse=True)
+def _restore_interrupt_handlers(_pytest_handlers):
+    for signum, handler in _pytest_handlers.items():
+        signal.signal(signum, handler)
+    try:
+        yield
+    finally:
+        for signum, handler in _pytest_handlers.items():
+            signal.signal(signum, handler)
+
+
+@pytest.fixture(scope="module")
+def _pytest_handlers():
+    return {
+        signum: signal.getsignal(signum)
+        for signum in (signal.SIGINT, signal.SIGTERM)
+    }
+
+
+@pytest.fixture(autouse=True)
 def _isolated_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for key in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+    ):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv(
         "GOALFLIGHT_ACP_PYTHON", str(ROOT / ".missing-acp-test-python")
     )
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text(
+        "[user]\n"
+        "\tname = Goal Flight Test\n"
+        "\temail = goalflight-test@example.invalid\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+    for key in (
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv(
         "GOALFLIGHT_DISPATCH_DIR", str(tmp_path / "state" / "dispatch")
@@ -60,6 +105,7 @@ def _isolated_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.delenv("GOALFLIGHT_CODEX_CONTEXT_MODE", raising=False)
     monkeypatch.setattr(D, "_CODEX_SEAT_API_CACHE", D._CODEX_SEAT_API_UNSET)
+    monkeypatch.setattr(D, "_codex_seat_admission_reason", lambda _account: None)
 
 
 def test_read_only_worker_prompt_guides_writable_repo_copies(tmp_path: Path) -> None:
@@ -122,6 +168,8 @@ def _stub_bash_launch(
     recorded_account: str | None = None,
     resolver_account_calls: list[str | None] | None = None,
     prompt_file: Path | None = None,
+    dashboard_exports: list | None = None,
+    real_admission: bool = False,
 ) -> tuple[dict, list[dict]]:
     monkeypatch.delenv("GOALFLIGHT_CONTROLLER_LABEL", raising=False)
     monkeypatch.delenv("GOALFLIGHT_CONTROLLER_SESSION_ID", raising=False)
@@ -168,7 +216,9 @@ def _stub_bash_launch(
         if resolver_error is not None:
             raise resolver_error
         if resolved[0]:
-            Path(resolved[0]).mkdir(parents=True, exist_ok=True)
+                Path(resolved[0]).mkdir(
+                    parents=True, exist_ok=True, mode=0o700
+                )
         return resolved
 
     if api_missing:
@@ -191,8 +241,11 @@ def _stub_bash_launch(
         ordering.append("capacity")
         if capacity_calls is not None:
             capacity_calls.append(_args[0])
+        if real_admission:
+            return real_acquire_capacity(*_args, **_kwargs)
         return "lease-test"
 
+    real_acquire_capacity = D._acquire_capacity
     monkeypatch.setattr(D, "_acquire_capacity", allow_capacity)
     # The fake lease is never written to capacity state, so the launcher's
     # "lease still held before spawn" check must be faked alongside it.
@@ -249,7 +302,10 @@ def _stub_bash_launch(
             "complete",
         ),
     )
-    monkeypatch.setattr(D, "_export_dashboard_status_for_project", lambda *_args: None)
+    monkeypatch.setattr(
+        D, "_export_dashboard_status_for_project",
+        lambda *args: dashboard_exports.append(args) if dashboard_exports is not None else None,
+    )
     monkeypatch.setattr(D, "_upsert_project_registry_for_dispatch", lambda *_args: None)
     monkeypatch.setattr(D, "_start_dashboard_refresh_for_project", lambda *_args: None)
 
@@ -611,7 +667,7 @@ def test_cursor_bash_sandbox_grants_child_tmpdir(
     )
     monkeypatch.setattr(S.shutil, "which", lambda _name: "/usr/bin/sandbox-exec")
 
-    wrapped = D._wrap_cursor_os_sandbox(["cursor-agent", "-p"], args)
+    wrapped = D._wrap_worker_os_sandbox_after_isolation(["cursor-agent", "-p"], args)
 
     profile = wrapped[2]
     assert f'(subpath "{custom_tmp}")' in profile, profile
@@ -920,7 +976,12 @@ def test_bash_queue_retry_rebuilds_missing_home_for_new_admitted_account(
     home = D._codex_dispatch_homes_dir() / dispatch_id
     resolver_accounts: list[str | None] = []
     monkeypatch.setattr(
-        D, "select_codex_account", lambda **_kwargs: ("seat-b", [])
+        D,
+        "select_codex_account",
+        lambda **kwargs: (
+            None if "seat-b" in kwargs.get("exclude_accounts", set()) else "seat-b",
+            [],
+        ),
     )
     worker, ledger_calls = _stub_bash_launch(
         monkeypatch,
@@ -994,7 +1055,14 @@ def test_bash_queue_home_account_mismatch_keeps_existing_rollout(
     rollout = home / "sessions" / "rollout.jsonl"
     rollout.parent.mkdir(parents=True)
     rollout.write_text("session data\n", encoding="utf-8")
-    monkeypatch.setattr(D, "select_codex_account", lambda **_kwargs: ("seat-b", []))
+    monkeypatch.setattr(
+        D,
+        "select_codex_account",
+        lambda **kwargs: (
+            None if "seat-b" in kwargs.get("exclude_accounts", set()) else "seat-b",
+            [],
+        ),
+    )
     cleanups: list[str] = []
     _stub_bash_launch(
         monkeypatch,
@@ -1321,7 +1389,9 @@ def _run_acp_to_spawn_failure(
         if resolver_error is not None:
             raise resolver_error
         if resolved[0]:
-            Path(resolved[0]).mkdir(parents=True, exist_ok=True)
+            Path(resolved[0]).mkdir(
+                parents=True, exist_ok=True, mode=0o700
+            )
         return resolved
 
     if api_missing:
@@ -2175,6 +2245,21 @@ def test_context_mode_disable_requires_effective_home_table(tmp_path: Path) -> N
 def test_watcher_cleanup_is_detached_and_resolved_home_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    owner_label = "codex-seam-test-controller"
+    authority = W.goalflight_journal.open_or_create_journal(ROOT)
+    owner = authority.claim_or_renew_lease(
+        owner_label, principal={"principal_id": owner_label}
+    )
+    assert owner.committed and owner.value is not None, owner
+    prepared = authority.prepare_attempt(
+        "watcher-cleanup",
+        owner_controller_label=owner_label,
+        owner_session_nonce=owner.value.nonce,
+    )
+    assert prepared.committed and prepared.value is not None, prepared
+    # b-650-ownerless-attempts.md: cleanup assertions run after an owned terminal commit.
+    monkeypatch.setenv("GOALFLIGHT_CONTROLLER_LABEL", owner_label)
+    monkeypatch.setenv("GOALFLIGHT_CONTROLLER_LEASE_NONCE", owner.value.nonce)
     cleanups: list[str] = []
     monkeypatch.setattr(
         D,
@@ -2790,10 +2875,10 @@ def test_not_before_contradicted_by_newer_healthy_probe_no_longer_gates(
             "not_before": "2026-09-01T11:44:00Z",
             "request": {
                 "not_before": "2026-09-01T11:44:00Z",
-                "account": "25ca6b",
+                "account": "000001",
                 "agent": "codex",
             },
-            "dispatch_argv": ["--agent", "codex", "--account", "25ca6b"],
+            "dispatch_argv": ["--agent", "codex", "--account", "000001"],
         },
     )
     monkeypatch.setattr(
@@ -2802,7 +2887,7 @@ def test_not_before_contradicted_by_newer_healthy_probe_no_longer_gates(
         [
             {
                 "provider": "codex",
-                "account": "25ca6b",
+                "account": "000001",
                 "remaining": "100%",
                 "reset_at": None,
                 "flags": [],
@@ -2825,7 +2910,7 @@ def test_not_before_contradicted_by_newer_healthy_probe_no_longer_gates(
             "schema": L.SCHEMA,
             "dispatch_id": "stale-wall",
             "agent": "codex",
-            "effective_account": "25ca6b",
+            "effective_account": "000001",
             "state": "quota_exhausted",
             "limit_kind": "exhausted",
             "reset_at": "2026-09-01T11:44:00Z",
@@ -2875,10 +2960,10 @@ def _drain_held_not_before(
             "not_before": not_before,
             "request": {
                 "not_before": not_before,
-                "account": "25ca6b",
+                "account": "000001",
                 "agent": "codex",
             },
-            "dispatch_argv": ["--agent", "codex", "--account", "25ca6b"],
+            "dispatch_argv": ["--agent", "codex", "--account", "000001"],
         },
     )
     monkeypatch.setattr(D, "_NOT_BEFORE_PROBE_ROWS", [probe_row])
@@ -2921,7 +3006,7 @@ def test_not_before_hold_detail_names_winning_probe_and_age(
         dispatch_id="held-probe-win",
         probe_row={
             "provider": "codex",
-            "account": "25ca6b",
+            "account": "000001",
             "remaining": "0%",
             "reset_at": None,
             "flags": ["walled"],
@@ -2939,7 +3024,7 @@ def test_not_before_hold_detail_names_winning_probe_and_age(
             "schema": L.SCHEMA,
             "dispatch_id": "stale-ok",
             "agent": "codex",
-            "effective_account": "25ca6b",
+            "effective_account": "000001",
             "state": "complete",
             "ended_at": "2026-08-20T00:48:00+00:00",
         },
@@ -2966,7 +3051,7 @@ def test_not_before_hold_detail_names_winning_dispatch_and_age(
         dispatch_id="held-dispatch-win",
         probe_row={
             "provider": "codex",
-            "account": "25ca6b",
+            "account": "000001",
             "remaining": "92%",
             "reset_at": None,
             "flags": [],
@@ -2984,7 +3069,7 @@ def test_not_before_hold_detail_names_winning_dispatch_and_age(
             "schema": L.SCHEMA,
             "dispatch_id": "fresh-wall",
             "agent": "codex",
-            "effective_account": "25ca6b",
+            "effective_account": "000001",
             "state": "quota_exhausted",
             "limit_kind": "exhausted",
             "reset_at": "2026-09-01T11:44:00Z",
@@ -3072,3 +3157,236 @@ def test_quota_reconcile_writes_the_measured_limit_state(tmp_path: Path) -> None
     # A state outside the reconcile-input set passes through untouched.
     state2, _ = D._quota_limited_state_reason("complete", None, tail, agent="codex")
     assert state2 == "complete"
+
+
+def test_launch_bounds_ledger_scans_and_never_exports_dashboard_inline(monkeypatch, tmp_path):
+    scans = []
+    exports = []
+    pressure_scans = []
+    original = L.read_records
+    original_collect = C.goalflight_rate_pressure.collect_records
+
+    def counted_collect(*args, **kwargs):
+        pressure_scans.append(True)
+        return original_collect(*args, **kwargs)
+
+    def counted_read(**kwargs):
+        scans.append(True)
+        return original(**kwargs)
+
+    monkeypatch.setattr(L, "read_records", counted_read)
+    monkeypatch.setattr(C.goalflight_rate_pressure, "collect_records", counted_collect)
+    worker, transitions = _stub_bash_launch(
+        monkeypatch, tmp_path, resolved=(None, None), dashboard_exports=exports,
+        real_admission=True,
+    )
+    assert worker
+    assert any(row["state"] == "starting" for row in transitions)
+    assert len(pressure_scans) == 1
+    # Explicit cwd admission and the final ownership check each need fresh
+    # evidence; pressure is a separate, single history scan.
+    assert len(scans) <= 2
+    assert exports == []
+
+
+def test_occupancy_refuses_starting_owner_published_after_admission(monkeypatch, tmp_path):
+    args = D._build_launch_parser().parse_args([
+        "--agent", "codex", "--dispatch-id", "admission-snapshot",
+        "--cwd", str(tmp_path), "--in-place",
+    ])
+
+    def admitted(acquire_args, **_kwargs):
+        acquire_args._rate_pressure_records = []
+        return {"decision": "allow", "lease": {"lease_id": "admitted"}}
+
+    monkeypatch.setattr(C, "acquire_with_wait", admitted)
+    assert D._acquire_capacity(args, project_root=tmp_path, status_json=None) == "admitted"
+    assert D._worktree_incumbent_reason(args) == (None, None, None)
+    L.write_record({
+        "dispatch_id": "late-owner", "state": "starting",
+        "worker_cwd": str(tmp_path), "project_root": str(tmp_path),
+    })
+    with pytest.raises(D.DispatchUsageError, match="late-owner.*state=starting"):
+        D._prepare_attempt_worktree_occupancy(args)
+
+
+def test_pressure_published_during_lock_wait_is_honoured(monkeypatch, tmp_path, capsys):
+    original_lock = C.StateLock
+    under_pressure = []
+    scans = []
+
+    class PublishingLock:
+        def __init__(self):
+            self.lock = original_lock()
+
+        def __enter__(self):
+            self.lock.__enter__()
+            under_pressure.append(True)
+            return self
+
+        def __exit__(self, *args):
+            return self.lock.__exit__(*args)
+
+    def pressure(args):
+        scans.append(True)
+        return {"providers_under_pressure": [{
+            "labels": ["codex"], "scope": "provider",
+            "quota_hard_stop": True, "effective_caps": {"codex": 0},
+        }]} if under_pressure else {"providers_under_pressure": []}
+
+    monkeypatch.setattr(C, "StateLock", PublishingLock)
+    monkeypatch.setattr(C, "current_rate_pressure", pressure)
+    args = C.build_parser().parse_args([
+        "acquire", "--agent", "codex", "--ram-mb", "65536",
+        "--max-total", "4", "--agent-cap", "4", "--project-root", str(tmp_path),
+    ])
+    assert C.cmd_acquire(args) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["reason"] == "adaptive_rate_pressure"
+    assert payload["lane_agent_cap"] == 0
+    assert len(scans) == 1
+
+
+@pytest.mark.parametrize("with_tasks", [False, True])
+def test_spawn_holds_ledger_fence_only_for_task_launches(monkeypatch, tmp_path, with_tasks):
+    held = []
+    original_lock = L.StateLock
+    original_guard = D._redispatch_spawn_guard
+
+    class ObservedLock:
+        def __init__(self):
+            self.lock = original_lock()
+
+        def __enter__(self):
+            self.lock.__enter__()
+            held.append(True)
+            return self
+
+        def __exit__(self, *args):
+            held.pop()
+            return self.lock.__exit__(*args)
+
+    def spawn_guard(args):
+        assert bool(args.task_ids) == with_tasks
+        assert bool(held) == with_tasks, "task supersession must stay fenced through spawn"
+        return original_guard(args)
+
+    monkeypatch.setattr(L, "StateLock", ObservedLock)
+    monkeypatch.setattr(D, "_redispatch_spawn_guard", spawn_guard)
+    if with_tasks:
+        def admit_task(args, **_kwargs):
+            args.task_ids = ["b-1"]
+            return "lease-test"
+        monkeypatch.setattr(D, "_acquire_capacity", admit_task)
+    worker, _ = _stub_bash_launch(
+        monkeypatch, tmp_path, resolved=(None, None), real_admission=with_tasks,
+    )
+    assert worker
+
+
+def test_launch_resolves_each_project_and_journal_path_once(monkeypatch, tmp_path):
+    roots = []
+    journals = []
+    original_root = D.goalflight_task._git_canonical_root
+    original_resolve = Path.resolve
+
+    def root(start, **kwargs):
+        roots.append(str(start))
+        return original_root(start, **kwargs)
+
+    def resolve(path, *args, **kwargs):
+        if path.name == D.goalflight_journal.JOURNAL_FILE_NAME:
+            journals.append(str(path))
+        return original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(D.goalflight_task, "_git_canonical_root", root)
+    monkeypatch.setattr(Path, "resolve", resolve)
+    worker, _ = _stub_bash_launch(monkeypatch, tmp_path, resolved=(None, None), real_admission=True)
+    assert worker
+    assert roots and len(roots) == len(set(roots))
+    assert journals and len(journals) == len(set(journals))
+    assert D.goalflight_task._PROJECT_ROOT_CACHE.get() is None
+    assert D.goalflight_journal._JOURNAL_PATH_CACHE.get() is None
+
+
+def test_dispatch_resolution_cache_keeps_first_errors_and_expires(monkeypatch, tmp_path):
+    task = D.goalflight_task
+    journal = D.goalflight_journal
+    calls = []
+    alias = tmp_path / "root-alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+
+    def probe(start, **kwargs):
+        calls.append(start)
+        if len(calls) <= 2:
+            raise task.TaskError("probe unavailable")
+        return tmp_path
+
+    monkeypatch.setattr(task, "_git_canonical_root", probe)
+    with task._cache_project_roots(), journal._cache_journal_paths():
+        assert task.resolve_project_root_for_read(str(tmp_path)) is None
+        with pytest.raises(task.TaskError, match="probe unavailable"):
+            task.resolve_project_root(str(tmp_path))
+        assert task.resolve_project_root(str(alias)) == tmp_path
+        assert task.resolve_project_root_for_read(str(tmp_path)) == tmp_path
+        assert len(calls) == 3
+    assert task.resolve_project_root(str(tmp_path)) == tmp_path
+    assert len(calls) == 4
+
+
+def test_root_cache_does_not_collapse_parent_across_symlink(tmp_path):
+    task = D.goalflight_task
+    root = tmp_path / "repo"
+    root.mkdir()
+    target = tmp_path / "elsewhere" / "deep"
+    target.mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(target, target_is_directory=True)
+    misleading = link / ".." / "repo"
+    assert os.path.abspath(misleading) == str(root)
+    assert not misleading.is_dir()
+    with task._cache_project_roots():
+        assert task.resolve_project_root(str(root)) == root
+        assert task.resolve_project_root_for_read(str(misleading)) is None
+        with pytest.raises(task.TaskError, match="not a directory"):
+            task.resolve_project_root(str(misleading))
+
+
+def test_launch_reuses_unchanged_history_between_fresh_occupancy_passes(monkeypatch, tmp_path):
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(tmp_path / "state"))
+    L.write_record({"dispatch_id": "historical-complete", "state": "complete"})
+    path = L.record_path("historical-complete")
+    now_ns = time.time_ns()
+    monkeypatch.setattr(L.time, "time_ns", lambda: now_ns + 10_000_000_000)
+    original_read = Path.read_text
+    original_records = L.read_records
+    reads = []
+    work = []
+    def read(p, *args, **kwargs):
+        if p == path:
+            reads.append(True)
+        return original_read(p, *args, **kwargs)
+    def records(**kwargs):
+        before = len(reads)
+        rows = original_records(**kwargs)
+        work.append(len(reads) - before)
+        return rows
+    monkeypatch.setattr(Path, "read_text", read)
+    monkeypatch.setattr(L, "read_records", records)
+    worker, _ = _stub_bash_launch(monkeypatch, tmp_path, resolved=(None, None), real_admission=True)
+    assert worker
+    assert work == [1, 0]
+    assert L._LAUNCH_RECORD_CACHE.get() is None
+
+
+def test_cached_occupancy_refuses_owner_replaced_after_first_pass(monkeypatch, tmp_path):
+    args = D._build_launch_parser().parse_args([
+        "--agent", "codex", "--dispatch-id", "cached-admission",
+        "--cwd", str(tmp_path), "--in-place",
+    ])
+    L.write_record({"dispatch_id": "late-owner", "state": "complete", "worker_cwd": str(tmp_path)})
+    with L._cache_launch_records():
+        assert D._worktree_incumbent_reason(args) == (None, None, None)
+        L.write_record({"dispatch_id": "late-owner", "state": "starting", "worker_cwd": str(tmp_path)})
+        with pytest.raises(D.DispatchUsageError, match="late-owner.*state=starting"):
+            D._prepare_attempt_worktree_occupancy(args)

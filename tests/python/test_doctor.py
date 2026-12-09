@@ -17,6 +17,19 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import goalflight_doctor  # noqa: E402
 
 
+def test_muse_sandbox_layer_reported_by_doctor() -> None:
+    line = goalflight_doctor._muse_sandbox_line({
+        "muse": {"present": True},
+        "platform": {"os_sandbox_available": True},
+    })
+    assert line is not None and "runner:sandbox-exec workspace-write" in line
+    unavailable = goalflight_doctor._muse_sandbox_line({
+        "muse": {"present": True},
+        "platform": {"os_sandbox_available": False},
+    })
+    assert unavailable is not None and "Muse dispatch refuses" in unavailable
+
+
 def case_doctor_reports_platform_fields_for_windows() -> None:
     patches = [
         patch("goalflight_compat.is_windows", return_value=True),
@@ -55,6 +68,9 @@ def case_doctor_reports_platform_fields_for_windows() -> None:
         patch("goalflight_doctor.check_router", return_value={}),
         patch("goalflight_doctor._fleet_reconcile_summary", return_value={}),
         patch("goalflight_doctor._rate_pressure_summary", return_value={}),
+        patch("goalflight_doctor._remote_ci_cordon_report", return_value={
+            "configured": False, "cordoned_boxes": [], "unavailable_boxes": [],
+        }),
         patch("goalflight_doctor.worker_currency_probe", return_value={}),
         patch("goalflight_doctor.goalflight_capacity.profile", return_value={}),
     ]
@@ -530,6 +546,23 @@ def _minimal_human_payload(**overrides: object) -> dict:
     }
     payload.update(overrides)
     return payload
+
+
+def test_doctor_shows_cordoned_remote_studio_as_information() -> None:
+    payload = _minimal_human_payload(remote_ci={
+        "configured": True,
+        "cordoned_boxes": [{"box": "studio-one", "reason": "security update"}],
+        "unavailable_boxes": [],
+    })
+
+    lines = goalflight_doctor.collect_human_lines(payload)
+    cordon_line = next(line for line in lines if "remote-CI Studio studio-one cordoned" in line)
+    summary = goalflight_doctor.verdict_summary(payload)
+
+    assert cordon_line.startswith("[INFO]")
+    assert "security update" in cordon_line
+    assert summary["verdict"] == "ok"
+    assert any(row["probe"] == "remote-CI Studio studio-one cordoned" for row in summary["info"])
 
 
 def _text_entries(payload: dict, level: str) -> list[tuple[str, str]]:

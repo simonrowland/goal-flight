@@ -12,6 +12,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 import sys
@@ -173,6 +174,43 @@ def test_completed_successor_satisfies_intent_and_does_not_relodge(
     assert intent["disposition_reason"] == "successor_complete"
     assert not child_path.exists()
     assert D._terminal_ledger_requeue_pending(parent, entry, queue_dir=queue_dir) is False
+
+
+def test_successor_archived_during_ledger_scan_is_found(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    parent_id = "archived-scan-parent"
+    successor_id = "archived-scan-successor"
+    task_ids = ["t-archived-scan"]
+    parent = _write_quota_record(
+        parent_id,
+        tmp_path=tmp_path,
+        task_ids=task_ids,
+        ended_at=_iso_days_ago(2),
+    )
+    _write_quota_record(
+        successor_id,
+        tmp_path=tmp_path,
+        task_ids=task_ids,
+        ended_at=_iso_days_ago(0),
+        state="complete",
+    )
+    entry = {"dispatch_id": parent_id, "task_ids": task_ids, "project_root": str(tmp_path)}
+    successor_path = L.record_path(successor_id)
+    original = Path.read_text
+
+    def archive_during_read(path: Path, *args, **kwargs):
+        if path == successor_path:
+            destination = L.runs_archive_dir() / "2026-11" / successor_path.name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            path.replace(destination)
+            raise FileNotFoundError(path)
+        return original(path, *args, **kwargs)
+
+    with patch.object(Path, "read_text", archive_during_read):
+        successor, authoritative, reason = D._later_complete_successor_id(parent, entry)
+
+    assert (successor, authoritative, reason) == (successor_id, True, None)
 
 
 @pytest.mark.parametrize(
@@ -817,24 +855,24 @@ def test_foreign_project_successor_does_not_satisfy_or_unlink(tmp_path: Path) ->
     would unlink this project's retry when a different repo completes the
     same chunk id.
     """
-    kiln_root = tmp_path / "kiln"
+    sample_repo_root = tmp_path / "sample-repo"
     papers_root = tmp_path / "papers-propulsion"
-    kiln_root.mkdir()
+    sample_repo_root.mkdir()
     papers_root.mkdir()
-    parent_id = "kiln-t022-quota"
+    parent_id = "sample-repo-t022-quota"
     successor_id = "papers-t022-done"
-    child_id = "kiln-t022-quota-retry-cafecafe"
+    child_id = "sample-repo-t022-quota-retry-cafecafe"
     task_ids = ["t-022"]
     parent_ended = _iso_hours_ago(1)
-    entry, queue_dir, tail = _claimed_entry(kiln_root, parent_id, task_ids=task_ids)
+    entry, queue_dir, tail = _claimed_entry(sample_repo_root, parent_id, task_ids=task_ids)
     child_path = _plant_child_envelope(queue_dir, child_id)
     _write_quota_record(
         parent_id,
-        tmp_path=kiln_root,
+        tmp_path=sample_repo_root,
         task_ids=task_ids,
         ended_at=parent_ended,
         requeue={"child_id": child_id, "requeued_at": parent_ended},
-        project_root=kiln_root,
+        project_root=sample_repo_root,
     )
     _write_quota_record(
         successor_id,
@@ -892,9 +930,9 @@ def test_empty_project_root_successor_is_not_proof(tmp_path: Path) -> None:
 
 def test_ledger_task_ids_advanced_ignores_foreign_project(tmp_path: Path) -> None:
     """Same-class: drain completion authority must not count another repo's t-022."""
-    kiln_root = tmp_path / "kiln"
+    sample_repo_root = tmp_path / "sample-repo"
     papers_root = tmp_path / "papers-propulsion"
-    kiln_root.mkdir()
+    sample_repo_root.mkdir()
     papers_root.mkdir()
     _write_quota_record(
         "papers-t022-done",
@@ -906,9 +944,9 @@ def test_ledger_task_ids_advanced_ignores_foreign_project(tmp_path: Path) -> Non
     )
     complete, advanced, issue = D._ledger_task_ids_advanced(
         ["t-022"],
-        self_dispatch_id="kiln-t022-quota",
+        self_dispatch_id="sample-repo-t022-quota",
         entry_created_timestamp_s=1.0,
-        self_project_root=str(kiln_root),
+        self_project_root=str(sample_repo_root),
     )
     assert complete == 0
     assert advanced == 0

@@ -17,7 +17,7 @@ LITELLM_LOCAL_PATHS = (
 )
 LITELLM_ENV_PATHS = (
     Path.home() / ".config/goal-flight/litellm.env",
-    Path.home() / ".config/rpp/litellm.env",
+    Path.home() / ".config/opencode/litellm.env",
 )
 
 

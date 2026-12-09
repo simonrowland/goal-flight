@@ -67,7 +67,7 @@ def case_conf_overrides_merge_over_baseline() -> None:
                 "hard_cap": 75,
                 "operating_total": 75,
                 "agent_caps": {"grok": 60, "codex": 15, "codex-acp": 15},
-                "account_caps": {"codex": {"25ca6b": 30, "default": 24}},
+                "account_caps": {"codex": {"000001": 30, "default": 24}},
                 "model_weights": {
                     "codex": {
                         "gpt-5.6-luna": 0.25,
@@ -87,7 +87,7 @@ def case_conf_overrides_merge_over_baseline() -> None:
         # A cap not named in the conf keeps its baseline.
         assert mod.DEFAULT_AGENT_CAPS["claude"] == 5
         assert mod.AGENT_RSS_MB["grok"] == 250
-        assert mod.account_cap("codex", "25ca6b") == 30
+        assert mod.account_cap("codex", "000001") == 30
         assert mod.account_cap("codex", "new-account") == 24
         assert mod.model_weight("codex", "gpt-5.6-luna") == 0.25
         assert mod.model_weight("codex", "max-model") == 1.0
@@ -95,6 +95,22 @@ def case_conf_overrides_merge_over_baseline() -> None:
         assert mod.model_weight("codex", "not-a-number") == 1.0
         assert mod.local_hard_cap(40) == 75
         assert mod.local_operating_total() == 75
+    finally:
+        os.unlink(path)
+
+
+def case_zero_named_account_cap_is_preserved_but_default_zero_is_ignored() -> None:
+    path = _write_conf(
+        json.dumps(
+            {"account_caps": {"codex": {"zero-seat": 0, "default": 0}}}
+        )
+    )
+    try:
+        mod = _reload_limits(path)
+        assert mod.ACCOUNT_CAPS == {"codex": {"zero-seat": 0}}
+        assert mod.account_cap("codex", "zero-seat") == 0
+        assert mod.account_cap("codex", "new-account") == 18
+        assert mod.account_cap("codex", "default") == 18
     finally:
         os.unlink(path)
 
@@ -240,10 +256,84 @@ def case_retired_handle_conf_key_tunes_successor_lane() -> None:
         _reload_limits(None)
 
 
+def case_malformed_project_allowlist_refuses_every_account() -> None:
+    root = Path(tempfile.mkdtemp(prefix="allowlisted-project-"))
+    path = _write_conf(
+        json.dumps(
+            {
+                "account_project_allowlist": {
+                    "grok": {"restricted": [str(root)], "malformed": "no-list"}
+                }
+            }
+        )
+    )
+    try:
+        mod = _reload_limits(path)
+        for account in ("restricted", "unrestricted", "malformed"):
+            try:
+                mod.account_project_allowlist("grok", account)
+            except mod.AccountProjectAllowlistConfigError:
+                continue
+            raise AssertionError(
+                f"malformed allowlist did not refuse account {account!r}"
+            )
+    finally:
+        os.unlink(path)
+        os.rmdir(root)
+        _reload_limits(None)
+
+    unreadable = Path(tempfile.mkdtemp(prefix="capacity-conf-directory-"))
+    try:
+        mod = _reload_limits(str(unreadable))
+        try:
+            mod.account_project_allowlist("grok", "unknown")
+        except mod.AccountProjectAllowlistConfigError as exc:
+            assert "could not be read" in str(exc)
+        else:
+            raise AssertionError("unreadable allowlist config was accepted")
+    finally:
+        os.rmdir(unreadable)
+        _reload_limits(None)
+
+
+def case_unknown_engine_and_malformed_allowlist_values_fail_closed() -> None:
+    with tempfile.TemporaryDirectory(prefix="allowlist-root-") as temp:
+        root = Path(temp)
+        accepted = []
+        for value in (
+            {"Grok": {"restricted": [str(root)]}},
+            {"future-engine": {"restricted": [str(root)]}},
+            {"grok": "not-an-engine-map"},
+            {"grok": {"restricted": [None]}},
+            {"grok": {"restricted": [7]}},
+            {"grok": {"restricted": ["relative/path"]}},
+        ):
+            path = _write_conf(json.dumps({"account_project_allowlist": value}))
+            try:
+                try:
+                    mod = _reload_limits(path)
+                except limits.AccountProjectAllowlistConfigError:
+                    pass
+                else:
+                    try:
+                        mod.account_project_allowlist("grok", "restricted")
+                    except mod.AccountProjectAllowlistConfigError:
+                        pass
+                    else:
+                        accepted.append(value)
+            finally:
+                os.unlink(path)
+        _reload_limits(None)
+        assert not accepted, (
+            f"malformed or unrecognised allowlists were accepted: {accepted!r}"
+        )
+
+
 def main() -> None:
     try:
         case_absent_conf_keeps_committed_baseline()
         case_conf_overrides_merge_over_baseline()
+        case_zero_named_account_cap_is_preserved_but_default_zero_is_ignored()
         case_refused_models_are_optional_and_case_insensitive()
         case_agent_model_allowlist_is_optional()
         case_conf_operating_cap_flows_through_capacity()
@@ -251,6 +341,8 @@ def main() -> None:
         case_malformed_conf_degrades_to_baseline()
         case_non_positive_and_nonint_cap_values_ignored()
         case_retired_handle_conf_key_tunes_successor_lane()
+        case_malformed_project_allowlist_refuses_every_account()
+        case_unknown_engine_and_malformed_allowlist_values_fail_closed()
     finally:
         # Restore baseline module state for any later import in the same process.
         _reload_limits(None)

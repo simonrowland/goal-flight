@@ -3,6 +3,11 @@
 # pointed at LiteLLM frontier-reasoning. Idempotent.
 set -euo pipefail
 
+if [ -z "${OPENCODE_MODEL_PROXY_URL:-}" ]; then
+  echo "ERROR: set OPENCODE_MODEL_PROXY_URL to the LiteLLM proxy base URL (for example, http://model-proxy.example:4000/v1)" >&2
+  exit 1
+fi
+
 export PATH="/opt/homebrew/bin:${HOME}/.local/bin:${PATH}"
 
 if ! command -v brew >/dev/null 2>&1; then
@@ -97,9 +102,9 @@ config = {
     "provider": {
         "litellm": {
             "npm": "@ai-sdk/openai-compatible",
-            "name": "LiteLLM (RPP)",
+            "name": "LiteLLM (example)",
             "options": {
-                "baseURL": "http://rpp-ctrl:4000/v1",
+                "baseURL": os.environ["OPENCODE_MODEL_PROXY_URL"],
                 "apiKey": "{env:LITELLM_API_KEY}",
             },
         }

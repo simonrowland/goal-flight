@@ -479,7 +479,9 @@ def _run(
             proc.stdout.decode("utf-8", errors="replace"),
             proc.stderr.decode("utf-8", errors="replace"),
         )
-    proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    proc = subprocess.run(
+        argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+    )
     return proc.returncode, proc.stdout, proc.stderr
 
 
@@ -510,7 +512,9 @@ def _run_remote_preflight(
         python=str(node_entry.get("python") or "python3"),
     )
     host = fleet_ssh.host_from_node_entry(node_id, node_entry)
-    ssh_argv = fleet_ssh.build_ssh_command(host, remote, command_class="ferry_preflight")
+    ssh_argv = fleet_ssh.build_ssh_command(
+        host, remote, command_class="ferry_preflight", repo_root=repo_root
+    )
     with fleet_ssh.node_ssh_lock(node_id, fleet_dir=fleet_dir):
         code, stdout, stderr = _run(ssh_argv, runner, stdin_bytes=_remote_preflight_source())
     try:
@@ -925,7 +929,9 @@ def _run_remote_git_status(
         allowed_roots=_remote_allowed_roots(node_entry),
     )
     host = fleet_ssh.host_from_node_entry(node_id, node_entry)
-    ssh_argv = fleet_ssh.build_ssh_command(host, remote, command_class="git_status_porcelain")
+    ssh_argv = fleet_ssh.build_ssh_command(
+        host, remote, command_class="git_status_porcelain", repo_root=repo_root
+    )
     with fleet_ssh.node_ssh_lock(node_id, fleet_dir=fleet_dir):
         code, stdout, stderr = _run(ssh_argv, runner)
     if code != 0:

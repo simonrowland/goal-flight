@@ -19,8 +19,11 @@ from pathlib import Path
 import re
 import select
 import signal
+import sqlite3
+import stat as stat_module
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -37,6 +40,7 @@ import goalflight_dispatch_states
 import goalflight_dispatch_paths
 import goalflight_engine_sessions
 import goalflight_fs
+import goalflight_journal
 import goalflight_ledger
 import goalflight_output_redact
 import goalflight_quota_stuck
@@ -67,6 +71,17 @@ import goalflight_wedge_watch as wedge_watch
 
 _LOGGER = logging.getLogger(__name__)
 _WORKER_QUESTION_OUTBOX_MAX_SCAN_ENTRIES = 128
+_TERMINAL_SEAT_SWEEP_TIMEOUT_S = 2.0
+_TERMINAL_SEAT_SWEEP_GRACE_S = 0.5
+# Scan once per 5 minutes, with 1 second and 20,000 entries limiting watcher I/O.
+SCRATCH_SAMPLE_INTERVAL_S = 5 * 60.0
+SCRATCH_SAMPLE_COST_CAP_S = 1.0
+SCRATCH_SAMPLE_ENTRY_CAP = 20_000
+# Budget conversions use binary units: 1 GiB = 1,073,741,824 bytes, so the
+# defaults are 3 GiB soft and 10 GiB hard.
+SCRATCH_GIB_BYTES = 1024**3
+DEFAULT_SCRATCH_SOFT_BUDGET_BYTES = 3 * SCRATCH_GIB_BYTES
+DEFAULT_SCRATCH_HARD_BUDGET_BYTES = 10 * SCRATCH_GIB_BYTES
 
 
 class _RedactingLogStream:
@@ -882,6 +897,717 @@ def _load_dispatch_record(dispatch_id: str) -> dict | None:
         return None
 
 
+def _terminal_deadline_open(deadline: float) -> bool:
+    return time.monotonic() < deadline
+
+
+def _terminal_process_census(
+    *, deadline: float,
+) -> list[dict[str, int | str]] | None:
+    """Take one complete native process snapshot for terminal seat cleanup."""
+    if not _terminal_deadline_open(deadline):
+        return None
+    if sys.platform == "darwin":
+        return goalflight_compat._darwin_process_cleanup_snapshot(deadline=deadline)
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(
+            encoding="ascii"
+        ).strip()
+        if not boot_id or not _terminal_deadline_open(deadline):
+            return None
+        entries = os.scandir("/proc")
+        if not _terminal_deadline_open(deadline):
+            entries.close()
+            return None
+    except OSError:
+        return None
+
+    rows: list[dict[str, int | str]] = []
+    try:
+        for entry in entries:
+            if not _terminal_deadline_open(deadline):
+                return None
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                stat_text = Path(entry.path, "stat").read_text(encoding="ascii")
+                if not _terminal_deadline_open(deadline):
+                    return None
+                fields = stat_text[stat_text.rfind(")") + 2 :].split()
+                state = fields[0]
+                ppid = int(fields[1])
+                start_ticks = int(fields[19])
+                status = Path(entry.path, "status").read_text(encoding="ascii")
+                if not _terminal_deadline_open(deadline):
+                    return None
+            except FileNotFoundError:
+                continue
+            except (IndexError, OSError, UnicodeError, ValueError):
+                return None
+            uid_line = next(
+                (line for line in status.splitlines() if line.startswith("Uid:")),
+                None,
+            )
+            if uid_line is None:
+                return None
+            try:
+                uids = uid_line.split()[1:]
+                effective_uid = int(uids[1])
+            except (IndexError, ValueError):
+                return None
+            if pid <= 0 or ppid < 0 or start_ticks <= 0:
+                return None
+            if not _terminal_deadline_open(deadline):
+                return None
+            rows.append(
+                {
+                    "pid": pid,
+                    "ppid": ppid,
+                    "uid": effective_uid,
+                    "status": state,
+                    "start_token": f"linux:{boot_id}:{start_ticks}",
+                }
+            )
+    finally:
+        entries.close()
+    return rows if _terminal_deadline_open(deadline) else None
+
+
+def _dispatch_attempt_ancestry(
+    dispatch_id: str,
+    *,
+    deadline: float,
+) -> set[str] | None:
+    """Read one dispatch's parent chain; None means an ambiguous ledger."""
+    ancestry: set[str] = set()
+    current = dispatch_id
+    while current:
+        if not _terminal_deadline_open(deadline):
+            return None
+        if current in ancestry:
+            return None
+        ancestry.add(current)
+        record = _load_dispatch_record(current)
+        if not _terminal_deadline_open(deadline):
+            return None
+        if not isinstance(record, dict) or record.get("dispatch_id") != current:
+            return None
+        parent = record.get("parent_dispatch_id")
+        if parent in (None, ""):
+            break
+        if not isinstance(parent, str):
+            return None
+        current = parent.strip()
+        if not current:
+            return None
+    return ancestry
+
+
+def _terminal_seat_has_live_resume_attempt(
+    dispatch_id: str,
+    dispatch_record: dict | None,
+    *,
+    deadline: float,
+) -> bool:
+    """Fail closed if any STARTING/RUNNING attempt shares this resume lineage."""
+    if not dispatch_id or not isinstance(dispatch_record, dict):
+        return True
+    project_root = str(dispatch_record.get("project_root") or "").strip()
+    if not project_root:
+        return True
+    if not _terminal_deadline_open(deadline):
+        return True
+    lineage = _dispatch_attempt_ancestry(dispatch_id, deadline=deadline)
+    if lineage is None:
+        return True
+    if not _terminal_deadline_open(deadline):
+        return True
+    try:
+        import goalflight_journal
+
+        journal = goalflight_journal.Journal.open_reader(project_root)
+        rows = journal.read_all(
+            """SELECT dispatch_id FROM dispatch_attempts
+                 WHERE project_root = ?
+                   AND lifecycle_state IN ('STARTING', 'RUNNING')""",
+            (str(journal.project_root),),
+        )
+        if not _terminal_deadline_open(deadline):
+            return True
+    except Exception:
+        return True
+    for row in rows:
+        if not _terminal_deadline_open(deadline):
+            return True
+        active_id = str(row["dispatch_id"] or "").strip()
+        if not active_id:
+            return True
+        active_lineage = _dispatch_attempt_ancestry(active_id, deadline=deadline)
+        if active_lineage is None:
+            return True
+        if lineage & active_lineage:
+            return True
+    return not _terminal_deadline_open(deadline)
+
+
+def _terminal_seat_registered_controller_pids(
+    dispatch_record: dict | None,
+    *,
+    deadline: float,
+) -> dict[int, str] | None:
+    """Read active lease owners; unknown identity retains the whole seat."""
+    if not isinstance(dispatch_record, dict):
+        return None
+    project_root = str(dispatch_record.get("project_root") or "").strip()
+    if not project_root or not _terminal_deadline_open(deadline):
+        return None
+    try:
+        import goalflight_journal
+
+        journal = goalflight_journal.Journal.open_reader(project_root)
+        rows = journal.read_all(
+            """SELECT pid, start_token FROM controller_leases
+                 WHERE project_root = ? AND state = 'ACTIVE'""",
+            (str(journal.project_root),),
+        )
+    except Exception:
+        return None
+    if not _terminal_deadline_open(deadline):
+        return None
+    owners: dict[int, str] = {}
+    for row in rows:
+        if not _terminal_deadline_open(deadline):
+            return None
+        pid = row["pid"]
+        token = row["start_token"]
+        if pid is None and token is None:
+            return None
+        if (
+            isinstance(pid, bool)
+            or not isinstance(pid, int)
+            or pid <= 0
+            or not isinstance(token, str)
+            or not token
+        ):
+            return None
+        identity = goalflight_compat.process_identity_matches(pid, token)
+        if not _terminal_deadline_open(deadline):
+            return None
+        if identity is None:
+            return None
+        if identity:
+            previous = owners.get(pid)
+            if previous is not None and previous != token:
+                return None
+            owners[pid] = token
+    return owners if _terminal_deadline_open(deadline) else None
+
+
+def _parse_process_start_token(token: object) -> tuple[str, tuple[int, ...]] | None:
+    if not isinstance(token, str):
+        return None
+    darwin = re.fullmatch(r"darwin:([1-9][0-9]*):([0-9]+)", token)
+    if darwin:
+        microseconds = int(darwin.group(2))
+        if microseconds >= 1_000_000:
+            return None
+        return "darwin", (int(darwin.group(1)), microseconds)
+    linux = re.fullmatch(r"linux:([0-9a-fA-F-]{36}):([1-9][0-9]*)", token)
+    if linux:
+        return "linux:" + linux.group(1).lower(), (int(linux.group(2)),)
+    return None
+
+
+def _process_started_after(start_token: object, baseline_token: object) -> bool | None:
+    process_start = _parse_process_start_token(start_token)
+    baseline_start = _parse_process_start_token(baseline_token)
+    if process_start is None or baseline_start is None:
+        return None
+    if process_start[0] != baseline_start[0]:
+        return None
+    return process_start[1] > baseline_start[1]
+
+
+def _process_is_under_seat(cwd: object, seat: Path) -> bool | None:
+    if not isinstance(cwd, str) or not cwd:
+        return None
+    try:
+        path = Path(cwd).resolve(strict=False)
+        root = seat.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+    return path == root or root in path.parents
+
+
+def _terminal_cleanup_pool_seat(
+    worker_cwd: object,
+    dispatch_record: dict | None,
+    *,
+    deadline: float,
+) -> Path | None:
+    """Accept a managed pool seat or direct read-only pool member."""
+    if not isinstance(worker_cwd, str) or not Path(worker_cwd).is_absolute():
+        return None
+    project_root_text = (
+        dispatch_record.get("project_root")
+        if isinstance(dispatch_record, dict)
+        else None
+    )
+    if not isinstance(project_root_text, str) or not project_root_text.strip():
+        return None
+    try:
+        project_root = Path(project_root_text).resolve(strict=False)
+        seat = Path(worker_cwd).resolve(strict=False)
+        relative = seat.relative_to(project_root)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not _terminal_deadline_open(deadline):
+        return None
+    try:
+        import goalflight_worktree_pool
+
+        managed_verdict, _reason = goalflight_worktree_pool.managed_worktree_path_verdict(
+            seat,
+            project_root=project_root,
+        )
+        managed_seat_name = None
+        if len(relative.parts) == 2 and relative.parts[0] == "worktrees":
+            managed_seat_name = relative.parts[1]
+        elif len(relative.parts) == 3 and relative.parts[0] == "worktrees":
+            managed_seat_name = relative.parts[2]
+        if (
+            managed_seat_name is not None
+            and goalflight_worktree_pool.is_captive_seat_name(managed_seat_name)
+            and managed_verdict == goalflight_worktree_pool.YES
+        ):
+            return seat if _terminal_deadline_open(deadline) else None
+        verdict, _reason = goalflight_worktree_pool.read_only_worktree_path_verdict(
+            seat,
+            project_root=project_root,
+        )
+    except Exception:
+        return None
+    if not _terminal_deadline_open(deadline):
+        return None
+    return seat if verdict == goalflight_worktree_pool.YES else None
+
+
+def _terminal_seat_process_matches(
+    row: dict[str, int | str],
+    *,
+    dispatch_id: str,
+    seat: Path,
+    worker_start_token: str,
+    uid: int,
+    deadline: float,
+) -> bool | None:
+    if not _terminal_deadline_open(deadline):
+        return None
+    pid = row.get("pid")
+    token = row.get("start_token")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    if pid == os.getpid():
+        return False
+    if row.get("uid") != uid:
+        return False
+    if row.get("status") in {"Z", "z", 5}:
+        return False
+    started_after = _process_started_after(token, worker_start_token)
+    if started_after is None:
+        return None
+    if not started_after:
+        return False
+    if not _terminal_deadline_open(deadline):
+        return None
+    cwd = goalflight_compat._process_cwd(pid, deadline=deadline)
+    if not _terminal_deadline_open(deadline):
+        return None
+    if cwd is None:
+        identity = goalflight_compat.process_identity_matches(pid, str(token))
+        if not _terminal_deadline_open(deadline):
+            return None
+        return False if identity is False else None
+    under_seat = _process_is_under_seat(cwd, seat)
+    if under_seat is None or not under_seat:
+        return under_seat
+    if not _terminal_deadline_open(deadline):
+        return None
+    environment = goalflight_compat._process_environment(pid, deadline=deadline)
+    if not _terminal_deadline_open(deadline):
+        return None
+    if environment is None:
+        identity = goalflight_compat.process_identity_matches(pid, str(token))
+        if not _terminal_deadline_open(deadline):
+            return None
+        return False if identity is False else None
+    values = [
+        entry.split("=", 1)[1]
+        for entry in environment
+        if entry.startswith("GOALFLIGHT_DISPATCH_ID=")
+    ]
+    if len(values) > 1:
+        return None
+    return values == [dispatch_id]
+
+
+def _terminal_process_descendants(
+    roots: set[int],
+    census_by_pid: dict[int, dict[str, int | str]],
+    *,
+    deadline: float,
+) -> set[int] | None:
+    children: dict[int, list[int]] = {}
+    for pid, row in census_by_pid.items():
+        if not _terminal_deadline_open(deadline):
+            return None
+        ppid = row.get("ppid")
+        if isinstance(ppid, bool) or not isinstance(ppid, int) or ppid < 0:
+            return None
+        children.setdefault(ppid, []).append(pid)
+
+    found = set(roots)
+    frontier = list(roots)
+    while frontier:
+        if not _terminal_deadline_open(deadline):
+            return None
+        parent = frontier.pop()
+        for child in children.get(parent, ()):
+            if child not in found:
+                found.add(child)
+                frontier.append(child)
+    return found if _terminal_deadline_open(deadline) else None
+
+
+def _dispatch_seat_cleanup_candidates(
+    dispatch_id: str,
+    worker_identity: dict | None,
+    worker_cwd: object,
+    *,
+    dispatch_record: dict | None,
+    deadline: float | None = None,
+    census_out: dict[int, dict[str, int | str]] | None = None,
+) -> list[tuple[int, str]] | None:
+    """Return owned orphan generations; None means retain the whole seat."""
+    if deadline is None:
+        deadline = time.monotonic() + _TERMINAL_SEAT_SWEEP_TIMEOUT_S
+    seat = _terminal_cleanup_pool_seat(
+        worker_cwd,
+        dispatch_record,
+        deadline=deadline,
+    )
+    if seat is None or not _terminal_deadline_open(deadline):
+        return None
+    if _terminal_seat_has_live_resume_attempt(
+        dispatch_id,
+        dispatch_record,
+        deadline=deadline,
+    ):
+        return None
+    worker_token = (
+        worker_identity.get("start_token")
+        if isinstance(worker_identity, dict)
+        else None
+    )
+    if not dispatch_id or _parse_process_start_token(worker_token) is None:
+        return None
+    if not _terminal_deadline_open(deadline):
+        return None
+    lease_owners = _terminal_seat_registered_controller_pids(
+        dispatch_record,
+        deadline=deadline,
+    )
+    if lease_owners is None or not _terminal_deadline_open(deadline):
+        return None
+    census = _terminal_process_census(deadline=deadline)
+    if census is None:
+        return None
+    for row in census:
+        if not _terminal_deadline_open(deadline):
+            return None
+        pid = row.get("pid")
+        ppid = row.get("ppid")
+        uid_value = row.get("uid")
+        if (
+            isinstance(pid, bool)
+            or not isinstance(pid, int)
+            or pid <= 0
+            or isinstance(ppid, bool)
+            or not isinstance(ppid, int)
+            or ppid < 0
+            or isinstance(uid_value, bool)
+            or not isinstance(uid_value, int)
+            or _parse_process_start_token(row.get("start_token")) is None
+            or not isinstance(row.get("status"), (int, str))
+        ):
+            return None
+    by_pid = {
+        row.get("pid"): row
+        for row in census
+        if isinstance(row.get("pid"), int)
+        and not isinstance(row.get("pid"), bool)
+    }
+    if len(by_pid) != len(census):
+        return None
+    if census_out is not None:
+        census_out.clear()
+        census_out.update(by_pid)
+    uid = os.geteuid()
+    if any(
+        pid not in by_pid or by_pid[pid].get("start_token") != token
+        for pid, token in lease_owners.items()
+    ):
+        return None
+    protected_pids = _terminal_process_descendants(
+        set(lease_owners), by_pid, deadline=deadline
+    )
+    if protected_pids is None:
+        return None
+    orphan_roots: set[int] = set()
+    for row in census:
+        if not _terminal_deadline_open(deadline):
+            return None
+        if row.get("ppid") != 1:
+            continue
+        if row["pid"] in protected_pids:
+            continue
+        matches = _terminal_seat_process_matches(
+            row,
+            dispatch_id=dispatch_id,
+            seat=seat,
+            worker_start_token=str(worker_token),
+            uid=uid,
+            deadline=deadline,
+        )
+        if matches is None:
+            return None
+        if matches:
+            orphan_roots.add(int(row["pid"]))
+
+    descendant_pids = _terminal_process_descendants(
+        orphan_roots, by_pid, deadline=deadline
+    )
+    if descendant_pids is None:
+        return None
+
+    candidates: dict[int, str] = {}
+    for pid in descendant_pids - orphan_roots - protected_pids:
+        if not _terminal_deadline_open(deadline):
+            return None
+        row = by_pid.get(pid)
+        if row is None:
+            return None
+        matches = _terminal_seat_process_matches(
+            row,
+            dispatch_id=dispatch_id,
+            seat=seat,
+            worker_start_token=str(worker_token),
+            uid=uid,
+            deadline=deadline,
+        )
+        if matches is None:
+            return None
+        if matches:
+            candidates[pid] = str(row["start_token"])
+    for pid in orphan_roots:
+        row = by_pid[pid]
+        candidates[pid] = str(row["start_token"])
+
+    for pid, token in list(candidates.items()):
+        if not _terminal_deadline_open(deadline):
+            return None
+        identity = goalflight_compat.process_identity_matches(pid, token)
+        if not _terminal_deadline_open(deadline):
+            return None
+        if identity is None:
+            return None
+        if identity is False:
+            del candidates[pid]
+    if not _terminal_deadline_open(deadline):
+        return None
+    return sorted(candidates.items())
+
+
+def _terminal_process_is_zombie(pid: int, *, deadline: float) -> bool | None:
+    """Use only native state; unknown process state is not permission to kill."""
+    if not _terminal_deadline_open(deadline):
+        return None
+    if sys.platform == "darwin":
+        info = goalflight_compat._darwin_process_bsd_info(pid)
+        if not _terminal_deadline_open(deadline) or info is None:
+            return None
+        return info["status"] == 5
+    if sys.platform.startswith("linux"):
+        state = goalflight_compat.pid_is_zombie(pid)
+        return state if _terminal_deadline_open(deadline) else None
+    return None
+
+
+def _signal_terminal_seat_process(
+    pid: int,
+    start_token: str,
+    signum: int,
+    *,
+    dispatch_id: str,
+    dispatch_record: dict | None,
+    deadline: float,
+    census_by_pid: dict[int, dict[str, int | str]],
+) -> bool:
+    if not _terminal_deadline_open(deadline):
+        return False
+    if _terminal_seat_has_live_resume_attempt(
+        dispatch_id,
+        dispatch_record,
+        deadline=deadline,
+    ):
+        return False
+    if not _terminal_deadline_open(deadline):
+        return False
+    lease_owners = _terminal_seat_registered_controller_pids(
+        dispatch_record,
+        deadline=deadline,
+    )
+    if lease_owners is None or not _terminal_deadline_open(deadline):
+        return False
+    if any(
+        owner_pid not in census_by_pid
+        or census_by_pid[owner_pid].get("start_token") != owner_token
+        for owner_pid, owner_token in lease_owners.items()
+    ):
+        return False
+    protected_pids = _terminal_process_descendants(
+        set(lease_owners), census_by_pid, deadline=deadline
+    )
+    if protected_pids is None or pid in protected_pids:
+        return False
+    if not _terminal_deadline_open(deadline):
+        return False
+    if goalflight_compat.process_identity_matches(pid, start_token) is not True:
+        return False
+    if not _terminal_deadline_open(deadline):
+        return False
+    # macOS has no generation-bound signal, so a PID reuse between this check
+    # and os.kill remains the accepted residual race.
+    try:
+        os.kill(pid, signum)
+        return True
+    except OSError:
+        return False
+
+
+def _sweep_terminal_dispatch_seat(
+    dispatch_id: str,
+    worker_identity: dict | None,
+    worker_cwd: object,
+    *,
+    dispatch_record: dict | None,
+    deadline: float | None = None,
+) -> None:
+    if deadline is None:
+        deadline = time.monotonic() + _TERMINAL_SEAT_SWEEP_TIMEOUT_S
+    census_by_pid: dict[int, dict[str, int | str]] = {}
+    candidates = _dispatch_seat_cleanup_candidates(
+        dispatch_id,
+        worker_identity,
+        worker_cwd,
+        dispatch_record=dispatch_record,
+        deadline=deadline,
+        census_out=census_by_pid,
+    )
+    if candidates is None or not _terminal_deadline_open(deadline):
+        return
+    terminated: dict[int, str] = {}
+    for pid, token in candidates:
+        if not _terminal_deadline_open(deadline):
+            return
+        if _signal_terminal_seat_process(
+            pid,
+            token,
+            signal.SIGTERM,
+            dispatch_id=dispatch_id,
+            dispatch_record=dispatch_record,
+            deadline=deadline,
+            census_by_pid=census_by_pid,
+        ):
+            terminated[pid] = token
+    if not terminated or not _terminal_deadline_open(deadline):
+        return
+
+    grace_deadline = min(
+        deadline,
+        time.monotonic() + _TERMINAL_SEAT_SWEEP_GRACE_S,
+    )
+    survivors: dict[int, str] = {}
+    while _terminal_deadline_open(deadline) and time.monotonic() < grace_deadline:
+        survivors = {}
+        for pid, token in terminated.items():
+            if not _terminal_deadline_open(deadline):
+                return
+            identity = goalflight_compat.process_identity_matches(pid, token)
+            if not _terminal_deadline_open(deadline):
+                return
+            if identity is not True:
+                continue
+            zombie = _terminal_process_is_zombie(pid, deadline=deadline)
+            if zombie is False:
+                survivors[pid] = token
+        if not survivors or time.monotonic() >= grace_deadline:
+            break
+        time.sleep(min(0.05, grace_deadline - time.monotonic()))
+
+    if not _terminal_deadline_open(deadline):
+        return
+    for pid, token in survivors.items():
+        if not _terminal_deadline_open(deadline):
+            return
+        _signal_terminal_seat_process(
+            pid,
+            token,
+            signal.SIGKILL,
+            dispatch_id=dispatch_id,
+            dispatch_record=dispatch_record,
+            deadline=deadline,
+            census_by_pid=census_by_pid,
+        )
+
+
+def _sweep_terminal_dispatch_seat_bounded(
+    dispatch_id: str,
+    worker_identity: dict | None,
+    worker_cwd: object,
+    *,
+    dispatch_record: dict | None,
+) -> None:
+    """Keep watcher finalization within the one discovery and signal deadline."""
+    deadline = time.monotonic() + _TERMINAL_SEAT_SWEEP_TIMEOUT_S
+    errors: list[Exception] = []
+
+    def run() -> None:
+        try:
+            _sweep_terminal_dispatch_seat(
+                dispatch_id,
+                worker_identity,
+                worker_cwd,
+                dispatch_record=dispatch_record,
+                deadline=deadline,
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(
+        target=run,
+        name="goalflight-terminal-seat-sweep",
+        daemon=True,
+    )
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if not worker.is_alive() and errors:
+        raise errors[0]
+
+
 def _dispatch_is_superseded(dispatch_id: str) -> bool:
     """Whether this dispatch has lost task ownership to a replacement."""
     record = _load_dispatch_record(dispatch_id)
@@ -1338,6 +2064,267 @@ def post_worker_memory_event(
         return
 
 
+def _scratch_budget_limits(env: dict[str, str] | None = None) -> tuple[int, int]:
+    """Resolve configurable binary-GiB scratch thresholds."""
+    values = os.environ if env is None else env
+
+    def configured_bytes(name: str, local_name: str, default: int) -> int:
+        raw = values.get(name)
+        if raw in (None, ""):
+            raw = LOCAL_OVERRIDES.get(local_name)
+        if raw in (None, ""):
+            return default
+        try:
+            gib = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return default
+        if not math.isfinite(gib) or gib <= 0:
+            return default
+        # GiB multiplied by bytes/GiB gives the configured byte threshold.
+        return int(gib * SCRATCH_GIB_BYTES)
+
+    soft = configured_bytes(
+        "GOALFLIGHT_SCRATCH_SOFT_BUDGET_GIB",
+        "scratch_soft_budget_gib",
+        DEFAULT_SCRATCH_SOFT_BUDGET_BYTES,
+    )
+    hard = configured_bytes(
+        "GOALFLIGHT_SCRATCH_HARD_BUDGET_GIB",
+        "scratch_hard_budget_gib",
+        DEFAULT_SCRATCH_HARD_BUDGET_BYTES,
+    )
+    return soft, max(soft, hard)
+
+
+def _sample_scratch_tree(
+    path: Path, *, time_budget_s: float = SCRATCH_SAMPLE_COST_CAP_S,
+    max_entries: int = SCRATCH_SAMPLE_ENTRY_CAP, monotonic=None,
+) -> dict | None:
+    """Measure allocated file bytes with a one-second / 20,000-entry cap."""
+    clock = monotonic or time.monotonic
+    try:
+        root = Path(path)
+        root_info = root.lstat()
+    except OSError:
+        return None
+    if stat_module.S_ISLNK(root_info.st_mode) or not stat_module.S_ISDIR(root_info.st_mode):
+        return None
+    try:
+        max_entries = max(1, int(max_entries))
+        time_budget_s = max(0.0, float(time_budget_s))
+    except (TypeError, ValueError, OverflowError):
+        max_entries = SCRATCH_SAMPLE_ENTRY_CAP
+        time_budget_s = SCRATCH_SAMPLE_COST_CAP_S
+    started = clock()
+    deadline = started + time_budget_s
+    pending: list[tuple[Path, str | None]] = [(root, None)]
+    total_bytes = 0
+    subdirectory_bytes: dict[str, int] = {}
+    entries = 0
+    complete = True
+    while pending:
+        if entries >= max_entries or clock() >= deadline:
+            complete = False
+            break
+        directory, owner = pending.pop()
+        try:
+            with os.scandir(directory) as children:
+                for child in children:
+                    if entries >= max_entries or clock() >= deadline:
+                        complete = False
+                        break
+                    entries += 1
+                    try:
+                        info = child.stat(follow_symlinks=False)
+                    except OSError:
+                        complete = False
+                        continue
+                    if stat_module.S_ISDIR(info.st_mode):
+                        pending.append((Path(child.path), owner or child.name))
+                        continue
+                    if not stat_module.S_ISREG(info.st_mode):
+                        continue
+                    # POSIX st_blocks counts 512-byte units; fall back to st_size bytes.
+                    allocated_bytes = (
+                        max(0, int(info.st_blocks)) * 512
+                        if hasattr(info, "st_blocks")
+                        else max(0, int(info.st_size))
+                    )
+                    total_bytes += allocated_bytes
+                    if owner is not None:
+                        # Both totals are allocated bytes assigned to this top-level directory.
+                        subdirectory_bytes[owner] = (
+                            subdirectory_bytes.get(owner, 0) + allocated_bytes
+                        )
+        except OSError:
+            complete = False
+    return {
+        "bytes": total_bytes,
+        "complete": complete and not pending,
+        "entries": entries,
+        "largest_subdirs": sorted(
+            subdirectory_bytes.items(), key=lambda item: (-item[1], item[0])
+        )[:3],
+        "elapsed_s": max(0.0, clock() - started),
+    }
+
+
+def _format_scratch_budget_size(byte_count: int) -> str:
+    # Dividing allocated bytes by bytes/GiB gives a human-readable GiB value.
+    return f"{byte_count / SCRATCH_GIB_BYTES:.2f} GiB"
+
+
+def _scratch_budget_steer_text(sample: dict, soft_budget_bytes: int) -> str:
+    approximate = "" if sample.get("complete") else "at least "
+    largest = sample.get("largest_subdirs")
+    names = [
+        f"{json.dumps(str(name), ensure_ascii=True)} ({_format_scratch_budget_size(size)})"
+        for name, size in largest[:3]
+    ] if isinstance(largest, list) else []
+    largest_text = ", ".join(names) if names else "none found in the bounded scan"
+    return (
+        f"worker scratch is {approximate}{_format_scratch_budget_size(sample['bytes'])} "
+        f"(soft budget {_format_scratch_budget_size(soft_budget_bytes)}); "
+        f"three largest scanned subdirectories: {largest_text}. Delete artifacts "
+        "you no longer need, or move heavy output to remote CI/studios; keep only summaries."
+    )
+
+
+def _append_scratch_budget_steer(
+    dispatch_id: str, sample: dict, *, soft_budget_bytes: int,
+    trigger_bytes: int,
+) -> tuple[bool, int]:
+    sample_bytes = int(sample.get("bytes", 0))
+    # The next steer waits for a further doubling of the sampled byte count.
+    next_threshold_bytes = max(sample_bytes, trigger_bytes) * 2
+    path = goalflight_steer_mailbox.steer_file(dispatch_id)
+    event_context = {
+        "event": "scratch-budget-soft",
+        "trigger_bytes": trigger_bytes,
+        "next_threshold_bytes": next_threshold_bytes,
+        "sampled_bytes": sample_bytes,
+    }
+    existing_entry: dict | None = None
+
+    def validate_existing(entries: list[dict]) -> dict | None:
+        nonlocal existing_entry
+        existing_entry = next(
+            (
+                entry for entry in entries
+                if isinstance(entry.get("context"), dict)
+                and entry["context"].get("event") == "scratch-budget-soft"
+                and entry["context"].get("trigger_bytes") == trigger_bytes
+            ),
+            None,
+        )
+        return existing_entry
+
+    try:
+        entry = goalflight_steer_mailbox.append_steer_entry(
+            path,
+            _scratch_budget_steer_text(sample, soft_budget_bytes),
+            dispatch_id=dispatch_id,
+            sender={"node": "local", "adapter": "watcher", "transport": "scratch-budget"},
+            context=event_context,
+            validate_existing=validate_existing,
+        )
+    except Exception:
+        return False, trigger_bytes
+    if existing_entry is not None:
+        recorded_next = existing_entry.get("context", {}).get("next_threshold_bytes")
+        if isinstance(recorded_next, int) and not isinstance(recorded_next, bool):
+            return False, max(trigger_bytes, recorded_next)
+        return False, trigger_bytes
+    return True, next_threshold_bytes
+
+
+def _post_scratch_budget_hard_notice(
+    dispatch_id: str, hard_budget_bytes: int, dispatch_record: dict | None,
+) -> bool:
+    """Publish one idempotent controller notice for a dispatch's hard breach."""
+    try:
+        import goalflight_messages as gm
+
+        record = dispatch_record if isinstance(dispatch_record, dict) else None
+        if record is None or record.get("dispatch_id") != dispatch_id:
+            record = _load_dispatch_record(dispatch_id)
+        if not isinstance(record, dict):
+            return False
+        controller_label = str(record.get("controller_label") or "").strip()
+        project_root = record.get("project_root")
+        if not controller_label or not project_root:
+            latest = _load_dispatch_record(dispatch_id)
+            if isinstance(latest, dict) and latest.get("dispatch_id") == dispatch_id:
+                record = latest
+            controller_label = str(record.get("controller_label") or "").strip()
+            project_root = record.get("project_root")
+        if not controller_label or not project_root:
+            return False
+        messages_dir = gm.default_messages_dir()
+        event_id = str(uuid.uuid5(
+            uuid.NAMESPACE_URL, f"goalflight:scratch-budget-hard:{dispatch_id}",
+        ))
+        existing = next(
+            (
+                envelope
+                for envelope in gm.read_envelopes_tolerant(
+                    gm.inbox_path(messages_dir, dispatch_id), carrier_errors=[],
+                )
+                if envelope.get("id") == event_id
+            ),
+            None,
+        )
+        if existing is not None:
+            return True
+        gm.post_message(
+            dispatch_id=dispatch_id,
+            msg_type="controller-notice",
+            payload={
+                "text": (
+                    "worker scratch exceeded the hard budget "
+                    f"({_format_scratch_budget_size(hard_budget_bytes)}); "
+                    "please have the worker remove unneeded artifacts or move "
+                    "heavy output to remote CI/studios"
+                ),
+            },
+            messages_dir=messages_dir,
+            source={"node": "local", "adapter": "watcher", "transport": "scratch-budget"},
+            addressee=gm.controller_addressee(
+                controller_label, project_root=project_root,
+            ),
+            priority="urgent",
+            event_id=event_id,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _enforce_scratch_budget_sample(
+    dispatch_id: str, sample: dict, *, soft_budget_bytes: int,
+    hard_budget_bytes: int, next_steer_bytes: int,
+    dispatch_record: dict | None,
+) -> int:
+    sample_bytes = int(sample.get("bytes", 0))
+    while sample_bytes > next_steer_bytes:
+        appended, advanced_threshold = _append_scratch_budget_steer(
+            dispatch_id,
+            sample,
+            soft_budget_bytes=soft_budget_bytes,
+            trigger_bytes=next_steer_bytes,
+        )
+        if advanced_threshold <= next_steer_bytes:
+            break
+        next_steer_bytes = advanced_threshold
+        if appended:
+            break
+    if sample_bytes > hard_budget_bytes:
+        _post_scratch_budget_hard_notice(
+            dispatch_id, hard_budget_bytes, dispatch_record,
+        )
+    return next_steer_bytes
+
+
 def _walk_process_tree(pid: int, children: dict[int, list[int]]) -> tuple[int, ...]:
     found: list[int] = []
     pending = [pid]
@@ -1376,7 +2363,7 @@ def _worker_process_tree(pid: int, *, ps_runner=None) -> tuple[int, ...]:
         return (pid,)
 
 
-def _native_open_file_paths(pid: int) -> list[Path]:
+def _native_open_file_paths(pid: int) -> list[Path] | None:
     """Return files held by ``pid`` without forking ``lsof``."""
     if sys.platform.startswith("linux"):
         paths: list[Path] = []
@@ -1395,7 +2382,7 @@ def _native_open_file_paths(pid: int) -> list[Path]:
                 paths.append(Path(target))
         return paths
     if sys.platform != "darwin":
-        return []
+        return None
     try:
         class ProcFileInfo(ctypes.Structure):
             _fields_ = [
@@ -1467,11 +2454,15 @@ def _native_open_file_paths(pid: int) -> list[Path]:
             byte_count = libproc.proc_pidinfo(
                 pid, 1, 0, ctypes.byref(fd_buffer), capacity
             )
+            if byte_count < 0:
+                return None
+            if byte_count == 0:
+                return None
             if byte_count < capacity:
                 break
             capacity *= 2
             if capacity > 131072:
-                return []
+                return None
         path_offset = ctypes.sizeof(ProcFileInfo) + ctypes.sizeof(VnodeInfo)
         result: list[Path] = []
         for offset in range(0, max(0, byte_count - fd_size + 1), fd_size):
@@ -1482,14 +2473,14 @@ def _native_open_file_paths(pid: int) -> list[Path]:
             if libproc.proc_pidfdinfo(
                 pid, fd_info.fd, 2, ctypes.byref(path_buffer), len(path_buffer)
             ) <= path_offset:
-                continue
+                return None
             raw_path = bytes(path_buffer)[path_offset : path_offset + 1024]
             value = raw_path.split(b"\0", 1)[0]
             if value:
                 result.append(Path(value.decode("utf-8", errors="replace")))
         return result
     except (AttributeError, OSError, TypeError, ValueError):
-        return []
+        return None
 
 
 def live_descendant_count(pid: int, *, ps_runner=None) -> int | None:
@@ -1552,12 +2543,24 @@ def _trace_from_lsof(
 ) -> Path | None:
     pids = _worker_process_tree(pid, ps_runner=ps_runner)
     if lsof_runner is None and ps_runner is None:
-        candidates = [
-            path
-            for process_pid in pids
-            for path in _native_open_file_paths(process_pid)
-            if _path_under_known_trace_root(path, roots) and path.is_file()
-        ]
+        candidates = []
+        for process_pid in pids:
+            paths = _native_open_file_paths(process_pid)
+            if paths is None:
+                try:
+                    proc = wedge_watch.run_lsof(
+                        ["lsof", "-n", "-P", "-Fn", "-p", str(process_pid)],
+                        capture_output=True, text=True,
+                        timeout=TRACE_LSOF_TIMEOUT_SECS, check=False,
+                    )
+                    if proc.returncode not in (0, 1):
+                        continue
+                    paths = [Path(line[1:]) for line in (proc.stdout or "").splitlines()
+                             if line.startswith("n")]
+                except (OSError, subprocess.SubprocessError):
+                    continue
+            candidates.extend(path for path in paths
+                              if _path_under_known_trace_root(path, roots) and path.is_file())
         return max(candidates, key=lambda path: (path.stat().st_mtime, str(path))) if candidates else None
     runner = lsof_runner or wedge_watch.run_lsof
     try:
@@ -1632,7 +2635,7 @@ class TraceLiveness:
     def set_engine_session_id(self, session_id: str | None) -> None:
         # These engines have session-keyed layouts; other trace channels retain
         # their existing dispatch-home / process-descriptor resolution.
-        if self.engine not in {"grok", "cursor", "moonshot"}:
+        if self.engine not in {"grok", "cursor", "moonshot", "muse"}:
             return
         if session_id == self.engine_session_id:
             return
@@ -1708,7 +2711,7 @@ class TraceLiveness:
 
     def sample(self, *, now_epoch: float, now_mono: float, idle_threshold: float) -> dict:
         keying = {"trace_root_keyed_by": "session" if self.engine_session_id else "cwd"} if (
-            self.engine in {"grok", "cursor", "moonshot"}
+            self.engine in {"grok", "cursor", "moonshot", "muse"}
         ) else {}
         try:
             self._resolve(now_mono)
@@ -2051,7 +3054,10 @@ def _promote_resumed_worker_reply_settlements(
     dispatch_id: str,
 ) -> None:
     """Make a resumed child's reply receipt visible to sibling resumes."""
-    record = goalflight_ledger.read_record(dispatch_id)
+    try:
+        record = goalflight_ledger.read_record(dispatch_id)
+    except (OSError, ValueError):
+        return
     if (
         not isinstance(record, dict)
         or goalflight_ledger.record_is_unreadable(record)
@@ -2645,7 +3651,10 @@ def _exit_code_for_state(state: str) -> int:
         return 1
     if goalflight_dispatch_states.is_limit_state(state):
         return 1
-    if state in {"idle_timeout", LIVENESS_INDETERMINATE_STATE}:
+    if (
+        goalflight_ledger.terminal_state_for(state) == "idle_timeout"
+        or state == LIVENESS_INDETERMINATE_STATE
+    ):
         return 2
     if state in {"orphaned", "controller_dead"}:
         return 3
@@ -2712,6 +3721,163 @@ def _cleanup_codex_dispatch_home(
         )
 
 
+CHECKPOINT_WALL_TIMEOUT_S = 30.0
+
+
+def _checkpoint_native_process_rows() -> list[tuple[int, int, str | None]] | None:
+    """Read a complete process census before checking for database holders."""
+    if sys.platform == "darwin":
+        snapshot = goalflight_compat.darwin_process_snapshot(require_complete=True)
+        if snapshot is None:
+            return None
+        return [
+            (row["pid"], row["ppid"], "Z" if row["status"] == 5 else "R")
+            for row in snapshot
+        ]
+    # Only Darwin has a strict census here; skip checkpoints on other platforms.
+    return None
+
+
+def _checkpoint_codex_dispatch_home_wals(
+    home_value: object,
+    *,
+    dispatch_home_resolved: bool,
+    agent: object,
+    dispatch_state: object,
+    worker_still_alive: object,
+) -> None:
+    """Best-effort truncate WALs for a finalized, unoccupied Codex home."""
+    if (
+        not dispatch_home_resolved
+        or goalflight_ledger.infer_engine(agent) != "codex"
+        or not goalflight_dispatch_states.is_terminal_state(str(dispatch_state))
+        or worker_still_alive is not False
+    ):
+        return
+    try:
+        home = Path(str(home_value)).expanduser().resolve(strict=False)
+        homes_root = (
+            Path(os.environ.get("GOALFLIGHT_CODEX_STATE_DIR", "~/.goal-flight"))
+            .expanduser()
+            .resolve(strict=False)
+            / "dispatch-homes"
+        ).resolve(strict=False)
+        if home.parent != homes_root or not home.is_dir():
+            return
+        databases = [
+            database
+            for database in home.glob("*.sqlite")
+            if Path(f"{database}-wal").is_file()
+        ]
+        if not databases:
+            return
+
+        process_rows = _checkpoint_native_process_rows()
+        if process_rows is None:
+            return
+        database_paths = {
+            candidate.resolve(strict=False)
+            for database in databases
+            for candidate in (database, Path(f"{database}-wal"))
+        }
+        for pid, _ppid, _state in process_rows:
+            argv = goalflight_compat.process_argv(pid)
+            if argv == []:
+                continue
+            invokes_codex = argv is None
+            if argv:
+                executable = Path(argv[0]).name.lower()
+                invokes_codex = executable.startswith("codex")
+                if (
+                    executable in {"node", "nodejs", "bun", "deno"}
+                    and len(argv) > 1
+                ):
+                    target = argv[1].lower()
+                    invokes_codex = (
+                        "codex" in Path(target).name.lower()
+                        or "@openai/codex" in target
+                    )
+            if not invokes_codex:
+                continue
+            open_paths = _native_open_file_paths(pid)
+            if open_paths is None:
+                return
+            if any(path.resolve(strict=False) in database_paths for path in open_paths):
+                return
+
+        for database in databases:
+            try:
+                connection = sqlite3.connect(
+                    f"{database.as_uri()}?mode=rw", uri=True, timeout=0.1
+                )
+                try:
+                    connection.execute("PRAGMA busy_timeout = 100")
+                    result = connection.execute(
+                        "PRAGMA wal_checkpoint(TRUNCATE)"
+                    ).fetchone()
+                    if result is not None and result[0]:
+                        continue
+                finally:
+                    connection.close()
+            except Exception:
+                continue
+    except Exception:
+        return
+
+
+def _schedule_codex_dispatch_home_wal_checkpoint(
+    home_value: object,
+    *,
+    dispatch_home_resolved: bool,
+    agent: object,
+    dispatch_state: object,
+    worker_still_alive: object,
+) -> None:
+    """Start a detached checkpoint worker; the watcher never waits for it."""
+    if (
+        not dispatch_home_resolved
+        or goalflight_ledger.infer_engine(agent) != "codex"
+        or not goalflight_dispatch_states.is_terminal_state(str(dispatch_state))
+        or worker_still_alive is not False
+    ):
+        return
+    try:
+        worker_code = "\n".join(
+            (
+                "import os, signal, sys, threading",
+                f"timer = threading.Timer({CHECKPOINT_WALL_TIMEOUT_S!r}, lambda: os.kill(os.getpid(), getattr(signal, 'SIGKILL', signal.SIGTERM)))",
+                "timer.daemon = True",
+                "timer.start()",
+                "try:",
+                "    import goalflight_watch",
+                "    goalflight_watch._checkpoint_codex_dispatch_home_wals(",
+                "        sys.argv[1], dispatch_home_resolved=True, agent='codex',",
+                "        dispatch_state='complete', worker_still_alive=False",
+                "    )",
+                "finally:",
+                "    timer.cancel()",
+            )
+        )
+        environment = os.environ.copy()
+        environment["PYTHONPATH"] = os.pathsep.join(
+            item
+            for item in (str(SCRIPT_DIR), environment.get("PYTHONPATH", ""))
+            if item
+        )
+        subprocess.Popen(
+            [sys.executable, "-c", worker_code, str(home_value)],
+            cwd=str(SCRIPT_DIR),
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except Exception:
+        return
+
+
 def _maybe_note_grok_quota(dispatch_id: object, state: object) -> None:
     """Best-effort: a grok 402 should flip the seat cache now, not after the TTL."""
     if state != "quota_exhausted":
@@ -2724,10 +3890,83 @@ def _maybe_note_grok_quota(dispatch_id: object, state: object) -> None:
         grok_seats.note_exhausted_if_proven(
             record, state=str(state) if state is not None else None
         )
-    except BaseException:
-        # Optional seat-cache freshness only: terminal authority is already
-        # committed, and the next seat probe repairs a missed cache flip.
+    except Exception as exc:
+        print(
+            "goalflight_watch: Grok quota note failed for "
+            f"{dispatch_id}: {type(exc).__name__}",
+            file=sys.stderr,
+        )
         return
+
+
+def _release_terminal_canonical_occupancy_registration(
+    dispatch_id: str,
+    *,
+    worker_still_alive: object,
+    dispatch_record: dict | None,
+) -> None:
+    """Drop a dead in-place dispatch's canonical lock through pool proofs."""
+    def note(action: str, reason: str) -> None:
+        print(
+            f"goalflight_watch: canonical occupancy release {action} "
+            f"for {dispatch_id}: {reason}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    if worker_still_alive is not False:
+        note("skipped", "worker stop is not proven")
+        return
+    try:
+        record = goalflight_ledger.read_record(dispatch_id)
+    except Exception as exc:
+        note("failed", f"ledger read {type(exc).__name__}: {exc}")
+        return
+    if isinstance(record, dict) and not goalflight_ledger.record_is_unreadable(record):
+        import goalflight_worktree_pool
+
+        if not goalflight_worktree_pool._canonical_lock_dispatch_is_terminal(record):
+            note(
+                "skipped",
+                f"ledger state {record.get('state')!r} does not prove terminal worker exit",
+            )
+            return
+    else:
+        import goalflight_worktree_pool
+
+    evidence = record if isinstance(record, dict) else dispatch_record
+    if not isinstance(evidence, dict):
+        note("skipped", "no readable ledger or dispatch record")
+        return
+    root_raw = str(evidence.get("project_root") or "").strip()
+    cwd_raw = str(evidence.get("worker_cwd") or evidence.get("worktree_path") or "").strip()
+    if not root_raw or not cwd_raw:
+        # Refused prelaunch records can lack checkout identity. There is no
+        # canonical registration to release, and logging the dispatch id here
+        # leaks the refused command's nonce into otherwise exact CLI output.
+        return
+    try:
+        root = Path(root_raw).expanduser().resolve(strict=False)
+        worker_cwd = Path(cwd_raw).expanduser().resolve(strict=False)
+        common = goalflight_worktree_pool._git_common_dir(root)
+        lock_path = goalflight_worktree_pool.worktree_path_lock_path(root)
+    except (OSError, goalflight_worktree_pool.WorktreeSeatError) as exc:
+        note("failed", f"canonical path resolution {type(exc).__name__}: {exc}")
+        return
+    if worker_cwd != root or lock_path.parent != common:
+        note("skipped", "dispatch did not occupy its canonical project checkout")
+        return
+    # This path proves the recorded holder is gone, the record is final (or
+    # the missing-record exception is proven), and the flock is free.
+    try:
+        goalflight_worktree_pool.drop_one_stale_worktree_item(root, str(lock_path))
+    except (OSError, goalflight_worktree_pool.WorktreeSeatError) as exc:
+        note("failed", f"stale lock drop {type(exc).__name__}: {exc}")
+    except Exception as exc:
+        note("failed", f"stale lock drop {type(exc).__name__}: {exc}")
+        raise
+    else:
+        note("released", str(lock_path))
 
 
 def _finish_existing_ledger(
@@ -2739,11 +3978,13 @@ def _finish_existing_ledger(
     agent: object = "unknown",
     detached: bool = False,
     codex_dispatch_home_resolved: bool = False,
+    codex_dispatch_home: str | None = None,
     codex_session_id: str | None = None,
     terminal_marker: dict | None = None,
     attention_marker: dict | None = None,
     worker_identity_reason: object = None,
     headline: str | None = None,
+    unharvested_work: bool = False,
     dispatch_record: dict | None = None,
 ) -> dict | None:
     if not dispatch_id or not state:
@@ -2752,33 +3993,26 @@ def _finish_existing_ledger(
         # Live salvage candidate: the process is still here. Committing
         # terminal authority would trip worker_dead-shaped cleanup.
         return None
-    if state == "watcher_stopped" and worker_still_alive is True:
-        return None
-    worker_liveness = goalflight_terminal.worker_liveness_from_probe(
-        worker_still_alive, worker_identity_reason
-    )
-    if goalflight_terminal.blocked_outcome_is_provisional(
-        {
-            "state": state,
-            "terminal_marker": terminal_marker,
-            "attention_marker": (
-                attention_marker
-                if isinstance(attention_marker, dict)
-                and attention_marker.get("kind") == "BLOCKED"
-                else terminal_marker
-                if isinstance(terminal_marker, dict)
-                and terminal_marker.get("kind") == "BLOCKED"
-                else None
-            ),
-            "reason": reason,
-            "worker_identity_reason": worker_identity_reason,
-        },
-        worker_liveness,
+    timeout_record = dispatch_record
+    if not isinstance(timeout_record, dict) or not timeout_record.get("worker_pid"):
+        timeout_record = goalflight_ledger.read_record(dispatch_id) or {}
+    if goalflight_ledger.live_timeout_outcome(
+        timeout_record,
+        state=state,
+        reason=reason,
+        worker_still_alive=(
+            worker_still_alive if isinstance(worker_still_alive, bool) else None
+        ),
     ):
-        return {
-            "type": "TerminalCommitDeferred",
-            "message": "blocked outcome remains provisional while worker liveness is not dead",
-        }
+        # Preserve every live timeout variant as nonterminal so the caller can
+        # retry after the exact worker exits.
+        return None
+    if (
+        state == "watcher_stopped"
+        and worker_still_alive is True
+        and str(agent or "").strip().casefold() != "muse"
+    ):
+        return None
     emitter_reason: object = reason
     headline_text = headline.strip() if isinstance(headline, str) else ""
     if (
@@ -2804,6 +4038,7 @@ def _finish_existing_ledger(
             str(terminal_marker.get("text") or "")
         ).strip()
     headline_text = headline_text or None
+    terminal_committed = False
     try:
         path = goalflight_ledger.record_path(dispatch_id, create=False)
         if not path.exists():
@@ -2814,15 +4049,91 @@ def _finish_existing_ledger(
                 else ""
             )
             project_root = dispatch_project_root or str(Path.cwd())
+            controller_attribution: dict[str, str] = {}
+            dispatch_owner_label: str | None = None
+            if (
+                isinstance(dispatch_record, dict)
+                and dispatch_record.get("dispatch_id") == dispatch_id
+            ):
+                try:
+                    owner_label = goalflight_journal.validate_controller_label(
+                        dispatch_record.get("controller_label"),
+                        field="controller_label",
+                    )
+                    dispatch_owner_label = owner_label or None
+                    owner_session = dispatch_record.get("controller_session_id")
+                    if owner_session is not None:
+                        if not isinstance(owner_session, str):
+                            raise ValueError("controller_session_id must be a string")
+                        owner_session = owner_session.strip()
+                        if owner_session:
+                            owner_session = goalflight_journal.Journal._identity_token(
+                                owner_session, label="controller_session_id"
+                            )
+                    if owner_label:
+                        controller_attribution["controller_label"] = owner_label
+                        if owner_session:
+                            controller_attribution["controller_session_id"] = owner_session
+                except ValueError:
+                    controller_attribution = {}
+            try:
+                attempt_rows = goalflight_journal.Journal.open_reader(
+                    project_root
+                ).read_all(
+                    "SELECT dispatch_id FROM dispatch_attempts "
+                    "WHERE dispatch_id = ?",
+                    (dispatch_id,),
+                )
+            except goalflight_journal.JournalDisappeared:
+                attempt_rows = []
+            except (
+                OSError,
+                ValueError,
+                goalflight_journal.JournalBusy,
+                goalflight_journal.JournalIOError,
+            ) as exc:
+                return {
+                    "type": "TerminalCommitRefused",
+                    "message": (
+                        "cannot verify terminal attempt ownership: "
+                        f"{type(exc).__name__}: {exc}"
+                    ),
+                }
+            if not attempt_rows and not controller_attribution:
+                attention = goalflight_ledger._record_terminal_owner_gap(
+                    project_root,
+                    dispatch_id=dispatch_id,
+                    state=state,
+                    reason=emitter_reason,
+                    source="watcher",
+                    owner_controller_label=dispatch_owner_label,
+                )
+                attention_id = (
+                    str(attention.value["item_id"])
+                    if attention.committed and attention.value
+                    else None
+                )
+                return {
+                    "type": "TerminalCommitRefused",
+                    "message": (
+                        "refusing to mint a terminal attempt without a controller owner"
+                        + (f"; attention item {attention_id}" if attention_id else "")
+                    ),
+                }
             committed = goalflight_ledger.commit_terminal_authority(
                 {
                     "dispatch_id": dispatch_id,
                     "project_root": project_root,
-                    **goalflight_ledger.controller_attribution_from_active_lease(
-                        project_root,
-                        dispatch_id=dispatch_id,
-                        dispatch_record=dispatch_record,
+                    "agent": str(agent or "unknown"),
+                    "stdout_path": (
+                        dispatch_record.get("stdout_path")
+                        or dispatch_record.get("tail_path")
+                        if isinstance(dispatch_record, dict)
+                        and dispatch_record.get("dispatch_id") == dispatch_id
+                        else None
                     ),
+                    **({"unharvested_work": True} if unharvested_work else {}),
+                    **controller_attribution,
                 },
                 state=str(state),
                 reason=emitter_reason,
@@ -2832,6 +4143,12 @@ def _finish_existing_ledger(
                 headline=headline_text,
             )
             if committed.committed:
+                terminal_committed = True
+                _release_terminal_canonical_occupancy_registration(
+                    dispatch_id,
+                    worker_still_alive=worker_still_alive,
+                    dispatch_record=dispatch_record,
+                )
                 return None
             return {
                 "type": "TerminalCommitRefused",
@@ -2855,10 +4172,17 @@ def _finish_existing_ledger(
                             elapsed_s=None,
                             worker_still_alive=worker_still_alive,
                             headline=headline_text,
+                            unharvested_work=unharvested_work,
                         )
                     )
                 if code == 0:
+                    terminal_committed = True
                     _maybe_note_grok_quota(dispatch_id, state)
+                    _release_terminal_canonical_occupancy_registration(
+                        dispatch_id,
+                        worker_still_alive=worker_still_alive,
+                        dispatch_record=dispatch_record,
+                    )
                     return None
                 last_error = {
                     "type": "TerminalCommitRefused",
@@ -2875,6 +4199,14 @@ def _finish_existing_ledger(
                     time.sleep(backoff_s * (attempt + 1))
         return last_error
     finally:
+        if terminal_committed:
+            _schedule_codex_dispatch_home_wal_checkpoint(
+                codex_dispatch_home,
+                dispatch_home_resolved=codex_dispatch_home_resolved,
+                agent=agent,
+                dispatch_state=state,
+                worker_still_alive=worker_still_alive,
+            )
         _cleanup_codex_dispatch_home(
             dispatch_id,
             agent,
@@ -2946,7 +4278,7 @@ def _status_snapshot(payload: dict) -> dict:
 
     So clearing stale flags unblocks nothing, and a reaper built to unblock
     re-dispatch would be repairing a mechanism that does not exist. Measured
-    2026-09-08 by the battery-tool-v2 fleet: 84 of 2237 live records asserted
+    2026-09-08 by the sample-tool-v2 fleet: 84 of 2237 live records asserted
     a dead worker alive, naming 54 rows, and none of them blocked anything.
 
     Liveness must be MEASURED, never read from here. When measuring, compare
@@ -3274,8 +4606,15 @@ def _final_terminal_marker_from_line(
     if _is_diff_context_line(raw_line) and not allow_prefixed_marker:
         return None
     stripped = raw_line.strip()
-    if not stripped or len(stripped) > 1000:
+    if not stripped:
         return None
+    if len(stripped) > 1000:
+        # Long summaries can follow a real sign-off. Keep parsing bounded while
+        # allowing a dispatch-bound READY/COMPLETE header to survive the tail
+        # window scan; stored marker text is capped below as well.
+        if not expected_dispatch_id or not stripped.startswith(("!READY:", "!COMPLETE:")):
+            return None
+        stripped = stripped[:1000]
     if allow_prefixed_marker and MARKER_VOCAB_BULLET_RE.match(stripped):
         return None
     if allow_prefixed_marker:
@@ -3500,6 +4839,7 @@ def _worker_dead_no_marker_reason(
     last_marker: dict | None = None,
     worker_cwd: object = None,
     started_epoch: float | None = None,
+    muse_output: bool = False,
 ) -> str:
     """Add postmortem evidence without changing the worker-dead verdict."""
 
@@ -3530,10 +4870,19 @@ def _worker_dead_no_marker_reason(
         ):
             return _no_evidence()
         effective_prompt_prefix = prompt_snapshot[0]
-    text = goalflight_terminal.read_tail_excerpt(
-        path,
-        goalflight_terminal.FINAL_RECONCILIATION_TAIL_BYTES,
-    )
+    if muse_output:
+        muse_terminal = goalflight_terminal.muse_terminal_from_tail(path)
+        if muse_terminal and muse_terminal[0] in {"failed", "cancelled"}:
+            return (
+                "worker_dead_no_terminal_marker:death_cause="
+                f"muse_terminal_{muse_terminal[0]}"
+            )
+        text = muse_terminal[1] if muse_terminal and muse_terminal[1] else ""
+    else:
+        text = goalflight_terminal.read_tail_excerpt(
+            path,
+            goalflight_terminal.FINAL_RECONCILIATION_TAIL_BYTES,
+        )
     lines = text.splitlines()
     prompt_echo_lines, _echo_anchor_found, _prompt_line_set = _prompt_echo_scan(
         lines,
@@ -4250,10 +5599,12 @@ class IncrementalTailScanner:
         ignore_prefix_lines: list[str] | None = None,
         *,
         expected_dispatch_id: str | None = None,
+        muse_output: bool = False,
     ) -> None:
         self.path = path
         self.prompt_prefix = ignore_prefix_lines or []
         self.expected_dispatch_id = expected_dispatch_id
+        self.muse_output = muse_output
         self._prompt_has_anchors = bool(_prompt_echo_anchor_indices(self.prompt_prefix))
         self._prompt_record_limit = PROMPT_ECHO_ANCHOR_SEARCH_LINES + len(self.prompt_prefix)
         self._identity: tuple[int, int] | None = None
@@ -4263,6 +5614,7 @@ class IncrementalTailScanner:
         self._partial = bytearray()
         self._accepted_bytes = 0
         self._next_line_no = 1
+        self._muse_next_line_no = 1
         self._prompt_stable = not self._prompt_has_anchors
         self._prompt_records: list[tuple[int, str, int]] = []
         self._state = _IncrementalMarkerState()
@@ -4273,6 +5625,7 @@ class IncrementalTailScanner:
         self._partial = bytearray()
         self._accepted_bytes = 0
         self._next_line_no = 1
+        self._muse_next_line_no = 1
         self._prompt_stable = not self._prompt_has_anchors
         self._prompt_records = []
         self._state = _IncrementalMarkerState()
@@ -4294,13 +5647,26 @@ class IncrementalTailScanner:
     def _parse_prompt_records(
         self, records: list[tuple[int, str, int]]
     ) -> tuple[_IncrementalMarkerState, list[tuple[dict, bool]]]:
-        lines = [line for _line_no, line, _offset in records]
+        expanded = []
+        logical_line_no = 1
+        for line_no, line, offset in records:
+            output_lines = (
+                goalflight_terminal.muse_terminal_text_lines(line)
+                if self.muse_output else [line]
+            )
+            for index, output_line in enumerate(output_lines):
+                expanded.append(
+                    (logical_line_no if self.muse_output else line_no + index,
+                     output_line, offset)
+                )
+                logical_line_no += 1
+        lines = [line for _line_no, line, _offset in expanded]
         prompt_echo_lines, _anchor_found, _prompt_line_set = _prompt_echo_scan(
             lines, self.prompt_prefix
         )
         state = _IncrementalMarkerState()
         found: list[tuple[dict, bool]] = []
-        for index, (line_no, line, observed_offset) in enumerate(records):
+        for index, (line_no, line, observed_offset) in enumerate(expanded):
             marker = state.consume(
                 line_no,
                 line,
@@ -4317,21 +5683,34 @@ class IncrementalTailScanner:
         observed_offset: int,
         scan_markers: list[tuple[dict, bool]],
     ) -> None:
-        record = (self._next_line_no, line, observed_offset)
+        output_lines = (
+            goalflight_terminal.muse_terminal_text_lines(line)
+            if self.muse_output else [line]
+        )
+        line_no = self._next_line_no
         self._next_line_no += 1
+        logical_line_no = self._muse_next_line_no
+        if self.muse_output:
+            self._muse_next_line_no += len(output_lines)
         if not self._prompt_stable:
-            self._prompt_records.append(record)
+            self._prompt_records.append((line_no, line, observed_offset))
             if len(self._prompt_records) >= self._prompt_record_limit:
                 self._state, rebuilt = self._parse_prompt_records(self._prompt_records)
                 scan_markers[:] = rebuilt
                 self._prompt_records = []
                 self._prompt_stable = True
             return
-        marker = self._state.consume(
-            record[0], record[1], observed_offset=record[2]
-        )
-        if marker:
-            scan_markers.append(marker)
+        for index, output_line in enumerate(output_lines):
+            record = (
+                logical_line_no + index if self.muse_output else line_no + index,
+                output_line,
+                observed_offset,
+            )
+            marker = self._state.consume(
+                record[0], record[1], observed_offset=record[2]
+            )
+            if marker:
+                scan_markers.append(marker)
 
     def _feed_bytes(
         self, chunk: bytes, scan_markers: list[tuple[dict, bool]]
@@ -4380,14 +5759,20 @@ class IncrementalTailScanner:
         found = list(scan_markers)
         materialized = 0
         if self._partial:
-            marker = state.consume(
-                self._next_line_no,
-                self._partial.decode("utf-8", errors="replace"),
-                observed_offset=self._accepted_bytes + len(self._partial),
+            partial = self._partial.decode("utf-8", errors="replace")
+            output_lines = (
+                goalflight_terminal.muse_terminal_text_lines(partial)
+                if self.muse_output else [partial]
             )
-            if marker:
-                found.append(marker)
-            materialized = 1
+            for index, output_line in enumerate(output_lines):
+                marker = state.consume(
+                    self._muse_next_line_no + index if self.muse_output else self._next_line_no,
+                    output_line,
+                    observed_offset=self._accepted_bytes + len(self._partial),
+                )
+                if marker:
+                    found.append(marker)
+            materialized = len(output_lines)
         return state, found, materialized
 
     def scan(self, *, kimi_output: bool = False) -> TailScanResult:
@@ -4523,7 +5908,8 @@ class IncrementalTailScanner:
 
 
 def extract_markers(path: Path, max_bytes: int = 10 * 1024 * 1024,
-                    ignore_prefix_lines: list[str] | None = None) -> tuple[list[dict], int]:
+                    ignore_prefix_lines: list[str] | None = None,
+                    *, muse_output: bool = False) -> tuple[list[dict], int]:
     if not path.exists():
         return [], 0
     size = path.stat().st_size
@@ -4534,6 +5920,8 @@ def extract_markers(path: Path, max_bytes: int = 10 * 1024 * 1024,
     with path.open("rb") as f:
         f.seek(start)
         text = f.read().decode(errors="replace")
+    if muse_output:
+        text = goalflight_terminal.muse_completed_text_from_tail(path) or ""
     lines = text.splitlines()
     prompt_echo_lines, _echo_anchor_found, _prompt_line_set = _prompt_echo_scan(lines, prompt_prefix)
     ignore_fences = _fence_state_unbalanced(lines, prompt_echo_lines)
@@ -4601,6 +5989,7 @@ def _last_line_is_terminal_marker(
     *,
     kimi_output: bool = False,
     expected_dispatch_id: str | None = None,
+    muse_output: bool = False,
 ) -> dict | None:
     """Return a terminal marker dict iff the *last non-empty line* of the tail
     (after prefix-echo ignore and skipping inside code fences) matches a
@@ -4617,6 +6006,10 @@ def _last_line_is_terminal_marker(
     with path.open("rb") as f:
         f.seek(start)
         text = f.read().decode(errors="replace")
+    if muse_output:
+        text = goalflight_terminal.muse_completed_text_from_tail(path)
+        if text is None:
+            return None
     lines = text.splitlines()
     prompt_echo_lines, _echo_anchor_found, _prompt_line_set = _prompt_echo_scan(lines, prompt_prefix)
     ignore_fences = _fence_state_unbalanced(lines, prompt_echo_lines)
@@ -4695,6 +6088,7 @@ def harvest_headline_marker(
     ignore_prefix_lines: list[str] | None = None,
     kimi_output: bool = False,
     expected_dispatch_id: str | None = None,
+    muse_output: bool = False,
 ) -> dict | None:
     """Return COMPLETE/BLOCKED/… even when the live verdict skipped harvesting.
 
@@ -4723,6 +6117,7 @@ def harvest_headline_marker(
         expected_dispatch_id=expected_dispatch_id,
         full_file_fallback=True,
         recover_final_response=payload.get("worker_alive") is False,
+        muse_output=muse_output,
     )
     if _is_headline_kind(harvested):
         return harvested
@@ -4760,7 +6155,9 @@ def harvest_headline_marker(
     for marker in reversed(list(payload.get("markers") or [])):
         if _owned(marker):
             return marker
-    markers, _size = extract_markers(tail, ignore_prefix_lines=ignore_prefix_lines)
+    markers, _size = extract_markers(
+        tail, ignore_prefix_lines=ignore_prefix_lines, muse_output=muse_output
+    )
     for marker in reversed(markers):
         if _owned(marker):
             return marker
@@ -4823,9 +6220,10 @@ def _dead_path_terminal_from_line(
 ) -> tuple[dict | None, bool]:
     """Parse one dead-path candidate.
 
-    Success markers (COMPLETE/READY/RESULT) may be quote-prefixed: a dead
-    worker that signed off with a renderer or markdown quote has still
-    finished. Attention uses the shared own-signal allowlist
+    Success markers (COMPLETE/READY/RESULT) may use quote-prefixed renderer
+    forms when dispatch identity is unavailable. A quote-prefixed,
+    dispatch-bound success is treated as copied text. Attention uses the
+    shared own-signal allowlist
     (``parse_own_signal_attention_line``) so ``> BLOCKED:``, ``- BLOCKED:``,
     and other relay forms cannot count as this worker's own escalation.
 
@@ -4841,6 +6239,15 @@ def _dead_path_terminal_from_line(
         expected_dispatch_id=expected_dispatch_id,
     )
     if not candidate:
+        return None, False
+    if (
+        expected_dispatch_id
+        and candidate.get("kind") not in goalflight_terminal.ATTENTION_MARKERS
+        and line.strip().startswith("> ")
+    ):
+        # A quoted copy of a dispatch-bound sign-off is not this worker's
+        # completion signal. Keep accepting generic quoted renderer forms
+        # when no dispatch identity is available.
         return None, False
     return candidate, candidate.get("kind") in goalflight_terminal.ATTENTION_MARKERS
 
@@ -5324,6 +6731,7 @@ def _final_terminal_marker(
     expected_dispatch_id: str | None = None,
     full_file_fallback: bool = False,
     recover_final_response: bool = False,
+    muse_output: bool = False,
 ) -> dict | None:
     """Return the terminal marker from a completed post-prompt tail.
 
@@ -5347,6 +6755,26 @@ def _final_terminal_marker(
     """
     if not path.exists():
         return None
+    if muse_output:
+        text = goalflight_terminal.muse_completed_text_from_tail(path)
+        if text is None:
+            return None
+        lines = text.splitlines()
+        prompt_prefix = ignore_prefix_lines or []
+        prompt_echo_lines, echo_anchor_found, prompt_line_set = _prompt_echo_scan(
+            lines, prompt_prefix
+        )
+        terminal = _scan_final_terminal_marker(
+            lines,
+            prompt_echo_lines=prompt_echo_lines,
+            echo_anchor_found=echo_anchor_found,
+            prompt_line_set=prompt_line_set,
+            suppress_unfenced_prompt_markers=suppress_unfenced_prompt_markers,
+            ignore_fences=False,
+            kimi_output=kimi_output,
+            expected_dispatch_id=expected_dispatch_id,
+        )
+        return terminal
     size = path.stat().st_size
     start = max(0, size - 10 * 1024 * 1024)
     prompt_prefix = ignore_prefix_lines or []
@@ -5562,7 +6990,7 @@ def _dispatch_record_is_nonterminal(dispatch_id: str) -> bool | None:
     )
 
 
-def main() -> int:
+def _main_impl() -> int:
     global _ACTIVE_WORKER_PROCESS_PROBE
     _redact_log_streams()
     parser = argparse.ArgumentParser(description="goal-flight compact log watcher")
@@ -5786,6 +7214,7 @@ def main() -> int:
                 args.codex_home_owner_dispatch_id
             )
         for key in (
+            "attempt_id",
             "model",
             "reasoning_effort",
             "prelaunch_failure",
@@ -5817,6 +7246,7 @@ def main() -> int:
         tail,
         ignore_prefix_lines,
         expected_dispatch_id=args.dispatch_id,
+        muse_output=args.agent == "muse",
     )
     steer_mailbox = goalflight_steer_mailbox.steer_file(args.dispatch_id)
     question_outbox_dir = goalflight_dispatch_paths.worker_question_outbox_dir(
@@ -5913,6 +7343,9 @@ def main() -> int:
     # the largest row lets two alternating offenders reset each other forever.
     rss_offender_samples: dict[tuple[int, str], int] = {}
     next_memory_sample_at = active_monotonic()
+    scratch_soft_budget_bytes, scratch_hard_budget_bytes = _scratch_budget_limits()
+    scratch_next_steer_bytes = scratch_soft_budget_bytes
+    next_scratch_sample_at = active_monotonic()
     dispatch_record = _load_dispatch_record(args.dispatch_id)
     tree_leg = resolve_wedge_tree_leg(
         dispatch_record,
@@ -5948,6 +7381,7 @@ def main() -> int:
     cached_worker_wait: dict | None = None
     disproved_worker_wait_ids: set[str] = set()
     final_status_written = False
+    terminal_seat_sweep_attempted = False
     working_breadcrumb_written = False
     dispatch_retired = False
     pending_signal: int | None = None
@@ -5997,6 +7431,7 @@ def main() -> int:
         nonlocal codex_session_id, codex_session_recorded
         nonlocal engine_session_id, engine_session_recorded
         nonlocal last_payload, final_status_written, working_breadcrumb_written
+        nonlocal terminal_seat_sweep_attempted
         nonlocal dispatch_retired
         if status_write_allowed() is False:
             # Unknown is safe-to-keep: retiring requires affirmative evidence
@@ -6142,7 +7577,7 @@ def main() -> int:
                 )
         if engine_session_id is not None:
             payload["engine_session_id"] = engine_session_id
-            if resume_engine in {"grok", "cursor", "moonshot"} and (
+            if resume_engine in {"grok", "cursor", "moonshot", "muse"} and (
                 engine_session_id != trace_liveness.engine_session_id
             ):
                 trace_liveness.set_engine_session_id(engine_session_id)
@@ -6182,6 +7617,7 @@ def main() -> int:
                 ignore_prefix_lines=ignore_prefix_lines,
                 kimi_output=moonshot_family(args.agent),
                 expected_dispatch_id=args.dispatch_id,
+                muse_output=args.agent == "muse",
             )
             if harvested_headline is not None and not _is_headline_kind(
                 payload.get("last_marker")
@@ -6250,8 +7686,12 @@ def main() -> int:
         worker_liveness = goalflight_terminal.worker_liveness_from_probe(
             payload.get("worker_alive"), payload.get("worker_identity_reason")
         )
-        if terminal_write and goalflight_terminal.blocked_outcome_is_provisional(
-            payload, worker_liveness
+        if (
+            terminal_write
+            and args.agent != "muse"
+            and goalflight_terminal.blocked_outcome_is_provisional(
+                payload, worker_liveness
+            )
         ):
             payload.pop("terminal_marker", None)
             payload["state"] = "watcher_stopped"
@@ -6265,6 +7705,30 @@ def main() -> int:
             payload.get("state")
         ):
             payload.pop("attention_marker", None)
+        if terminal_write and goalflight_dispatch_states.is_terminal_state(
+            payload.get("state")
+        ):
+            posture = (
+                dispatch_record.get("os_sandbox")
+                if isinstance(dispatch_record, dict)
+                else None
+            )
+            read_only = (
+                posture.get("enforced_profile") == "read-only"
+                if isinstance(posture, dict)
+                else bool(
+                    isinstance(dispatch_record, dict)
+                    and dispatch_record.get("read_only") is True
+                )
+            )
+            if not read_only:
+                seat = _terminal_cleanup_pool_seat(
+                    getattr(args, "worker_cwd", None),
+                    dispatch_record,
+                    deadline=time.monotonic() + _TERMINAL_SEAT_SWEEP_TIMEOUT_S,
+                )
+                if seat is not None and worktree_work_evidence(seat) == "dirty":
+                    payload["unharvested_work"] = True
         terminal_error = None
         if task_ids:
             payload["task_ids"] = list(task_ids)
@@ -6361,6 +7825,9 @@ def main() -> int:
                 codex_dispatch_home_resolved=bool(
                     args.codex_dispatch_home_resolved
                 ),
+                codex_dispatch_home=(
+                    str(codex_home) if codex_home is not None else None
+                ),
                 codex_session_id=codex_session_id,
                 terminal_marker=blocking_marker,
                 attention_marker=(
@@ -6370,18 +7837,88 @@ def main() -> int:
                 ),
                 worker_identity_reason=payload.get("worker_identity_reason"),
                 headline=headline_text,
-                dispatch_record=(
-                    prior_status
-                    if isinstance(prior_status, dict)
-                    and prior_status.get("dispatch_id") == args.dispatch_id
-                    else None
-                ),
+                unharvested_work=payload.get("unharvested_work") is True,
+                dispatch_record={
+                    **(
+                        prior_status
+                        if isinstance(prior_status, dict)
+                        and prior_status.get("dispatch_id") == args.dispatch_id
+                        else {}
+                    ),
+                    "dispatch_id": args.dispatch_id,
+                    "project_root": str(
+                        getattr(args, "project_root", None) or Path.cwd()
+                    ),
+                    "agent": args.agent,
+                    "stdout_path": str(tail),
+                },
             )
             if ledger_error:
-                payload["terminal_pending_state"] = payload.get("state")
-                payload["state"] = "terminal_pending"
-                payload["liveness_state"] = "terminal_pending"
-                payload["ledger_finalize_error"] = ledger_error
+                if goalflight_ledger.live_timeout_outcome(
+                    payload,
+                    state=payload.get("state"),
+                    reason=payload.get("reason"),
+                    worker_still_alive=(
+                        payload.get("worker_alive")
+                        if isinstance(payload.get("worker_alive"), bool)
+                        else None
+                    ),
+                ):
+                    payload["ledger_finalize_error"] = ledger_error
+                else:
+                    payload["terminal_pending_state"] = payload.get("state")
+                    payload["state"] = "terminal_pending"
+                    payload["liveness_state"] = "terminal_pending"
+                    payload["ledger_finalize_error"] = ledger_error
+            elif args.agent == "muse":
+                import goalflight_journal
+
+                authority = goalflight_journal.Journal.open_reader(
+                    getattr(args, "project_root", None) or Path.cwd()
+                )
+                rows = authority.read_all(
+                    "SELECT terminal_state, terminal_outcome_json FROM dispatch_attempts "
+                    "WHERE dispatch_id = ?",
+                    (args.dispatch_id,),
+                )
+                if rows:
+                    observation = json.loads(str(rows[0]["terminal_outcome_json"]))
+                    authoritative_state = str(
+                        observation.get("state") or rows[0]["terminal_state"]
+                    )
+                    outcome = observation.get("outcome")
+                    authoritative_reason = (
+                        outcome.get("reason") or outcome.get("error")
+                        if isinstance(outcome, dict)
+                        else None
+                    )
+                    payload.update(
+                        state=authoritative_state,
+                        terminal_state=str(rows[0]["terminal_state"]),
+                        liveness_state=goalflight_terminal.terminal_liveness_state(
+                            authoritative_state
+                        ),
+                    )
+                    if authoritative_reason is not None:
+                        payload["reason"] = authoritative_reason
+                    policy_override = observation.get("muse_policy_override")
+                    failure = (
+                        policy_override.get("failure")
+                        if isinstance(policy_override, dict)
+                        else None
+                    )
+                    if isinstance(failure, dict):
+                        for key in ("muse_policy_violation", "muse_terminal"):
+                            if key in failure:
+                                payload[key] = failure[key]
+                    if authoritative_state != "complete":
+                        for key in (
+                            "terminal_marker",
+                            "last_marker",
+                            "attention_marker",
+                        ):
+                            payload.pop(key, None)
+                        terminal_marker = None
         # Recheck immediately before the atomic status write: cleanup retires
         # prompt first and status second, so a watcher started in that gap must
         # observe the paired absence instead of recreating the cleaned status.
@@ -6396,6 +7933,29 @@ def main() -> int:
             last_payload = dict(payload)
         if terminal_write and not ledger_error:
             final_status_written = True
+        if (
+            terminal_write
+            and not ledger_error
+            and payload.get("worker_alive") is False
+            and goalflight_dispatch_states.is_terminal_state(payload.get("state"))
+            and not terminal_seat_sweep_attempted
+        ):
+            terminal_seat_sweep_attempted = True
+            try:
+                _sweep_terminal_dispatch_seat_bounded(
+                    args.dispatch_id,
+                    expected_identity,
+                    getattr(args, "worker_cwd", None),
+                    dispatch_record=dispatch_record,
+                )
+            except Exception as exc:
+                with contextlib.suppress(OSError, ValueError):
+                    print(
+                        "goalflight_watch: terminal seat sweep skipped: "
+                        f"{type(exc).__name__}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
         return terminal_error or ledger_error
 
     def apply_tail_quota_status(
@@ -6958,6 +8518,28 @@ def main() -> int:
                         flush=True,
                     )
                     last_worker_rss_probe_error = worker_rss_probe_error
+        if (
+            args.dispatch_id
+            and worker_is_alive
+            and now_mono >= next_scratch_sample_at
+        ):
+            next_scratch_sample_at = now_mono + SCRATCH_SAMPLE_INTERVAL_S
+            try:
+                scratch_sample = _sample_scratch_tree(
+                    goalflight_dispatch_paths.worker_scratch_dir(args.dispatch_id),
+                )
+                if scratch_sample is not None:
+                    scratch_next_steer_bytes = _enforce_scratch_budget_sample(
+                        args.dispatch_id,
+                        scratch_sample,
+                        soft_budget_bytes=scratch_soft_budget_bytes,
+                        hard_budget_bytes=scratch_hard_budget_bytes,
+                        next_steer_bytes=scratch_next_steer_bytes,
+                        dispatch_record=dispatch_record,
+                    )
+            except Exception:
+                # Scratch monitoring is advisory and cannot change worker state.
+                pass
         live_descendants: int | None = None
         idle_tree_age_s: float | None = None
         tree_probe = TREE_PROBE_SKIPPED
@@ -7120,6 +8702,7 @@ def main() -> int:
             payload["worker_rss_unresolved_event"] = dict(worker_rss_unresolved_event)
         if isinstance(dispatch_record, dict):
             for key in (
+                "attempt_id",
                 "model",
                 "reasoning_effort",
                 "prelaunch_failure",
@@ -7746,6 +9329,7 @@ def main() -> int:
                     ignore_prefix_lines=ignore_prefix_lines,
                     kimi_output=moonshot_family(args.agent),
                     expected_dispatch_id=args.dispatch_id,
+                    muse_output=args.agent == "muse",
                     full_file_fallback=not worker_is_alive,
                     recover_final_response=not worker_is_alive,
                 )
@@ -7779,6 +9363,7 @@ def main() -> int:
                 ignore_prefix_lines=ignore_prefix_lines,
                 kimi_output=moonshot_family(args.agent),
                 expected_dispatch_id=args.dispatch_id,
+                muse_output=args.agent == "muse",
                 full_file_fallback=True,
                 recover_final_response=True,
             )
@@ -7815,6 +9400,7 @@ def main() -> int:
                         ignore_prefix_lines=ignore_prefix_lines,
                         kimi_output=moonshot_family(args.agent),
                         expected_dispatch_id=args.dispatch_id,
+                        muse_output=args.agent == "muse",
                         full_file_fallback=True,
                         recover_final_response=not worker_is_alive,
                     )
@@ -7876,6 +9462,7 @@ def main() -> int:
                         ),
                         worker_cwd=tree_root,
                         started_epoch=watcher_started_epoch,
+                        muse_output=args.agent == "muse",
                     )
                     if identity_reason == "dead"
                     else f"worker_identity_mismatch:{identity_reason}"
@@ -8002,6 +9589,20 @@ def main() -> int:
     print(json.dumps({"state": payload["state"], "reason": exit_reason, "status_path": str(status_path)}, sort_keys=True))
     release_worker_probe()
     return exit_code
+
+
+def main() -> int:
+    previous_handlers = {}
+    for signame in ("SIGTERM", "SIGHUP", "SIGINT"):
+        signum = getattr(signal, signame, None)
+        if signum is not None:
+            previous_handlers[signum] = signal.getsignal(signum)
+    try:
+        return _main_impl()
+    finally:
+        for signum, handler in previous_handlers.items():
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(signum, handler)
 
 
 if __name__ == "__main__":

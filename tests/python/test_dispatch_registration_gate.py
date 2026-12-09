@@ -86,6 +86,7 @@ def _isolated_env(
         "GOALFLIGHT_DISPATCH_DIR": tmp_path / "dispatch",
         "GOALFLIGHT_TASK_STORE_DIR": tmp_path / "task-store",
         "GOALFLIGHT_JOURNAL_DIR": tmp_path / "journal",
+        "GOALFLIGHT_CODEX_STATE_DIR": tmp_path / "codex-state",
         "GOALFLIGHT_MESSAGES_DIR": tmp_path / "messages",
         "GOALFLIGHT_WAKE_LEDGER_DIR": tmp_path / "wake-ledger",
         "GOAL_FLIGHT_PIDFILE_DIR": tmp_path / "pidfiles",
@@ -116,6 +117,7 @@ def _run_dispatch(
     controller_label: str | None = None,
     controller_pid: int | None = None,
     controller_session_id: str | None = None,
+    pooled_worktree: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     worker = (
         "from pathlib import Path; import os; "
@@ -130,9 +132,6 @@ def _run_dispatch(
         "--foreground",
         "--dispatch-id",
         dispatch_id,
-        "--cwd",
-        str(project),
-        "--in-place",
         "--poll-secs",
         "0.1",
         "--max-idle-secs",
@@ -142,6 +141,10 @@ def _run_dispatch(
         "--tail",
         str(project.parent / f"{dispatch_id}.tail"),
     ]
+    if pooled_worktree:
+        argv.extend(["--worktree", "HEAD"])
+    else:
+        argv.extend(["--cwd", str(project), "--in-place"])
     if forced:
         argv.append("--unregistered-forced")
     for flag, value in (
@@ -169,6 +172,26 @@ def _capacity_leases(dispatch_id: str) -> list[dict]:
         for item in capacity.load_state().get("leases", {}).values()
         if item.get("dispatch_id") == dispatch_id
     ]
+
+
+def _initialize_git_repo(project: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(project),
+            "-c",
+            "user.name=Goal Flight Tests",
+            "-c",
+            "user.email=goal-flight-tests@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "initial",
+        ],
+        check=True,
+    )
 
 
 def _direct_acp_cfg(project: Path, tmp_path: Path, dispatch_id: str):
@@ -281,7 +304,13 @@ def _unowned_registration_args(*, forced: bool = False) -> argparse.Namespace:
     )
 
 
-def _assert_reconnect_bounce(message: str, *, slug: str, advertised: Path | None = None) -> None:
+def _assert_reconnect_bounce(
+    message: str,
+    *,
+    slug: str,
+    advertised: Path | None = None,
+    project_root: Path | None = None,
+) -> None:
     assert "controller not connected; reconnect as:" in message
     assert "--session-label" in message
     assert slug in message
@@ -296,6 +325,14 @@ def _assert_reconnect_bounce(message: str, *, slug: str, advertised: Path | None
     )
     argv = shlex.split(command.split("reconnect as:", 1)[1])
     assert argv[0] == "python3"
+    if "--project-root" in argv:
+        root_index = argv.index("--project-root")
+        command_root = Path(argv[root_index + 1])
+        del argv[root_index : root_index + 2]
+        if project_root is not None:
+            assert command_root == project_root.resolve()
+    elif project_root is not None:
+        pytest.fail("reconnect command omitted the requested project root")
     assert argv[2:] == [
         "--controller-startup",
         "--controller-pid-from-ancestry",
@@ -611,6 +648,88 @@ def test_registered_controller_launch_is_unchanged(
     assert owner["owner_session_digest"] == wake.controller_session_digest(nonce)
 
 
+def test_lease_lost_during_codex_preflight_refuses_before_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env, project, advertised = _isolated_env(monkeypatch, tmp_path)
+    authority, holder, nonce = _register_controller(project, env)
+    dispatch_id = "controller-lease-lost-before-admission"
+    sentinel = tmp_path / "lease-lost-worker.pid"
+    real_pre_resolve = dispatch._pre_resolve_pinned_codex_account
+
+    def lose_controller_lease(*args, **kwargs):
+        result = real_pre_resolve(*args, **kwargs)
+        released = authority.release_lease("registered-test", nonce=nonce)
+        assert released.committed
+        return result
+
+    monkeypatch.setattr(
+        dispatch, "_pre_resolve_pinned_codex_account", lose_controller_lease
+    )
+    argv = [
+        "--agent", "codex", "--foreground", "--dispatch-id", dispatch_id,
+        "--cwd", str(project), "--in-place", "--capacity-wait-s", "0",
+        "--tail", str(tmp_path / f"{dispatch_id}.tail"),
+        "--", sys.executable, "-c",
+        f"from pathlib import Path; Path({str(sentinel)!r}).touch()",
+    ]
+    try:
+        result = dispatch.main(argv)
+    finally:
+        holder.close()
+
+    captured = capsys.readouterr()
+    assert result == 2, (captured.out, captured.err)
+    assert not sentinel.exists()
+    assert not ledger.record_path(dispatch_id, create=False).exists()
+    _assert_reconnect_bounce(
+        captured.err,
+        slug="registered-test",
+        advertised=advertised,
+        project_root=project,
+    )
+
+
+def test_missing_prompt_does_not_start_controller_claim_holder(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env, project, _advertised = _isolated_env(monkeypatch, tmp_path)
+    authority, holder, _nonce = _register_controller(project, env)
+    claims: list[object] = []
+    real_claim = dispatch.goalflight_session_status.claim_controller_startup
+
+    def track_claim(*args, **kwargs):
+        claims.append((args, kwargs))
+        return real_claim(*args, **kwargs)
+
+    monkeypatch.setattr(
+        dispatch.goalflight_session_status,
+        "claim_controller_startup",
+        track_claim,
+    )
+    dispatch_id = "missing-prompt-no-controller-claim"
+    try:
+        result = dispatch.main(
+            [
+                "--agent", "codex", "--foreground", "--dispatch-id", dispatch_id,
+                "--cwd", str(project), "--in-place",
+            ]
+        )
+    finally:
+        holder.close()
+
+    captured = capsys.readouterr()
+    assert result == 64
+    assert claims == []
+    assert not ledger.record_path(dispatch_id, create=False).exists()
+    assert authority.lease_records()[0]["label"] == "registered-test"
+    assert "requires --prompt" in captured.err
+
+
 def test_registered_controller_without_ownership_inputs_self_resolves(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -689,15 +808,7 @@ def test_dead_sql_active_lease_does_not_make_live_owner_ambiguous(
     assert "controller registry could not be read" in completed.stderr
     assert "Retry the dispatch" in completed.stderr
     assert "--unregistered-forced" not in completed.stderr
-    refused_record = json.loads(
-        ledger.record_path(dispatch_id, create=False).read_text(encoding="utf-8")
-    )
-    assert refused_record["controller_label"] == "project"
-    assert refused_record["controller_session_id"] is None
-    assert refused_record["controller_pid"] is None
-    owner = _attempt_owner(authority, dispatch_id)
-    assert owner["owner_controller_label"] == "project"
-    assert owner["owner_session_digest"] is None
+    assert not ledger.record_path(dispatch_id, create=False).exists()
     assert forced.returncode == 0, (forced.stdout, forced.stderr)
     assert forced_sentinel.is_file()
     assert "ownership could not be determined" in forced.stderr
@@ -976,15 +1087,7 @@ def test_multiple_kernel_live_controllers_refuse_without_guessing(
     assert completed.returncode != 0
     assert not sentinel.exists()
     assert _capacity_leases(dispatch_id) == []
-    refused_record = json.loads(
-        ledger.record_path(dispatch_id, create=False).read_text(encoding="utf-8")
-    )
-    assert refused_record["controller_label"] == "project"
-    assert refused_record["controller_session_id"] is None
-    assert refused_record["controller_pid"] is None
-    owner = _attempt_owner(authority, dispatch_id)
-    assert owner["owner_controller_label"] == "project"
-    assert owner["owner_session_digest"] is None
+    assert not ledger.record_path(dispatch_id, create=False).exists()
     _assert_reconnect_bounce(completed.stderr, slug="project")
 
 
@@ -995,26 +1098,40 @@ def test_unregistered_controller_refuses_before_worker_or_capacity(
     env, project, advertised = _isolated_env(monkeypatch, tmp_path)
     dispatch_id = "unregistered-controller-refused"
     sentinel = tmp_path / "must-not-run.pid"
+    _initialize_git_repo(project)
 
-    completed = _run_dispatch(env, project, dispatch_id, sentinel)
+    completed = _run_dispatch(
+        env,
+        project,
+        dispatch_id,
+        sentinel,
+        controller_label="restarted-controller",
+        pooled_worktree=True,
+    )
 
-    assert completed.returncode != 0, (completed.stdout, completed.stderr)
+    assert completed.returncode == 2, (completed.stdout, completed.stderr)
     assert not sentinel.exists(), "refused dispatch still launched its worker"
-    refused_record_path = ledger.record_path(dispatch_id, create=False)
-    assert refused_record_path.exists()
-    refused_record = json.loads(refused_record_path.read_text(encoding="utf-8"))
-    assert refused_record["controller_label"] == "project"
-    assert refused_record["controller_session_id"] is None
-    assert refused_record["controller_pid"] is None
-    owner = _attempt_owner(journal.Journal(project), dispatch_id)
-    assert owner["owner_controller_label"] == "project"
-    assert owner["owner_session_digest"] is None
+    assert not ledger.record_path(dispatch_id, create=False).exists()
     assert _capacity_leases(dispatch_id) == []
+    assert not (tmp_path / "dispatch").exists()
+    assert not (dispatch._codex_dispatch_homes_dir() / dispatch_id).exists()
+    worktrees = subprocess.run(
+        ["git", "-C", str(project), "worktree", "list", "--porcelain"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert [line for line in worktrees.splitlines() if line.startswith("worktree ")] == [
+        f"worktree {project}"
+    ]
     pidfiles = tmp_path / "pidfiles"
     assert not pidfiles.exists() or list(pidfiles.iterdir()) == []
 
     _assert_reconnect_bounce(
-        completed.stderr, slug="project", advertised=advertised
+        completed.stderr,
+        slug="restarted-controller",
+        advertised=advertised,
+        project_root=project,
     )
     bounce = next(
         line

@@ -33,7 +33,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import goalflight_ledger  # noqa: E402
 import goalflight_dispatch as D  # noqa: E402
+import goalflight_journal  # noqa: E402
 import goalflight_status as S  # noqa: E402
+import goalflight_wake  # noqa: E402
 
 
 @contextlib.contextmanager
@@ -41,6 +43,32 @@ def _isolated_env(tmp: Path):
     old_env = os.environ.copy()
     old_disable_flag = D._DASHBOARD_REFRESH_DISABLE_FLAG
     env = old_env.copy()
+    for name in (
+        "GOALFLIGHT_DISPATCH_ID",
+        "GOALFLIGHT_DISPATCH_SCRIPT",
+        "GOALFLIGHT_ISOLATED_TEST_FILE",
+        "GOALFLIGHT_PROJECT_ROOT",
+        "GOALFLIGHT_PROMPT_FILE",
+        "GOALFLIGHT_STEER_FILE",
+        "GOALFLIGHT_ALLOW_EXTERNAL_STEER_FILE",
+        "GOALFLIGHT_CONTROLLER_SESSION_ID",
+        "GOALFLIGHT_CONTROLLER_LEASE_NONCE",
+        "GOALFLIGHT_CONTROLLER_PID",
+        "GOALFLIGHT_CONTROLLER_LABEL",
+        "GOALFLIGHT_PROCESS_ROLE",
+        "GOALFLIGHT_LISTENER_SLOTS",
+        "GOALFLIGHT_LISTENER_LOW_WATER",
+        "GOALFLIGHT_PERSISTENT_BACKUP_SLOTS",
+        "GOALFLIGHT_WORKTREE_LOCK_FD",
+        "GOALFLIGHT_OCCUPANCY_LOCK_FD",
+        "GOALFLIGHT_DISPATCH_DIR",
+        "GOALFLIGHT_WAKE_LEDGER",
+        "GOALFLIGHT_WAKE_WEBHOOK_URL",
+        "GOALFLIGHT_WAKE_WEBHOOK_SECRET",
+        "GOALFLIGHT_WAKE_WEBHOOK_AUTH",
+        "GOALFLIGHT_WAKE_WEBHOOK_TIMEOUT_S",
+    ):
+        env.pop(name, None)
     env["GOALFLIGHT_STATE_DIR"] = str(tmp / "state")
     env["GOALFLIGHT_TASK_STORE_DIR"] = str(tmp / "task-store")
     env["GOALFLIGHT_JOURNAL_DIR"] = str(tmp / "journal")
@@ -741,54 +769,87 @@ def test_foreground_dispatch_refreshes_dashboard_status_data() -> None:
         tmp = Path(td)
         project = tmp / "project"
         (project / "dashboard").mkdir(parents=True)
+        subprocess.run(["git", "init", "--quiet"], cwd=project, check=True)
+        subprocess.run(
+            ["git", "config", "user.name", "Goal Flight Test"],
+            cwd=project,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "config", "user.email", "goalflight-test@example.invalid"],
+            cwd=project,
+            check=True,
+        )
         with _isolated_env(tmp) as env:
+            label = "dashboard-export-test"
+            authority = goalflight_journal.open_or_create_journal(project)
+            principal = goalflight_ledger.process_identity(os.getpid())
+            assert principal is not None
+            claim = authority.claim_or_renew_lease(label, principal=principal)
+            assert claim.committed and claim.value is not None
+            holder = goalflight_wake.register_lease_holder(
+                project,
+                controller_label=label,
+                lease_nonce=claim.value.nonce,
+            )
+            env.update(
+                {
+                    "GOALFLIGHT_CONTROLLER_LABEL": label,
+                    "GOALFLIGHT_CONTROLLER_PID": str(os.getpid()),
+                    "GOALFLIGHT_CONTROLLER_LEASE_NONCE": claim.value.nonce,
+                }
+            )
             worker_code = (
                 "import time; "
                 "print('STATUS: dashboard worker running', flush=True); "
                 "time.sleep(0.3); "
                 "print('COMPLETE: dashboard-watch — dashboard worker done', flush=True)"
             )
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(DISPATCH),
-                    "--agent",
-                    "test-dispatch",
-                    "--unregistered-forced",
-                    "--dispatch-id",
-                    "dashboard-watch",
-                    "--cwd",
-                    str(project),
-                    "--tail",
-                    str(tmp / "dashboard-watch.tail"),
-                    "--status-json",
-                    str(tmp / "dashboard-watch.status.json"),
-                    "--poll-secs",
-                    "0.1",
-                    "--max-idle-secs",
-                    "5",
-                    "--foreground",
-                    "--",
-                    sys.executable,
-                    "-c",
-                    worker_code,
-                ],
-                cwd=ROOT,
-                env=env,
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=30,
-            )
+            try:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(DISPATCH),
+                        "--agent",
+                        "test-dispatch",
+                        "--unregistered-forced",
+                        "--dispatch-id",
+                        "dashboard-watch",
+                        "--cwd",
+                        str(project),
+                        "--in-place",
+                        "--tail",
+                        str(tmp / "dashboard-watch.tail"),
+                        "--status-json",
+                        str(tmp / "dashboard-watch.status.json"),
+                        "--poll-secs",
+                        "0.1",
+                        "--max-idle-secs",
+                        "5",
+                        "--foreground",
+                        "--",
+                        sys.executable,
+                        "-c",
+                        worker_code,
+                    ],
+                    cwd=ROOT,
+                    env=env,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=30,
+                )
+            finally:
+                holder.close()
+            assert proc.returncode == 0, (proc.stdout, proc.stderr)
+            projects_index = tmp / "task-store" / "projects.json"
+            assert not projects_index.exists(), "temporary checkout must not be registered"
             payload = _payload_from_status_js(project / "dashboard" / "status-data.js")
-            projects_index = json.loads((tmp / "task-store" / "projects.json").read_text(encoding="utf-8"))
 
-        assert proc.returncode == 0, (proc.stdout, proc.stderr)
         row = next(row for row in payload["dispatches"] if row["dispatch_id"] == "dashboard-watch")
         assert row["task_ids"] == []
         assert row["tail_last_line"] == "COMPLETE: dashboard-watch — dashboard worker done"
         assert payload["counts"]["worker_finished"] == 1
-        assert any(item["project_root"] == str(project.resolve()) for item in projects_index["projects"])
 
 
 def test_kill_switch_stops_spawning_and_drains_running_refreshers(

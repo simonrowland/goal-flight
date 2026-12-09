@@ -6,6 +6,7 @@ resolve dispatch files without importing the dispatcher CLI.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -13,6 +14,94 @@ from pathlib import Path
 from typing import Mapping
 
 import goalflight_compat
+
+
+WORKTREE_LOCK_FD_ENV = "GOALFLIGHT_WORKTREE_LOCK_FD"
+OCCUPANCY_LOCK_FD_ENV = "GOALFLIGHT_OCCUPANCY_LOCK_FD"
+READ_ONLY_ALLOCATION_LOCK_FD_ENV = "GOALFLIGHT_READ_ONLY_ALLOCATION_LOCK_FD"
+
+
+def inherited_worktree_lock_fds() -> tuple[int, ...]:
+    """Return validated inherited worktree-lock and occupancy-lock descriptors."""
+    fds: list[int] = []
+    errors: list[str] = []
+    for env_name in (
+        WORKTREE_LOCK_FD_ENV,
+        OCCUPANCY_LOCK_FD_ENV,
+        READ_ONLY_ALLOCATION_LOCK_FD_ENV,
+    ):
+        raw = os.environ.get(env_name, "").strip()
+        if not raw:
+            continue
+        try:
+            fd = int(raw)
+            os.fstat(fd)
+        except (ValueError, OSError) as exc:
+            # A closed occupancy fd is leftover ended state, not a missing
+            # seat. The occupancy prepare path treats EBADF the same way.
+            if (
+                env_name == OCCUPANCY_LOCK_FD_ENV
+                and isinstance(exc, OSError)
+                and exc.errno == errno.EBADF
+            ):
+                os.environ.pop(OCCUPANCY_LOCK_FD_ENV, None)
+                continue
+            errors.append(f"{env_name} does not name an open descriptor: {raw!r}")
+            continue
+        if fd not in fds:
+            fds.append(fd)
+    if errors:
+        # Preserve the public exception type without loading the pool and
+        # journal dependency graph on a successful daemon handoff.
+        from goalflight_worktree_pool import WorktreeSeatError
+
+        raise WorktreeSeatError("; ".join(errors))
+    return tuple(fds)
+
+
+def pass_worktree_lock_fds(env: dict[str, str] | None = None) -> tuple[int, ...]:
+    """Descriptors a child must inherit to keep holding this process's locks.
+
+    ``inherited_worktree_lock_fds`` reads this process's ``os.environ`` for
+    the pooled-worktree, occupancy, and detached-read-only-allocation fds. A
+    parent that acquired a *new* worktree puts the fd in the child env dict
+    without exporting it on itself; that fd still has to be in ``pass_fds`` or
+    the helper exec closes it and the seat frees while the worker runs.
+    Occupancy and detached-resume locks are usually exported on the parent;
+    the env-dict lookup also covers a child env that names a fd the parent has
+    not exported.
+
+    Callers that must not hold occupancy (watcher, caffeinate, redact
+    sidecars) strip that fd after this returns; passing the combined set
+    unchanged to those processes would keep the tree occupied after the
+    worker dies.
+    """
+    fds: list[int] = []
+    seen: set[int] = set()
+    for fd in inherited_worktree_lock_fds():
+        if fd not in seen:
+            fds.append(fd)
+            seen.add(fd)
+    if env is None:
+        return tuple(fds)
+    for env_name in (
+        WORKTREE_LOCK_FD_ENV,
+        OCCUPANCY_LOCK_FD_ENV,
+        READ_ONLY_ALLOCATION_LOCK_FD_ENV,
+    ):
+        raw = str(env.get(env_name) or "").strip()
+        if not raw:
+            continue
+        try:
+            fd = int(raw)
+            os.fstat(fd)
+        except (ValueError, OSError):
+            continue
+        if fd not in seen:
+            fds.append(fd)
+            seen.add(fd)
+    return tuple(fds)
+
 
 
 def state_dir(configured: Path | str | None = None) -> Path:
@@ -145,12 +234,15 @@ def remote_ci_worker_prompt(environment: Mapping[str, str]) -> str | None:
                 if isinstance(value, str) and value.strip()
             ]
     cmd_example = ""
+    command_ids_note = ""
     pair_cmd_id = " --cmd-id <configured-command-id>"
-    if command_ids:
+    if len(command_ids) == 1:
         cmd_example = f" --cmd-id {command_ids[0]}"
         pair_cmd_id = cmd_example
-        if len(command_ids) > 1:
-            cmd_example += f" (other configured IDs: {', '.join(command_ids[1:])})"
+    elif len(command_ids) > 1:
+        command_ids_note = f" Configured command IDs: {', '.join(command_ids)}."
+        cmd_example = " --cmd-id <command-id>"
+        pair_cmd_id = cmd_example
     pair_example = (
         '"$GOALFLIGHT_REMOTE_RUN" --pair --base <base-sha>'
         f"{pair_cmd_id} -- <pytest command>"
@@ -158,11 +250,14 @@ def remote_ci_worker_prompt(environment: Mapping[str, str]) -> str | None:
     return (
         'Remote CI: run test suites and other heavy CPU through '
         f'"$GOALFLIGHT_REMOTE_RUN" --kind gate{cmd_example} -- <command>, '
-        'which runs them on a Studio. If it refuses or falls back, the reason '
-        'names each Studio; a local run is the fallback, bounded with a timeout. '
+        f'which runs them on a Studio.{command_ids_note} '
+        'Use the command ID named by your brief or '
+        'project rules. On refusal or exit 69/75, wait a few minutes and retry '
+        'remotely. Never run tests or heavy CPU on the laptop, including the '
+        'full suite; if it keeps refusing, '
+        'report BLOCKED: with the refusal reason. '
         'For base-vs-candidate evidence, run the matched pair: '
-        f'{pair_example}. The matched-pair command refuses remote failures and '
-        'never falls back locally. Do not run the full suite locally by default.'
+        f'{pair_example}. The matched pair requires both remote runs to succeed.'
     )
 
 

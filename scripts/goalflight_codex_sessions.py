@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import os
+import time
 from pathlib import Path
 
 import goalflight_terminal
@@ -54,15 +56,42 @@ def rollout_path(home: Path, session_id: str) -> Path | None:
     return None
 
 
-def rollout_index(home: Path) -> dict[str, Path]:
+def rollout_index(home: Path, *, deadline: float | None = None) -> dict[str, Path]:
     sessions = home / "sessions"
     if not sessions.is_dir():
         return {}
     found: dict[str, Path] = {}
-    for path in sessions.rglob("rollout-*.jsonl"):
-        match = _ROLLOUT_NAME_RE.fullmatch(path.name)
-        if match and path.is_file():
-            found.setdefault(match.group(1).lower(), path)
+    pending = [sessions]
+    while pending:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("rollout index deadline reached")
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("rollout index deadline reached")
+                    is_directory = entry.is_dir(follow_symlinks=False)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("rollout index deadline reached")
+                    if is_directory:
+                        pending.append(Path(entry.path))
+                        continue
+                    match = _ROLLOUT_NAME_RE.fullmatch(entry.name)
+                    if match:
+                        path = Path(entry.path)
+                        is_file = path.is_file()
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise TimeoutError("rollout index deadline reached")
+                        if is_file:
+                            found.setdefault(match.group(1).lower(), path)
+        except TimeoutError:
+            raise
+        except OSError:
+            # os.walk, used previously, skipped directories it could not read.
+            continue
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("rollout index deadline reached")
     return found
 
 

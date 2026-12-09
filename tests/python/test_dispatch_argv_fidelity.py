@@ -1922,6 +1922,9 @@ def test_raw_cursor_sandbox_wrapper_is_recorded(monkeypatch) -> None:
     raw = D._raw_worker_args(args)
 
     argv, stdin_path = D.build_worker(args, None, raw)
+    assert argv == ["/bin/echo", "sandboxed"]
+    assert wrapped == []
+    argv = D._wrap_worker_os_sandbox_after_isolation(argv, args)
     assert wrapped == [["/bin/echo", "sandboxed"]]
     assert argv[:3] == ["sandbox-exec", "-p", "(version 1)"]
     assert stdin_path is None
@@ -2324,6 +2327,7 @@ def test_double_dash_raw_worker_help_still_reaches_launch(
     """
     seen: dict[str, list[str]] = {}
     calls = _forbid_real_launch(monkeypatch)
+    monkeypatch.setattr(D, "_prepare_attempt_controller_registration", lambda *_args: None)
 
     def fake_validate(args, raw_argv: list[str]) -> None:
         del args

@@ -435,7 +435,7 @@ def test_direct_resume_refuses_unproven_dead_parent_before_bind(
     monkeypatch.setattr(D, "_find_dispatch_record", _find_in(records))
     monkeypatch.setattr(D.goalflight_ledger, "read_records", lambda: records)
     monkeypatch.setattr(D.goalflight_ledger, "identity_matches", lambda _: identity)
-    monkeypatch.setattr(D, "_stamp_controller_session", lambda *a: {})
+    monkeypatch.setattr(D, "_stamp_controller_session", lambda *a, allow_claim=True: {})
     monkeypatch.setattr(D, "_resolve_account_env", lambda *a: {})
     monkeypatch.setattr(D, "_resolve_launch_account_env", lambda *a: {})
     monkeypatch.setattr(D, "_validate_claude_auth_before_attempt", lambda *a: None)

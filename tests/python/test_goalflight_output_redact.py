@@ -431,6 +431,24 @@ def test_internal_helper_stdout_is_a_plain_file(
 def _isolated_env(tmp_path: Path, home: Path) -> dict[str, str]:
     env = os.environ.copy()
     env["HOME"] = str(home)
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text(
+        "[user]\n"
+        "\tname = Goal Flight Test\n"
+        "\temail = goalflight-test@example.invalid\n",
+        encoding="utf-8",
+    )
+    env["GIT_CONFIG_GLOBAL"] = str(gitconfig)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env.pop("GIT_CONFIG_COUNT", None)
+    env.pop("GIT_CONFIG_PARAMETERS", None)
+    for key in (
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ):
+        env.pop(key, None)
     env["GOALFLIGHT_STATE_DIR"] = str(tmp_path / "state")
     env["GOALFLIGHT_DISPATCH_DIR"] = str(tmp_path / "dispatch")
     env["GOALFLIGHT_JOURNAL_DIR"] = str(tmp_path / "journals")
@@ -609,3 +627,47 @@ def test_seatless_grok_dispatch_redacts_every_capture_sink(tmp_path: Path) -> No
             assert PLACEHOLDER not in observation
             assert redact.REDACTED in text or redact.REDACTED in observation
     assert saw_outbox, "no terminal_outbox rows; cannot prove outbox scrub"
+
+
+@pytest.mark.parametrize("redacted", [False, True])
+def test_daemon_handoff_preserves_fds_without_loading_dispatcher(tmp_path, redacted):
+    lock = tmp_path / "seat.lock"
+    lock.write_text("held")
+    tail = tmp_path / "worker.tail"
+    helper = SCRIPTS / "goalflight_daemon_spawn.py"
+    bootstrap = """
+import io, json, os, runpy, sys
+sys.path.insert(0, sys.argv[1])
+for name in ('goalflight_dispatch', 'goalflight_worktree_pool', 'goalflight_ledger', 'goalflight_journal'):
+    sys.modules[name] = None
+fd = os.open(sys.argv[2], os.O_RDONLY)
+os.environ['GOALFLIGHT_WORKTREE_LOCK_FD'] = str(fd)
+runpy.run_path(sys.argv[3], run_name='__main__')
+"""
+    env = os.environ.copy()
+    for name in (
+        "GOALFLIGHT_WORKTREE_LOCK_FD", "GOALFLIGHT_OCCUPANCY_LOCK_FD",
+        "GOALFLIGHT_READ_ONLY_ALLOCATION_LOCK_FD",
+    ):
+        env.pop(name, None)
+    spec = {
+        "argv": [sys.executable, "-c", (
+            "import os; "
+            "assert os.fstat(int(os.environ['GOALFLIGHT_WORKTREE_LOCK_FD'])).st_size == 4; "
+            "print('fd-ok', flush=True)"
+        )],
+        "stdout_path": str(tail), "serialize_stdout": True,
+        "redact_stdout": redacted,
+    }
+    launched = subprocess.run(
+        [sys.executable, "-c", bootstrap, str(SCRIPTS), str(lock), str(helper)],
+        input=json.dumps(spec), text=True, capture_output=True, env=env, timeout=15,
+    )
+    assert launched.returncode == 0, launched.stderr
+    assert json.loads(launched.stdout)["pid"] > 0
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if tail.exists() and tail.read_text().strip() == "fd-ok":
+            break
+        time.sleep(0.05)
+    assert tail.read_text().strip() == "fd-ok"

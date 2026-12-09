@@ -8,6 +8,9 @@ from support import skip_posix_on_native_windows
 skip_posix_on_native_windows("worktree seat leases require POSIX fcntl locks")
 
 import contextlib
+import ctypes
+import datetime as dt
+import errno
 import fcntl
 import io
 import json
@@ -31,8 +34,10 @@ sys.path.insert(0, str(SCRIPTS))
 
 import goalflight_dispatch  # noqa: E402
 import goalflight_capacity  # noqa: E402
+import goalflight_compat  # noqa: E402
 import goalflight_ledger  # noqa: E402
 import goalflight_journal  # noqa: E402
+import goalflight_worktree_holder_diagnostic  # noqa: E402
 import goalflight_worktree_gc  # noqa: E402
 import goalflight_worktree_pool  # noqa: E402
 from test_worktree_seat_pool import (
@@ -41,6 +46,28 @@ from test_worktree_seat_pool import (
     finish_seat_holder,
     record_finished_holder,
 )
+
+
+def test_skipped_seat_diagnostics_keep_full_status_and_bound_printed_list(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rows = [(f"s-{index}", "identity_unknown[src=journal]") for index in range(1, 15)]
+    error = goalflight_worktree_pool.WorktreeSeatUnavailable(
+        "busy", skipped_slots=rows
+    )
+    args = SimpleNamespace()
+
+    goalflight_dispatch._emit_skipped_worktree_seat_failure(error, args)
+
+    printed = json.loads(capsys.readouterr().err)
+    assert len(printed["skipped_worktree_seats"]) == 12
+    assert printed["more"] == 2
+    assert len(args._skipped_worktree_seats) == 14
+    warning = goalflight_dispatch._skipped_worktree_seat_warning(
+        args._skipped_worktree_seats
+    )
+    assert "... 2 more" in warning
+    assert "s-13=" not in warning
 
 
 @pytest.fixture(autouse=True)
@@ -78,6 +105,86 @@ def _make_repo(root: Path) -> Path:
     _git(repo, "add", "tracked.txt")
     _git(repo, "commit", "-m", "base")
     return repo
+
+
+def _write_seat_refresh_pin(
+    repo: Path, seat: Path, dispatch_id: str
+) -> tuple[str, str, str]:
+    head = _git(seat, "rev-parse", "HEAD^{commit}")
+    _git(seat, "add", "-A")
+    tree = _git(seat, "write-tree")
+    pin_commit = _git(
+        repo,
+        "commit-tree",
+        tree,
+        "-p",
+        head,
+        "-m",
+        f"seat refresh for {dispatch_id}",
+    )
+    ref = f"refs/keep/seat-refresh/{seat.name}-{time.time_ns()}"
+    _git(repo, "update-ref", ref, pin_commit)
+    return head, tree, ref
+
+
+def _resume_args(parent_id: str, child_id: str, repo: Path, seat: Path):
+    return SimpleNamespace(
+        worktree="HEAD",
+        parent_dispatch_id=parent_id,
+        dispatch_id=child_id,
+        project_root=str(repo),
+        cwd=str(seat),
+        skip_seat_reset=True,
+        in_place=False,
+        controller_label=None,
+        _worktree_seat=None,
+    )
+
+
+def _interrupt_read_only_worktree_add(
+    repo: Path, base: str, *, remove_lock: bool = True
+) -> tuple[Path, Path, Path]:
+    goalflight_ledger.runs_dir()
+    checkout, _ = goalflight_worktree_pool.shared_read_only_worktree(
+        repo, base=base
+    )
+    seed = goalflight_worktree_pool._try_acquire_worktree_path_lock(
+        checkout, "read-only-lock-seed", shared=True
+    )
+    seed.release()
+    admin_dir = Path(_git(checkout, "rev-parse", "--absolute-git-dir"))
+    lock_path = goalflight_worktree_pool.worktree_path_lock_path(checkout)
+    assert lock_path == admin_dir / goalflight_worktree_pool.OCCUPANCY_LOCK_NAME
+    assert goalflight_worktree_pool._registered_lock_identity(
+        lock_path,
+        registry_root=goalflight_worktree_pool._git_common_dir(repo),
+    ) is not None
+
+    _git(repo, "worktree", "lock", "--reason", "initializing", str(checkout))
+    (admin_dir / "index.lock").touch()
+    goalflight_ledger.write_record(
+        {
+            "schema": goalflight_ledger.SCHEMA,
+            "dispatch_id": "read-only-interrupted-initializer",
+            "agent": "codex",
+            "engine": "codex",
+            "state": "complete",
+            "terminal_state": "complete",
+            "worker_pid": 2147483647,
+            "worker_identity": {
+                "pid": 2147483647,
+                "start_token": "exited-test-worker",
+            },
+            "project_root": str(repo),
+            "worker_cwd": str(checkout),
+            "worktree_id": checkout.name,
+            "worktree_path": str(checkout),
+            "worktree_head": _git(checkout, "rev-parse", "HEAD"),
+        }
+    )
+    if remove_lock:
+        lock_path.unlink()
+    return checkout, admin_dir, lock_path
 
 
 def _mark_test_seat_lock_identity_dead(lock_file) -> None:
@@ -133,6 +240,29 @@ def _write_terminal_seat_record(
     )
 
 
+def _write_terminal_read_only_path_record(repo: Path, path: Path) -> None:
+    goalflight_ledger.runs_dir(create=True)
+    goalflight_ledger.write_record(
+        {
+            "schema": goalflight_ledger.SCHEMA,
+            "dispatch_id": f"terminal-read-only-{path.name}",
+            "agent": "codex",
+            "engine": "codex",
+            "state": "complete",
+            "terminal_state": "complete",
+            "worker_pid": 2147483647,
+            "worker_identity": {
+                "pid": 2147483647,
+                "start_token": "exited-test-worker",
+            },
+            "project_root": str(repo),
+            "worker_cwd": str(path),
+            "worktree_id": path.name,
+            "worktree_path": str(path),
+        }
+    )
+
+
 def _write_seat_holder_record(
     dispatch_id: str,
     repo: Path,
@@ -169,11 +299,127 @@ def _write_seat_holder_record(
     if ended_at:
         record["ended_at"] = ended_at
     goalflight_ledger.write_record(record)
+    reclaimed_dispatch_id = extra.get("worktree_reclaimed_dispatch_id")
+    if reclaimed_dispatch_id and (
+        extra.get("worktree_keep_ref") or extra.get("worktree_quarantine_ref")
+    ):
+        reclaimed = goalflight_ledger.read_record(str(reclaimed_dispatch_id))
+        if isinstance(reclaimed, dict) and not goalflight_ledger.record_is_unreadable(
+            reclaimed
+        ):
+            if extra.get("worktree_keep_ref"):
+                reclaimed["worktree_keep_ref"] = extra["worktree_keep_ref"]
+            if extra.get("worktree_quarantine_ref"):
+                reclaimed["worktree_quarantine_ref"] = extra[
+                    "worktree_quarantine_ref"
+                ]
+            goalflight_ledger.write_record(reclaimed)
     if not live:
         if lease._lock_file is not None:
             _mark_test_seat_lock_identity_dead(lease._lock_file)
         else:
             _rewrite_test_seat_lock_identity_dead(repo, lease.path.name)
+
+
+def test_resume_child_inherits_parent_recovery_refs_for_its_own_row(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    parent_id = "inherit-recovery-parent"
+    head = _git(repo, "rev-parse", "HEAD")
+    keep_ref = f"refs/keep/seat-retire/{parent_id}-saved"
+    quarantine_ref = f"refs/heads/goalflight/quarantine/s-1-{parent_id}-saved"
+    tree = _git(repo, "rev-parse", f"{head}^{{tree}}")
+    quarantine_commit = _git(
+        repo, "commit-tree", tree, "-p", head, "-m", "saved dirty state"
+    )
+    _git(repo, "update-ref", keep_ref, head)
+    _git(repo, "update-ref", quarantine_ref, quarantine_commit)
+    goalflight_ledger.write_record(
+        {
+            "schema": goalflight_ledger.SCHEMA,
+            "dispatch_id": parent_id,
+            "agent": "codex",
+            "engine": "codex",
+            "state": "blocked",
+            "terminal_state": "blocked",
+            "project_root": str(repo),
+            "worktree_branch": f"worktree/{parent_id}",
+            "worktree_head": head,
+            "worktree_keep_ref": keep_ref,
+            "worktree_quarantine_ref": quarantine_ref,
+        }
+    )
+    child_id = "inherit-recovery-child"
+    child = goalflight_dispatch._build_launch_parser().parse_args(
+        [
+            "--agent",
+            "codex",
+            "--dispatch-id",
+            child_id,
+            "--parent-dispatch-id",
+            parent_id,
+            "--prompt",
+            "resume child",
+        ]
+    )
+    child.project_root = str(repo)
+
+    goalflight_dispatch._inherit_resume_recovery_refs(child)
+
+    goalflight_dispatch._record_ledger(
+        child,
+        project_root=repo,
+        prompt_path=None,
+        status_json=tmp_path / f"{child_id}.status.json",
+        tail=tmp_path / f"{child_id}.tail",
+        lease_id=None,
+        worker_pid=None,
+        state="waiting_capacity",
+    )
+
+    assert child._worktree_keep_ref == keep_ref
+    assert child._worktree_quarantine_ref == quarantine_ref
+    child_record = goalflight_ledger.read_record(child_id)
+    assert child_record is not None
+    assert child_record["worktree_keep_ref"] == keep_ref
+    assert child_record["worktree_quarantine_ref"] == quarantine_ref
+
+
+def test_reclaim_records_recovery_refs_on_the_reclaimed_dispatch_row(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    parent_id = "reclaim-ref-owner"
+    parent = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
+    seat = parent.path
+    (seat / "untracked.txt").write_text("preserve me\n", encoding="utf-8")
+    parent.release()
+    _write_seat_holder_record(parent_id, repo, parent, state="blocked")
+
+    reclaimer = goalflight_worktree_pool.acquire_worktree_seat(
+        repo,
+        "reclaim-ref-writer",
+        occupy_path=seat,
+        expected_prior_dispatch_id=parent_id,
+    )
+    assert reclaimer.keep_ref and reclaimer.quarantine_branch
+    args = SimpleNamespace(
+        dispatch_id="reclaim-ref-writer",
+        from_queue=False,
+        parent_dispatch_id=None,
+    )
+    try:
+        goalflight_dispatch._record_dispatch_worktree(args, reclaimer)
+        reclaimed = goalflight_ledger.read_record(parent_id)
+        assert reclaimed is not None
+        assert reclaimed["worktree_keep_ref"] == reclaimer.keep_ref
+        assert reclaimed["worktree_quarantine_ref"] == reclaimer.quarantine_branch
+        assert goalflight_dispatch._resume_recovery_refs_for_parent(
+            repo, parent_id
+        ) == [reclaimer.keep_ref, f"refs/heads/{reclaimer.quarantine_branch}"]
+    finally:
+        reclaimer.release()
 
 
 def _write_terminal_unknown_status(
@@ -345,9 +591,14 @@ def test_journal_terminal_unknown_identity_retains_without_census(
     with pytest.raises(goalflight_worktree_pool.WorktreeSeatUnavailable) as caught:
         goalflight_worktree_pool.acquire_worktree_seat(repo, "journal-reclaimer")
     assert any(
-        name == seat.name and reason == "identity_unknown"
+        name == seat.name and reason.startswith("identity_unknown[")
         for name, reason in caught.value.skipped_slots
     )
+    skip_reason = next(
+        reason for name, reason in caught.value.skipped_slots if name == seat.name
+    )
+    assert "src=journal lock=False journal=TERMINAL" in skip_reason
+    assert "worker=probe_unknown dead=False rec=False flock=free" in skip_reason
     assert census_calls == []
     assert _git(seat, "rev-parse", "--abbrev-ref", "HEAD") == f"worktree/{dispatch_id}"
 
@@ -610,7 +861,7 @@ def test_journal_terminal_reused_pid_with_different_start_token_retains_seat(
     with pytest.raises(goalflight_worktree_pool.WorktreeSeatUnavailable) as caught:
         goalflight_worktree_pool.acquire_worktree_seat(repo, "journal-reclaimer")
     assert any(
-        name == seat.name and reason == "identity_unknown"
+        name == seat.name and reason.startswith("identity_unknown[")
         for name, reason in caught.value.skipped_slots
     )
     assert _git(seat, "rev-parse", "--abbrev-ref", "HEAD") == f"worktree/{dispatch_id}"
@@ -783,6 +1034,92 @@ def test_proven_dead_wrapper_worker_requires_cwd_census(
     assert census_calls == [True]
 
 
+def test_allocator_reset_refuses_proven_dead_nonterminal_holder(
+    tmp_path: Path,
+    isolated_pool_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "1")
+    monkeypatch.setenv("GOALFLIGHT_CAPACITY_CONF", os.devnull)
+    repo = _make_repo(tmp_path)
+    dispatch_id = "dead-nonterminal-reset-holder"
+    holder = goalflight_worktree_pool.acquire_worktree_seat(repo, dispatch_id)
+    seat = holder.path
+    _write_seat_holder_record(dispatch_id, repo, holder, state="running")
+    marker = seat / "preserve-crashed-worker.txt"
+    marker.write_text("keep this checkout\n", encoding="utf-8")
+    holder.release()
+    monkeypatch.setattr(
+        goalflight_worktree_pool.goalflight_compat,
+        "process_identity_matches",
+        lambda _pid, _token: False,
+    )
+    census_calls = []
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "_process_cwd_snapshot",
+        lambda **_kwargs: census_calls.append(True) or [],
+    )
+
+    with pytest.raises(goalflight_worktree_pool.WorktreeSeatUnavailable) as retained:
+        goalflight_worktree_pool.acquire_worktree_seat(
+            repo,
+            "reset-after-dead-nonterminal",
+            occupy_path=seat,
+            reset=True,
+        )
+
+    assert retained.value.reason == "state_not_terminal"
+    assert census_calls == []
+    assert marker.read_text(encoding="utf-8") == "keep this checkout\n"
+    assert _git(seat, "rev-parse", "--abbrev-ref", "HEAD") == (
+        f"worktree/{dispatch_id}"
+    )
+
+
+@pytest.mark.parametrize(
+    "failed_evidence",
+    [
+        {"lock_identity_live": True},
+        {"lock_identity_live": None},
+        {"lock_dispatch_id": "other-dispatch"},
+        {"journal_dispatch_id": None},
+        {"journal_state": "RUNNING"},
+        {"journal_state": "unreadable"},
+        {"worker_identity_live": True},
+        {"worker_identity_live": None},
+        {"lock_label": "other-controller"},
+    ],
+)
+def test_proven_dead_owner_requires_each_evidence_conjunct(
+    failed_evidence: dict,
+) -> None:
+    evidence = {
+        "dispatch_id": "dead-owner",
+        "lock_dispatch_id": "dead-owner",
+        "journal_dispatch_id": "dead-owner",
+        "lock_identity_live": False,
+        "journal_state": goalflight_worktree_pool.goalflight_journal.ATTEMPT_TERMINAL,
+        "worker_identity_live": False,
+        "lock_label": None,
+        "journal_label": "controller",
+    }
+    evidence.update(failed_evidence)
+
+    assert not goalflight_worktree_pool.proven_dead_owner(**evidence)
+
+
+def test_proven_dead_owner_accepts_null_lock_label() -> None:
+    assert goalflight_worktree_pool.proven_dead_owner(
+        dispatch_id="dead-owner",
+        lock_dispatch_id="dead-owner",
+        journal_dispatch_id="dead-owner",
+        lock_identity_live=False,
+        journal_state=goalflight_worktree_pool.goalflight_journal.ATTEMPT_ABANDONED,
+        worker_identity_live=False,
+        lock_label=None,
+        journal_label="controller",
+    )
 def test_proven_dead_native_holder_with_occupied_cwd_is_retained(
     tmp_path: Path,
     isolated_pool_state: Path,
@@ -945,7 +1282,7 @@ def test_dead_legacy_holder_is_retained_when_cwd_census_is_unknown(
             stderr="",
         )
 
-    original_run = subprocess.run
+    original_run = goalflight_worktree_pool.goalflight_subprocess.run_with_deadline
 
     def run_with_lsof(args, **kwargs):
         if args and args[0] == "lsof":
@@ -953,16 +1290,19 @@ def test_dead_legacy_holder_is_retained_when_cwd_census_is_unknown(
         return original_run(args, **kwargs)
 
     monkeypatch.setattr(
-        goalflight_worktree_pool.subprocess,
-        "run",
+        goalflight_worktree_pool.goalflight_subprocess,
+        "run_with_deadline",
         run_with_lsof,
     )
     with pytest.raises(goalflight_worktree_pool.WorktreeSeatUnavailable):
         goalflight_worktree_pool.acquire_worktree_seat(
             repo, f"legacy-census-{failure}-reclaimer"
         )
-    assert census_calls == [True]
-    assert lsof_commands == [["lsof", "-nP", "-d", "cwd", "-Fpfn"]]
+    assert census_calls == [True, True]
+    assert lsof_commands == [
+        ["lsof", "-nP", "-d", "cwd", "-Fpfn"],
+        ["lsof", "-nP", "-d", "cwd", "-Fpfn"],
+    ]
     assert _git(seat, "rev-parse", "--abbrev-ref", "HEAD") == (
         f"worktree/{dispatch_id}"
     )
@@ -1078,6 +1418,446 @@ def test_journal_starting_or_running_holder_stays_held_even_with_dead_pid(
         goalflight_worktree_pool.acquire_worktree_seat(repo, "journal-reclaimer")
 
 
+def test_preboot_running_journal_attempt_is_terminalized_and_seat_reused(
+    tmp_path: Path,
+    isolated_pool_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_id = "journal-boot-orphan"
+    repo, seat, _metadata = _make_journal_only_seat(
+        tmp_path,
+        dispatch_id,
+        journal_state=goalflight_journal.ATTEMPT_RUNNING,
+        lock_pid=2147483647,
+        lock_start_token="dead-test-generation",
+        dirty=True,
+    )
+    authority = goalflight_journal.Journal(repo)
+    assert authority.prepare_attempt(
+        dispatch_id,
+        owner_controller_label="test-controller",
+        owner_session_nonce="test-session",
+    ).committed
+    branch = _git(seat, "rev-parse", "--abbrev-ref", "HEAD")
+    head = _git(seat, "rev-parse", "HEAD")
+    attempt = authority.attempt_for_dispatch(dispatch_id)
+    assert attempt is not None
+    recorded = authority.update_attempt_resume_metadata(
+        dispatch_id,
+        {
+            "agent": "grok",
+            "engine": "grok",
+            "account": "account-a",
+            "effective_account": "account-a",
+            "engine_session_id": "boot-recovery-session",
+            "worker_cwd": str(seat),
+            "worktree_path": str(seat),
+            "worktree_branch": branch,
+            "worktree_head": head,
+            "worktree_base": head,
+        },
+    )
+    assert recorded.committed and recorded.value is True
+    monkeypatch.setattr(
+        goalflight_compat,
+        "_current_boot_time",
+        lambda: time.time() + 120,
+    )
+    monkeypatch.setattr(
+        goalflight_compat, "process_identity_matches", lambda _pid, _token: False
+    )
+
+    assert goalflight_worktree_pool.terminalize_boot_orphaned_holder(
+        repo, dispatch_id
+    ) == [dispatch_id]
+    holder, live = goalflight_worktree_pool._holder_record(
+        dispatch_id,
+        project_root=repo,
+        lock_metadata=_metadata,
+        allow_missing_worker_identity=True,
+    )
+    assert live is False, (holder, live)
+
+    lease = goalflight_worktree_pool.acquire_worktree_seat(
+        repo, "journal-boot-reclaimer"
+    )
+    assert goalflight_ledger.read_record(dispatch_id) is None
+
+    args = SimpleNamespace(
+        dispatch_id="journal-boot-reclaimer",
+        project_root=str(repo),
+        from_queue=False,
+        parent_dispatch_id=None,
+        _worktree_seat=None,
+    )
+    goalflight_dispatch._record_dispatch_worktree(args, lease)
+
+    row = authority.read_all(
+        "SELECT lifecycle_state, terminal_state FROM dispatch_attempts WHERE dispatch_id = ?",
+        (dispatch_id,),
+    )[0]
+    assert row["lifecycle_state"] == goalflight_journal.ATTEMPT_TERMINAL
+    assert row["terminal_state"] == "boot_orphaned"
+    assert lease.path == seat
+    assert lease.reclaimed_dispatch_id == dispatch_id
+    assert lease.keep_ref
+    assert lease.quarantine_branch
+    worker = json.loads(
+        authority.read_all(
+            "SELECT worker_instance_json FROM dispatch_attempts WHERE dispatch_id = ?",
+            (dispatch_id,),
+        )[0]["worker_instance_json"]
+    )
+    metadata = worker["resume_metadata"]
+    assert metadata["worktree_keep_ref"] == lease.keep_ref
+    assert metadata["worktree_quarantine_ref"] == lease.quarantine_branch
+    reclaimed = goalflight_ledger.read_record(dispatch_id)
+    assert reclaimed is not None
+    assert reclaimed["worktree_keep_ref"] == lease.keep_ref
+    assert reclaimed["worktree_quarantine_ref"] == lease.quarantine_branch
+    refs = goalflight_dispatch._resume_recovery_refs_for_parent(repo, dispatch_id)
+    assert lease.keep_ref in refs
+    normalized_quarantine = f"refs/heads/{lease.quarantine_branch}"
+    assert normalized_quarantine in refs
+    journal_record = goalflight_dispatch._resume_record_from_journal_attempt(
+        repo, dispatch_id
+    )
+    assert journal_record is not None
+    assert goalflight_dispatch._resume_worktree_branch_spec(
+        repo, dispatch_id, journal_record, recovery_refs=refs
+    ) == (branch, head, lease.keep_ref, normalized_quarantine)
+    assert _git(seat, "show", f"{normalized_quarantine}:journal-holder-untracked.txt") == (
+        "preserve through quarantine"
+    )
+    lease.release()
+
+
+@pytest.mark.parametrize("ledger_state", ("absent", "unreadable"))
+def test_reclaim_without_recoverable_ledger_row_still_refuses(
+    tmp_path: Path, isolated_pool_state: Path, ledger_state: str
+) -> None:
+    repo = _make_repo(tmp_path)
+    parent_id = "reclaim-no-record-parent"
+    parent = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
+    seat = parent.path
+    (seat / "untracked.txt").write_text("preserve me\n", encoding="utf-8")
+    parent.release()
+    _write_seat_holder_record(parent_id, repo, parent, state="blocked")
+
+    reclaimer = goalflight_worktree_pool.acquire_worktree_seat(
+        repo,
+        "reclaim-no-record-writer",
+        occupy_path=seat,
+        expected_prior_dispatch_id=parent_id,
+    )
+    ledger_path = goalflight_ledger.record_path(parent_id, create=False)
+    if ledger_state == "absent":
+        ledger_path.unlink()
+    else:
+        ledger_path.write_text("{unreadable\n", encoding="utf-8")
+    args = SimpleNamespace(
+        dispatch_id="reclaim-no-record-writer",
+        project_root=str(repo),
+        from_queue=False,
+        parent_dispatch_id=None,
+        _worktree_seat=None,
+    )
+
+    try:
+        with pytest.raises(
+            goalflight_worktree_pool.WorktreeSeatError,
+            match="its ledger row is unavailable",
+        ):
+            goalflight_dispatch._record_dispatch_worktree(args, reclaimer)
+        assert reclaimer.keep_ref
+        assert reclaimer.quarantine_branch
+        if ledger_state == "absent":
+            assert not goalflight_journal.resolve_journal_path(repo).exists()
+            assert goalflight_ledger.read_record(parent_id) is None
+        else:
+            assert goalflight_ledger.record_is_unreadable(
+                goalflight_ledger.read_record(parent_id)
+            )
+    finally:
+        reclaimer.release()
+
+
+def test_pid_only_preboot_attempt_terminalizes_when_pid_is_absent(
+    tmp_path: Path,
+    isolated_pool_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_id = "pid-only-preboot-attempt"
+    repo, _seat, _metadata = _make_journal_only_seat(
+        tmp_path,
+        dispatch_id,
+        journal_state=goalflight_journal.ATTEMPT_RUNNING,
+        lock_pid=2147483647,
+        lock_start_token=None,
+    )
+    journal_path = goalflight_journal.resolve_journal_path(repo)
+    with sqlite3.connect(journal_path) as connection:
+        row = connection.execute(
+            "SELECT worker_instance_json FROM dispatch_attempts WHERE dispatch_id = ?",
+            (dispatch_id,),
+        ).fetchone()
+        worker = json.loads(row[0])
+        worker.pop("machine_id", None)
+        connection.execute(
+            "UPDATE dispatch_attempts SET worker_instance_json = ? WHERE dispatch_id = ?",
+            (json.dumps(worker), dispatch_id),
+        )
+    monkeypatch.setattr(
+        goalflight_compat, "_current_boot_time", lambda: time.time() + 120
+    )
+    monkeypatch.setattr(
+        goalflight_journal.os,
+        "kill",
+        lambda _pid, _sig: (_ for _ in ()).throw(ProcessLookupError()),
+    )
+
+    terminalized = goalflight_worktree_pool.terminalize_boot_orphaned_holder(
+        repo, dispatch_id
+    )
+
+    assert terminalized == [dispatch_id]
+    row = goalflight_journal.Journal.open_reader(repo).read_all(
+        "SELECT lifecycle_state, terminal_state FROM dispatch_attempts WHERE dispatch_id = ?",
+        (dispatch_id,),
+    )[0]
+    assert row["lifecycle_state"] == goalflight_journal.ATTEMPT_TERMINAL
+    assert row["terminal_state"] == "boot_orphaned"
+
+
+def test_resume_lineage_uses_journal_terminal_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    authority = goalflight_journal.open_or_create_journal(repo)
+
+    def terminal_attempt(dispatch_id: str, *, parent_dispatch_id: str | None = None) -> None:
+        prepared = authority.prepare_attempt(
+            dispatch_id, engine="codex", effective_account="account-a"
+        )
+        assert prepared.committed and prepared.value is not None
+        started = authority.start_attempt(
+            prepared.value.attempt_id, prepared.value.launch_token
+        )
+        assert started.committed and started.value is not None
+        assert authority.mark_attempt_running(
+            started.value.attempt_id,
+            started.value.launch_token,
+            launch_epoch=started.value.launch_epoch,
+            worker_instance={
+                "pid": 2147483647,
+                "start_token": "dead-test-generation",
+            },
+        ).committed
+        assert authority.update_attempt_resume_metadata(
+            dispatch_id,
+            {
+                "agent": "codex",
+                "engine": "codex",
+                "effective_account": "account-a",
+                "parent_dispatch_id": parent_dispatch_id,
+                "worktree_branch": f"worktree/{dispatch_id}",
+            },
+        ).committed
+        assert authority.commit_terminal(
+            started.value.attempt_id, terminal_state="complete"
+        ).committed
+
+    terminal_attempt("terminal-root")
+    terminal_attempt("terminal-resume", parent_dispatch_id="terminal-root")
+
+    assert goalflight_dispatch._resume_lineage_dispatch_ids(
+        "terminal-resume", project_root=repo
+    ) == ["terminal-resume", "terminal-root"]
+
+
+def test_boot_orphan_requires_same_host_and_determinate_worker_probe(
+    tmp_path: Path,
+    isolated_pool_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_id = "boot-orphan-host-probe"
+    repo, _seat, _metadata = _make_journal_only_seat(
+        tmp_path,
+        dispatch_id,
+        journal_state=goalflight_journal.ATTEMPT_RUNNING,
+        lock_pid=2147483647,
+        lock_start_token="dead-test-generation",
+    )
+    monkeypatch.setattr(
+        goalflight_compat, "_current_boot_time", lambda: time.time() + 120
+    )
+    monkeypatch.setattr(
+        goalflight_compat, "process_identity_matches", lambda _pid, _token: False
+    )
+    actual_machine = goalflight_capacity.machine_id()
+    monkeypatch.setattr(
+        goalflight_capacity, "machine_id", lambda: f"different:{actual_machine}"
+    )
+    assert goalflight_worktree_pool.terminalize_boot_orphaned_holder(
+        repo, dispatch_id
+    ) == []
+    row = goalflight_journal.Journal.open_reader(repo).read_all(
+        "SELECT lifecycle_state FROM dispatch_attempts WHERE dispatch_id = ?",
+        (dispatch_id,),
+    )[0]
+    assert row["lifecycle_state"] == goalflight_journal.ATTEMPT_RUNNING
+
+    monkeypatch.setattr(goalflight_capacity, "machine_id", lambda: actual_machine)
+    monkeypatch.setattr(
+        goalflight_compat, "process_identity_matches", lambda _pid, _token: True
+    )
+    assert goalflight_worktree_pool.terminalize_boot_orphaned_holder(
+        repo, dispatch_id
+    ) == []
+    row = goalflight_journal.Journal.open_reader(repo).read_all(
+        "SELECT lifecycle_state FROM dispatch_attempts WHERE dispatch_id = ?",
+        (dispatch_id,),
+    )[0]
+    assert row["lifecycle_state"] == goalflight_journal.ATTEMPT_RUNNING
+
+    monkeypatch.setattr(
+        goalflight_compat, "process_identity_matches", lambda _pid, _token: None
+    )
+    assert goalflight_worktree_pool.terminalize_boot_orphaned_holder(
+        repo, dispatch_id
+    ) == []
+    row = goalflight_journal.Journal.open_reader(repo).read_all(
+        "SELECT lifecycle_state FROM dispatch_attempts WHERE dispatch_id = ?",
+        (dispatch_id,),
+    )[0]
+    assert row["lifecycle_state"] == goalflight_journal.ATTEMPT_RUNNING
+
+
+def test_null_worker_instance_is_indeterminate_for_boot_orphan(
+    tmp_path: Path,
+    isolated_pool_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_id = "boot-orphan-null-worker"
+    repo, _seat, _metadata = _make_journal_only_seat(
+        tmp_path,
+        dispatch_id,
+        journal_state=goalflight_journal.ATTEMPT_RUNNING,
+        lock_pid=2147483647,
+        lock_start_token="dead-test-generation",
+    )
+    path = goalflight_journal.resolve_journal_path(repo)
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "UPDATE dispatch_attempts SET worker_instance_json = NULL WHERE dispatch_id = ?",
+            (dispatch_id,),
+        )
+    monkeypatch.setattr(
+        goalflight_compat, "_current_boot_time", lambda: time.time() + 120
+    )
+    monkeypatch.setattr(
+        goalflight_compat, "process_identity_matches", lambda _pid, _token: False
+    )
+
+    assert goalflight_worktree_pool.terminalize_boot_orphaned_holder(
+        repo, dispatch_id
+    ) == []
+    row = goalflight_journal.Journal.open_reader(repo).read_all(
+        "SELECT lifecycle_state, terminal_state FROM dispatch_attempts WHERE dispatch_id = ?",
+        (dispatch_id,),
+    )[0]
+    assert row["lifecycle_state"] == goalflight_journal.ATTEMPT_RUNNING
+    assert row["terminal_state"] is None
+
+
+def test_holder_diagnostic_does_not_terminalize_preboot_attempt(
+    tmp_path: Path,
+    isolated_pool_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dispatch_id = "diagnostic-preboot-running"
+    repo, _seat, _metadata = _make_journal_only_seat(
+        tmp_path,
+        dispatch_id,
+        journal_state=goalflight_journal.ATTEMPT_RUNNING,
+        lock_pid=2147483647,
+        lock_start_token="dead-test-generation",
+    )
+    monkeypatch.setattr(
+        goalflight_compat, "_current_boot_time", lambda: time.time() + 120
+    )
+    monkeypatch.setattr(
+        goalflight_compat, "process_identity_matches", lambda _pid, _token: False
+    )
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "_process_cwd_snapshot", lambda **_kwargs: []
+    )
+    authority = goalflight_journal.Journal.open_reader(repo)
+    before = authority.read_all(
+        "SELECT lifecycle_state, terminal_state, terminal_transition_id, "
+        "terminal_outcome_json FROM dispatch_attempts WHERE dispatch_id = ?",
+        (dispatch_id,),
+    )
+
+    assert goalflight_worktree_holder_diagnostic.diagnose(repo) == 0
+
+    after = authority.read_all(
+        "SELECT lifecycle_state, terminal_state, terminal_transition_id, "
+        "terminal_outcome_json FROM dispatch_attempts WHERE dispatch_id = ?",
+        (dispatch_id,),
+    )
+    assert after == before
+    assert json.loads(capsys.readouterr().out.splitlines()[0])["journal_state"] == (
+        goalflight_journal.ATTEMPT_RUNNING
+    )
+
+
+def test_boot_orphan_unknown_probe_is_reported_as_retained(
+    tmp_path: Path,
+    isolated_pool_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_id = "boot-orphan-unknown-probe"
+    repo, seat, lock_metadata = _make_journal_only_seat(
+        tmp_path,
+        dispatch_id,
+        journal_state=goalflight_journal.ATTEMPT_RUNNING,
+        lock_pid=2147483647,
+        lock_start_token="dead-test-generation",
+    )
+    monkeypatch.setattr(
+        goalflight_compat, "_current_boot_time", lambda: time.time() + 120
+    )
+    monkeypatch.setattr(
+        goalflight_compat, "process_identity_matches", lambda _pid, _token: False
+    )
+    assert goalflight_worktree_pool.terminalize_boot_orphaned_holder(
+        repo, dispatch_id
+    ) == [dispatch_id]
+    monkeypatch.setattr(
+        goalflight_compat, "process_identity_matches", lambda _pid, _token: None
+    )
+
+    record, live = goalflight_worktree_pool._holder_record(
+        dispatch_id,
+        project_root=repo,
+        lock_metadata=lock_metadata,
+        allow_missing_worker_identity=True,
+    )
+    reason = goalflight_worktree_pool._holder_validation_reason(
+        seat,
+        record,
+        live,
+        process_cwd_census=lambda: [],
+        allow_missing_worker_identity=True,
+    )
+
+    assert live is None
+    assert reason == "boot_orphaned_identity_probe_unknown"
+
+
 def test_journal_worker_dead_terminal_with_live_pid_stays_held(
     tmp_path: Path, isolated_pool_state: Path
 ) -> None:
@@ -1159,7 +1939,7 @@ def test_journal_terminal_dirty_seat_is_retained_without_quarantine(
     with pytest.raises(goalflight_worktree_pool.WorktreeSeatUnavailable) as caught:
         goalflight_worktree_pool.acquire_worktree_seat(repo, "journal-reclaimer")
     assert any(
-        name == seat.name and reason == "identity_unknown"
+        name == seat.name and reason.startswith("identity_unknown[")
         for name, reason in caught.value.skipped_slots
     )
     assert (seat / "journal-holder-untracked.txt").read_text(encoding="utf-8") == (
@@ -1341,6 +2121,9 @@ def _env(tmp: Path, *, seats: int) -> dict[str, str]:
     env["GOALFLIGHT_CAPACITY_WAIT_S"] = "0"
     env["GOALFLIGHT_WORKTREE_SEATS"] = str(seats)
     env["GOALFLIGHT_DISABLE_NUDGES"] = "1"
+    # The Studio runner may export its own config; keep temporary dispatches
+    # on their isolated spool instead of the shared remote-CI spool.
+    env.pop("GOALFLIGHT_REMOTE_CI_CONFIG", None)
     env.pop("GOALFLIGHT_STEER_FILE", None)
     env.pop("GOALFLIGHT_WORKTREE_LOCK_FD", None)
     env.pop("GOALFLIGHT_OCCUPANCY_LOCK_FD", None)
@@ -1682,8 +2465,8 @@ def _assert_pinned_resume_refusal(
     holder_id: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A pinned seat waits through the positive budget before refusing.
-    args.capacity_wait_s = 0.05
+    # Keep the budget above one poll so a full-budget sleep cannot look like polling.
+    args.capacity_wait_s = 0.12
     lock_path = goalflight_worktree_pool._candidate_lock_path(
         repo, seat, managed_root=seat.parent
     )
@@ -1695,15 +2478,16 @@ def _assert_pinned_resume_refusal(
     flock_operations = _record_flock_operations(monkeypatch)
     with pytest.raises(goalflight_dispatch.DispatchUsageError) as exc_info:
         goalflight_dispatch._admit_dispatch_worktree(args)
-    assert len(bind_probes) == 2
+    assert len(bind_probes) > 2
     _assert_nonblocking_flock_operations(flock_operations)
     message = str(exc_info.value)
     assert f"worktree seat {seat.name}; wait for a seat: holder={holder_id}" in message
     assert "flock_liveness=held" in message
     assert message.count(holder_id) == 1
-    assert len(clock.requested_sleeps) == 1
+    assert len(clock.requested_sleeps) > 1
+    assert max(clock.requested_sleeps) < args.capacity_wait_s
     assert sum(clock.requested_sleeps) == pytest.approx(args.capacity_wait_s)
-    assert sum(clock.requested_sleeps) <= args.capacity_wait_s
+    assert sum(clock.requested_sleeps) <= args.capacity_wait_s + 1e-9
     assert clock.elapsed == pytest.approx(args.capacity_wait_s)
     assert args.cwd == str(seat)
     assert _git(seat, "rev-parse", "--abbrev-ref", "HEAD") == branch_before
@@ -2748,7 +3532,11 @@ def test_recycled_dispatch_resume_uses_cwd_census(
     holder_fields = {
         "worktree_reclaimed_dispatch_id": "resume-parent",
         "worktree_keep_ref": reclaimer.keep_ref,
-        "worktree_quarantine_ref": f"refs/heads/{reclaimer.quarantine_branch}",
+        "worktree_quarantine_ref": (
+            f"refs/heads/{reclaimer.quarantine_branch}"
+            if reclaimer.quarantine_branch
+            else None
+        ),
     }
     if lock_holder is not None:
         holder_fields["lock_holder"] = lock_holder
@@ -2769,6 +3557,9 @@ def test_recycled_dispatch_resume_uses_cwd_census(
             "getpgid",
             lambda _pid: os.getpgrp(),
         )
+        monkeypatch.setattr(
+            goalflight_worktree_pool, "_cwd_pid_liveness", lambda _pid: True
+        )
 
     args = SimpleNamespace(
         worktree="HEAD",
@@ -2785,7 +3576,14 @@ def test_recycled_dispatch_resume_uses_cwd_census(
         head_before = _git(seat, "rev-parse", "HEAD")
         with pytest.raises(goalflight_worktree_pool.WorktreeSeatReclaimed) as exc_info:
             goalflight_dispatch._bind_dispatch_worktree(args)
-        assert getattr(exc_info.value.__cause__, "reason", None) == "worker_cwd_live"
+        relocation_error = exc_info.value.__cause__
+        assert isinstance(
+            relocation_error, goalflight_worktree_pool.WorktreeSeatUnavailable
+        )
+        assert any(
+            seat_name == seat.name and "worker_cwd_live" in reason
+            for seat_name, reason in relocation_error.skipped_slots
+        )
         assert _git(seat, "rev-parse", "--abbrev-ref", "HEAD") == branch_before
         assert _git(seat, "rev-parse", "HEAD") == head_before
     else:
@@ -2797,12 +3595,12 @@ def test_recycled_dispatch_resume_uses_cwd_census(
             )
         finally:
             resumed.release()
-    assert census_calls == [True]
+    assert census_calls
 
 
 @pytest.mark.parametrize("shape", ["bash", "acp"])
 def test_read_only_bind_uses_shared_checkout_for_bash_and_acp(
-    tmp_path: Path, shape: str
+    tmp_path: Path, shape: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _make_repo(tmp_path)
     (repo / "review-base.txt").write_text("review base\n", encoding="utf-8")
@@ -2814,6 +3612,15 @@ def test_read_only_bind_uses_shared_checkout_for_bash_and_acp(
     )
     seat = writer.path
     finish_seat_holder(writer)
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "_process_cwd_snapshot", lambda **_kwargs: None
+    )
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "_native_process_cwd_snapshot", lambda **_kwargs: None
+    )
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "_seat_cwd_snapshot", lambda _path: None
+    )
     args = SimpleNamespace(
         agent="codex-acp" if shape == "acp" else "grok-code",
         shape=shape,
@@ -2839,8 +3646,1298 @@ def test_read_only_bind_uses_shared_checkout_for_bash_and_acp(
         assert Path(args.cwd).resolve() != seat.resolve()
         assert Path(args.cwd).parent.name == goalflight_worktree_pool.READ_ONLY_WORKTREE_DIR
         assert (repo / "worktrees" / goalflight_worktree_pool.READ_ONLY_WORKTREE_DIR).exists()
+        assert "locked initializing" not in _git(repo, "worktree", "list", "--porcelain")
     finally:
         goalflight_dispatch._release_read_only_worktree_hold(args)
+
+
+def test_read_only_launch_quarantines_stale_initializing_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Model a definite no-holder result without depending on a live process scan.
+    monkeypatch.setattr(goalflight_worktree_pool, "_process_cwd_snapshot", lambda **_kwargs: None)
+    monkeypatch.setattr(goalflight_worktree_pool, "_seat_cwd_snapshot", lambda _path: None)
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "_native_process_cwd_snapshot", lambda **_kwargs: []
+    )
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "_native_process_holds_lock_inode",
+        lambda _identity, **_kwargs: False,
+    )
+    repo = _make_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    checkout, admin_dir, lock_path = _interrupt_read_only_worktree_add(repo, base)
+
+    assert (admin_dir / "index.lock").is_file()
+    assert not lock_path.exists()
+    assert goalflight_worktree_pool._read_only_worktree_initializing_lock(
+        repo, checkout, deadline=time.monotonic() + 5
+    ) is True
+
+    repaired, selected, hold = goalflight_worktree_pool.bind_read_only_worktree(
+        repo, "retry-interrupted-read-only-add", base=base
+    )
+
+    assert repaired == checkout
+    assert selected == base
+    assert hold is None
+    assert _git(repaired, "rev-parse", "HEAD") == base
+    assert not (Path(_git(repaired, "rev-parse", "--absolute-git-dir")) / "index.lock").exists()
+    assert goalflight_worktree_pool._read_only_worktree_initializing_lock(
+        repo, repaired, deadline=time.monotonic() + 5
+    ) is False
+
+    quarantine = repo / "worktrees" / ".goalflight-readonly-quarantine"
+    quarantined = list(quarantine.iterdir())
+    assert len(quarantined) == 1
+    assert quarantined[0].name.startswith(f"{base[:16]}-")
+    assert (quarantined[0] / ".git").is_file()
+    assert (admin_dir / "index.lock").exists() is False
+
+    repaired_lock_path = goalflight_worktree_pool.worktree_path_lock_path(repaired)
+    lock = goalflight_worktree_pool._try_acquire_worktree_path_lock(
+        repaired, "retry-after-read-only-repair", shared=True
+    )
+    try:
+        assert repaired_lock_path.is_file()
+        registered = goalflight_worktree_pool._registered_lock_identity(
+            repaired_lock_path,
+            registry_root=goalflight_worktree_pool._git_common_dir(repo),
+        )
+        assert goalflight_worktree_pool._lock_fd_matches_identity(
+            lock.fileno(), registered
+        )
+    finally:
+        lock.release()
+
+
+def test_read_only_launch_quarantines_hollow_unregistered_checkout_before_git_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    root = goalflight_worktree_pool.read_only_worktree_root(repo)
+    root.mkdir(parents=True)
+    path = root / base[:16]
+    (path / "data").mkdir(parents=True)
+    (path / "data" / "payload.bin").write_bytes(b"partial")
+    (path / "validation-data").mkdir()
+    _write_terminal_read_only_path_record(repo, path)
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "_read_only_repair_cwd_snapshot", lambda **_kwargs: []
+    )
+    import goalflight_seat_dedupe
+
+    monkeypatch.setattr(
+        goalflight_seat_dedupe, "_seat_has_open_handles", lambda *_args, **_kwargs: False
+    )
+    real_git = goalflight_worktree_pool._git
+    hollow_cwds: list[tuple[str, ...]] = []
+
+    def track_hollow_cwd(cwd: Path, *args: str, **kwargs):
+        if Path(cwd).resolve() == path.resolve() and not (path / ".git").exists():
+            hollow_cwds.append(args)
+        return real_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(goalflight_worktree_pool, "_git", track_hollow_cwd)
+
+    rebuilt, selected = goalflight_worktree_pool.shared_read_only_worktree(
+        repo, base=base, reap=False
+    )
+
+    assert rebuilt == path
+    assert selected == base
+    assert hollow_cwds == []
+    quarantine = root.parent / ".goalflight-readonly-quarantine"
+    quarantined = list(quarantine.iterdir())
+    assert len(quarantined) == 1
+    assert quarantined[0].name.startswith(f"{base[:16]}-")
+    assert (quarantined[0] / "data" / "payload.bin").read_bytes() == b"partial"
+    assert (quarantined[0] / "validation-data").is_dir()
+    assert (path / ".git").is_file()
+    assert _git(path, "status", "--porcelain") == ""
+
+
+def test_read_only_launch_quarantines_prunable_checkout_and_rebuilds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    checkout, admin_dir, _lock_path = _interrupt_read_only_worktree_add(repo, base)
+    (admin_dir / "locked").unlink()
+    (admin_dir / "index.lock").unlink()
+    (checkout / ".git").unlink()
+    listing = _git(repo, "worktree", "list", "--porcelain")
+    assert "prunable" in listing
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "_read_only_repair_cwd_snapshot", lambda **_kwargs: []
+    )
+    import goalflight_seat_dedupe
+
+    monkeypatch.setattr(
+        goalflight_seat_dedupe, "_seat_has_open_handles", lambda *_args, **_kwargs: False
+    )
+
+    rebuilt, selected = goalflight_worktree_pool.shared_read_only_worktree(
+        repo, base=base, reap=False
+    )
+
+    assert rebuilt == checkout
+    assert selected == base
+    assert (checkout / ".git").is_file()
+    assert _git(checkout, "status", "--porcelain") == ""
+    quarantine = checkout.parent.parent / ".goalflight-readonly-quarantine"
+    quarantined = list(quarantine.iterdir())
+    assert len(quarantined) == 1
+    assert not (quarantined[0] / ".git").exists()
+    assert "prunable" not in _git(repo, "worktree", "list", "--porcelain")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native cwd census uses Darwin libproc")
+def test_native_process_cwd_snapshot_reads_current_process() -> None:
+    snapshot = goalflight_worktree_pool._native_process_cwd_snapshot(
+        timeout_s=5, deadline=time.monotonic() + 5
+    )
+
+    assert snapshot is not None
+    assert any(pid == os.getpid() for pid, _cwd in snapshot)
+
+
+def test_read_only_launch_quarantines_precreated_hollow_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    target = (
+        repo / "worktrees" / goalflight_worktree_pool.READ_ONLY_WORKTREE_DIR
+        / base[:16]
+    )
+    original_mkdir = os.mkdir
+    injected = False
+
+    def create_before_allocator_mkdir(path, *args, **kwargs):
+        nonlocal injected
+        if Path(path) == target and not injected:
+            original_mkdir(path)
+            injected = True
+        return original_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(goalflight_worktree_pool.os, "mkdir", create_before_allocator_mkdir)
+    _write_terminal_read_only_path_record(repo, target)
+    verified_as_existing = []
+    real_verify = goalflight_worktree_pool._verify_existing_seat
+
+    def track_existing(project_root, path, **kwargs):
+        verified_as_existing.append(Path(path))
+        return real_verify(project_root, path, **kwargs)
+
+    monkeypatch.setattr(goalflight_worktree_pool, "_verify_existing_seat", track_existing)
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "_read_only_repair_cwd_snapshot", lambda **_kwargs: []
+    )
+    import goalflight_seat_dedupe
+
+    monkeypatch.setattr(
+        goalflight_seat_dedupe, "_seat_has_open_handles", lambda *_args, **_kwargs: False
+    )
+    original_git = goalflight_worktree_pool._git
+    add_calls = []
+    hollow_cwds = []
+
+    def track_add(project_root, *args, **kwargs):
+        if "worktree" in args and "add" in args:
+            add_calls.append(args)
+        if Path(project_root).resolve() == target.resolve() and not (target / ".git").exists():
+            hollow_cwds.append(args)
+        return original_git(project_root, *args, **kwargs)
+
+    monkeypatch.setattr(goalflight_worktree_pool, "_git", track_add)
+
+    rebuilt, selected = goalflight_worktree_pool.shared_read_only_worktree(
+        repo, base=base, reap=False
+    )
+
+    assert injected
+    assert rebuilt == target
+    assert selected == base
+    assert verified_as_existing == [target]
+    assert len(add_calls) == 1
+    assert hollow_cwds == []
+    quarantine = target.parent.parent / ".goalflight-readonly-quarantine"
+    quarantined = list(quarantine.iterdir())
+    assert len(quarantined) == 1
+    assert list(quarantined[0].iterdir()) == []
+    assert (target / ".git").is_file()
+
+
+def test_registered_lock_device_renumbering_migrates_legacy_entry(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    lock_path = goalflight_worktree_pool.read_only_allocation_lock_path(repo)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.touch()
+    current = lock_path.stat()
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    registry_path = goalflight_worktree_pool._lock_registry_path(registry_root)
+    key = goalflight_worktree_pool._lock_registry_key(lock_path)
+    registry_path.write_text(
+        json.dumps(
+            {
+                "locks": {
+                    key: {
+                        "st_dev": current.st_dev + 1,
+                        "st_ino": current.st_ino,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    identity = goalflight_worktree_pool._registered_lock_identity(
+        lock_path, registry_root=registry_root
+    )
+    record = json.loads(registry_path.read_text(encoding="utf-8"))["locks"][key]
+    assert identity is not None
+    assert identity.st_ino == current.st_ino
+    assert record["st_dev"] == current.st_dev
+    assert record["st_ino"] == current.st_ino
+    assert record["identity_token"] == identity.identity_token
+
+    fd = goalflight_worktree_pool._open_registered_lock(
+        lock_path,
+        goalflight_worktree_pool._lock_open_flags() & ~os.O_CREAT,
+        registry_root=registry_root,
+    )
+    os.close(fd)
+
+
+def test_registered_lock_migration_honours_caller_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    lock_path = goalflight_worktree_pool.read_only_allocation_lock_path(repo)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.touch()
+    current = lock_path.stat()
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    registry_path = goalflight_worktree_pool._lock_registry_path(registry_root)
+    key = goalflight_worktree_pool._lock_registry_key(lock_path)
+    registry_path.write_text(
+        json.dumps(
+            {
+                "locks": {
+                    key: {
+                        "st_dev": current.st_dev + 1,
+                        "st_ino": current.st_ino,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    deadline = time.monotonic() + 5
+    received_deadlines: list[float | None] = []
+
+    def reject_expired_wait(
+        _fd: int, *, deadline: float | None, description: str
+    ) -> None:
+        received_deadlines.append(deadline)
+        raise OSError(errno.ETIMEDOUT, f"{description} wait expired")
+
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "_flock_exclusive_until",
+        reject_expired_wait,
+    )
+    with pytest.raises(OSError) as exc_info:
+        goalflight_worktree_pool._open_registered_lock(
+            lock_path,
+            goalflight_worktree_pool._lock_open_flags() & ~os.O_CREAT,
+            registry_root=registry_root,
+            registration_deadline=deadline,
+        )
+
+    assert exc_info.value.errno == errno.ETIMEDOUT
+    assert received_deadlines == [deadline]
+
+
+def test_inherited_read_only_reservation_keeps_token_device_hint_advisory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    lock_path = goalflight_worktree_pool.read_only_allocation_lock_path(repo)
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    registry_path = goalflight_worktree_pool._lock_registry_path(registry_root)
+    key = goalflight_worktree_pool._lock_registry_key(lock_path)
+
+    with goalflight_worktree_pool._read_only_allocation_lock(repo) as held_lock:
+        payload = json.loads(registry_path.read_text(encoding="utf-8"))
+        payload["locks"][key]["st_dev"] += 1
+        registry_path.write_text(json.dumps(payload), encoding="utf-8")
+        inherited_fd = os.dup(held_lock.fileno())
+        monkeypatch.setenv(
+            goalflight_worktree_pool.READ_ONLY_ALLOCATION_LOCK_FD_ENV,
+            str(inherited_fd),
+        )
+        monkeypatch.setenv(
+            goalflight_dispatch.READ_ONLY_ALLOCATION_LOCK_PATH_ENV,
+            str(lock_path),
+        )
+
+        inherited = goalflight_dispatch._inherited_read_only_resume_reservation()
+
+        assert inherited is not None
+        assert inherited.fileno() == inherited_fd
+        unchanged = json.loads(registry_path.read_text(encoding="utf-8"))["locks"][
+            key
+        ]
+        assert unchanged["st_dev"] == lock_path.stat().st_dev + 1
+        inherited.close()
+
+
+def test_inherited_read_only_reservation_adopts_without_registry_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    lock_path = goalflight_worktree_pool.read_only_allocation_lock_path(repo)
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    registry_path = goalflight_worktree_pool._lock_registry_path(registry_root)
+    key = goalflight_worktree_pool._lock_registry_key(lock_path)
+
+    with goalflight_worktree_pool._read_only_allocation_lock(repo) as held_lock:
+        payload = json.loads(registry_path.read_text(encoding="utf-8"))
+        del payload["locks"][key]
+        registry_path.write_text(json.dumps(payload), encoding="utf-8")
+        inherited_fd = os.dup(held_lock.fileno())
+        monkeypatch.setenv(
+            goalflight_worktree_pool.READ_ONLY_ALLOCATION_LOCK_FD_ENV,
+            str(inherited_fd),
+        )
+        monkeypatch.setenv(
+            goalflight_dispatch.READ_ONLY_ALLOCATION_LOCK_PATH_ENV,
+            str(lock_path),
+        )
+
+        inherited = goalflight_dispatch._inherited_read_only_resume_reservation()
+
+        assert inherited is not None
+        assert inherited.fileno() == inherited_fd
+        inherited.close()
+
+
+def test_registered_lock_swap_with_different_inode_still_refuses(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    lock_path = goalflight_worktree_pool.read_only_allocation_lock_path(repo)
+    with goalflight_worktree_pool._read_only_allocation_lock(repo):
+        pass
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    old_inode = lock_path.stat().st_ino
+    replacement = lock_path.with_name(lock_path.name + ".replacement")
+    replacement.touch()
+    assert replacement.stat().st_ino != old_inode
+    replacement.replace(lock_path)
+
+    with pytest.raises(OSError, match="registered lock identity changed while opening"):
+        goalflight_worktree_pool._open_registered_lock(
+            lock_path,
+            goalflight_worktree_pool._lock_open_flags() & ~os.O_CREAT,
+            registry_root=registry_root,
+        )
+
+
+def _set_test_lock_identity_xattr(lock_path: Path, value: bytes) -> None:
+    fd = os.open(lock_path, os.O_RDWR)
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        setxattr = libc.fsetxattr
+        setxattr.argtypes = [
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_int,
+        ]
+        setxattr.restype = ctypes.c_int
+        token = ctypes.create_string_buffer(value)
+        if setxattr(
+            fd,
+            goalflight_worktree_pool._LOCK_IDENTITY_XATTR.encode("ascii"),
+            token,
+            len(value),
+            0,
+            0,
+        ) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+    finally:
+        os.close(fd)
+
+
+def _remove_test_lock_identity_xattr(lock_path: Path) -> None:
+    fd = os.open(lock_path, os.O_RDWR)
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        removexattr = libc.fremovexattr
+        removexattr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        removexattr.restype = ctypes.c_int
+        if removexattr(
+            fd, goalflight_worktree_pool._LOCK_IDENTITY_XATTR.encode("ascii"), 0
+        ) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("token_change", ["changed", "stripped"])
+def test_registered_lock_same_inode_with_changed_token_refuses(
+    tmp_path: Path, token_change: str
+) -> None:
+    repo = _make_repo(tmp_path)
+    lock_path = goalflight_worktree_pool.read_only_allocation_lock_path(repo)
+    with goalflight_worktree_pool._read_only_allocation_lock(repo):
+        pass
+    original_inode = lock_path.stat().st_ino
+    alias = lock_path.with_name(lock_path.name + ".same-inode")
+    backup = lock_path.with_name(lock_path.name + ".backup")
+    os.link(lock_path, alias)
+    lock_path.replace(backup)
+
+    if token_change == "changed":
+        _set_test_lock_identity_xattr(alias, b"0" * 64)
+    else:
+        _remove_test_lock_identity_xattr(alias)
+    alias.replace(lock_path)
+
+    assert lock_path.stat().st_ino == original_inode
+    with pytest.raises(OSError, match="registered lock identity changed while opening"):
+        goalflight_worktree_pool._open_registered_lock(
+            lock_path,
+            goalflight_worktree_pool._lock_open_flags() & ~os.O_CREAT,
+            registry_root=goalflight_worktree_pool._git_common_dir(repo),
+        )
+
+
+def test_repo_clean_accepts_untouched_legacy_record_after_device_renumbering(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    lock = goalflight_worktree_pool.try_acquire_worktree_path_lock(
+        repo, "legacy-renumbered-occupancy"
+    )
+    lock.release()
+    lock_path = goalflight_worktree_pool.worktree_path_lock_path(repo)
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    registry_path = goalflight_worktree_pool._lock_registry_path(registry_root)
+    key = goalflight_worktree_pool._lock_registry_key(lock_path)
+    payload = json.loads(registry_path.read_text(encoding="utf-8"))
+    record = payload["locks"][key]
+    record.pop("identity_token")
+    record["st_dev"] = lock_path.stat().st_dev + 1
+    registry_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    report = goalflight_worktree_pool._repo_clean_report(repo)
+    assert report.clean, report.items
+    unchanged = json.loads(registry_path.read_text(encoding="utf-8"))["locks"][key]
+    assert unchanged == record
+
+
+def test_legacy_registered_occupancy_removal_accepts_device_renumbering(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    lock = goalflight_worktree_pool.try_acquire_worktree_path_lock(
+        repo, "legacy-renumbered-removal"
+    )
+    lock.release()
+    lock_path = goalflight_worktree_pool.worktree_path_lock_path(repo)
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    registry_path = goalflight_worktree_pool._lock_registry_path(registry_root)
+    key = goalflight_worktree_pool._lock_registry_key(lock_path)
+    payload = json.loads(registry_path.read_text(encoding="utf-8"))
+    record = payload["locks"][key]
+    record.pop("identity_token")
+    record["st_dev"] = lock_path.stat().st_dev + 1
+    registry_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    held_fd = goalflight_worktree_pool._release_registered_occupancy_for_removal(
+        lock_path, registry_root=registry_root
+    )
+
+    assert held_fd is not None
+    os.close(held_fd)
+    assert key not in goalflight_worktree_pool._read_lock_registry(registry_root)[
+        "locks"
+    ]
+
+
+def test_registered_lock_with_copied_token_on_new_inode_refuses(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    lock_path = goalflight_worktree_pool.read_only_allocation_lock_path(repo)
+    with goalflight_worktree_pool._read_only_allocation_lock(repo):
+        pass
+    registered_inode = lock_path.stat().st_ino
+    key = goalflight_worktree_pool._lock_registry_key(lock_path)
+    token = goalflight_worktree_pool._read_lock_registry(
+        goalflight_worktree_pool._git_common_dir(repo)
+    )["locks"][key]["identity_token"].encode("ascii")
+    replacement = lock_path.with_name(lock_path.name + ".replacement")
+    replacement.touch()
+    assert replacement.stat().st_ino != registered_inode
+    _set_test_lock_identity_xattr(replacement, token)
+    replacement.replace(lock_path)
+
+    with pytest.raises(OSError, match="registered lock identity changed while opening"):
+        goalflight_worktree_pool._open_registered_lock(
+            lock_path,
+            goalflight_worktree_pool._lock_open_flags() & ~os.O_CREAT,
+            registry_root=goalflight_worktree_pool._git_common_dir(repo),
+        )
+
+
+def test_legacy_lock_same_device_alias_at_another_path_remains_registered(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    managed_root = goalflight_worktree_pool.repository_worktree_root(repo)
+    lock_path = goalflight_worktree_pool._candidate_lock_path(
+        repo, managed_root / "s-1", managed_root=managed_root
+    )
+    alias_path = goalflight_worktree_pool._candidate_lock_path(
+        repo, managed_root / "current" / "s-1", managed_root=managed_root
+    )
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.touch()
+    alias_path.parent.mkdir(parents=True, exist_ok=True)
+    os.link(lock_path, alias_path)
+    current = lock_path.stat()
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    registry_path = goalflight_worktree_pool._lock_registry_path(registry_root)
+    key = goalflight_worktree_pool._lock_registry_key(lock_path)
+    registry_path.write_text(
+        json.dumps({"locks": {key: {"st_dev": current.st_dev, "st_ino": current.st_ino}}}),
+        encoding="utf-8",
+    )
+
+    identity = goalflight_worktree_pool._registered_lock_identity(
+        alias_path, registry_root=registry_root
+    )
+    assert identity is not None
+    assert identity.st_ino == current.st_ino
+    record = json.loads(registry_path.read_text(encoding="utf-8"))["locks"][key]
+    assert "identity_token" not in record
+
+
+def test_legacy_lock_cross_path_changed_device_collision_is_refused(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    managed_root = goalflight_worktree_pool.repository_worktree_root(repo)
+    lock_path = goalflight_worktree_pool._candidate_lock_path(
+        repo, managed_root / "s-1", managed_root=managed_root
+    )
+    alias_path = goalflight_worktree_pool._candidate_lock_path(
+        repo, managed_root / "current" / "s-1", managed_root=managed_root
+    )
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.touch()
+    alias_path.parent.mkdir(parents=True, exist_ok=True)
+    os.link(lock_path, alias_path)
+    current = lock_path.stat()
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    registry_path = goalflight_worktree_pool._lock_registry_path(registry_root)
+    key = goalflight_worktree_pool._lock_registry_key(lock_path)
+    registry_path.write_text(
+        json.dumps(
+            {
+                "locks": {
+                    key: {
+                        "st_dev": current.st_dev + 1,
+                        "st_ino": current.st_ino,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert goalflight_worktree_pool._registered_lock_identity(
+        alias_path, registry_root=registry_root
+    ) is None
+    record = json.loads(registry_path.read_text(encoding="utf-8"))["locks"][key]
+    assert "identity_token" not in record
+
+
+def test_lock_identity_xattr_unsupported_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    lock_path = goalflight_worktree_pool.read_only_allocation_lock_path(repo)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.touch()
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+
+    if sys.platform == "darwin":
+        class FakeXattrCall:
+            argtypes = None
+            restype = None
+
+            def __init__(self, result: int, error: int) -> None:
+                self.result = result
+                self.error = error
+
+            def __call__(self, *_args):
+                ctypes.set_errno(self.error)
+                return self.result
+
+        class FakeLibc:
+            fgetxattr = FakeXattrCall(
+                -1, getattr(errno, "ENOATTR", errno.ENODATA)
+            )
+            fsetxattr = FakeXattrCall(-1, errno.EOPNOTSUPP)
+
+        monkeypatch.setattr(
+            goalflight_worktree_pool.ctypes,
+            "CDLL",
+            lambda *_args, **_kwargs: FakeLibc(),
+        )
+    else:
+        def unsupported(*_args, **_kwargs):
+            raise OSError(errno.EOPNOTSUPP, "xattrs unsupported")
+
+        monkeypatch.setattr(goalflight_worktree_pool.os, "setxattr", unsupported)
+
+    fd = os.open(lock_path, os.O_RDWR)
+    try:
+        with pytest.raises(OSError):
+            goalflight_worktree_pool._record_lock_identity(
+                lock_path, fd, registry_root=registry_root
+            )
+    finally:
+        os.close(fd)
+    registry = goalflight_worktree_pool._read_lock_registry(registry_root)
+    assert goalflight_worktree_pool._lock_registry_key(lock_path) not in registry["locks"]
+
+
+def test_concurrent_legacy_lock_migrators_share_one_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    lock_path = goalflight_worktree_pool.read_only_allocation_lock_path(repo)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.touch()
+    current = lock_path.stat()
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    registry_path = goalflight_worktree_pool._lock_registry_path(registry_root)
+    key = goalflight_worktree_pool._lock_registry_key(lock_path)
+    registry_path.write_text(
+        json.dumps(
+            {"locks": {key: {"st_dev": current.st_dev + 1, "st_ino": current.st_ino}}}
+        ),
+        encoding="utf-8",
+    )
+    migration_barrier = threading.Barrier(2)
+    migrate = goalflight_worktree_pool._migrate_registered_lock_identity
+
+    def synchronized_migrate(*args, **kwargs):
+        migration_barrier.wait(timeout=10)
+        return migrate(*args, **kwargs)
+
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "_migrate_registered_lock_identity",
+        synchronized_migrate,
+    )
+    results: list[object] = []
+    errors: list[BaseException] = []
+
+    def read_identity() -> None:
+        try:
+            results.append(
+                goalflight_worktree_pool._registered_lock_identity(
+                    lock_path, registry_root=registry_root
+                )
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    workers = [threading.Thread(target=read_identity) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=15)
+
+    assert not any(worker.is_alive() for worker in workers)
+    assert not errors
+    assert len(results) == 2
+    assert results[0] == results[1]
+    record = json.loads(registry_path.read_text(encoding="utf-8"))["locks"][key]
+    assert record["identity_token"] == results[0].identity_token
+
+
+def _stat_with_device(info: os.stat_result, device: int) -> os.stat_result:
+    values = list(info)
+    values[2] = device
+    return os.stat_result(values)
+
+
+def test_adopt_refuses_live_fd_on_different_device_with_same_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    lock_path = goalflight_worktree_pool.read_only_allocation_lock_path(repo)
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+
+    with goalflight_worktree_pool._read_only_allocation_lock(repo) as held_lock:
+        fd = held_lock.fileno()
+        original_fstat = os.fstat
+
+        def other_device(candidate_fd: int) -> os.stat_result:
+            info = original_fstat(candidate_fd)
+            if candidate_fd == fd:
+                return _stat_with_device(info, info.st_dev + 1)
+            return info
+
+        monkeypatch.setattr(os, "fstat", other_device)
+        with pytest.raises(OSError, match="lock path changed while adopting"):
+            goalflight_worktree_pool._adopt_exclusive_lock(
+                lock_path, fd, registry_root=registry_root
+            )
+
+
+def test_removal_refuses_live_fd_on_different_device_with_same_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    occupancy = goalflight_worktree_pool.try_acquire_worktree_path_lock(
+        repo, "removal-device-mismatch"
+    )
+    lock_path = goalflight_worktree_pool.worktree_path_lock_path(repo)
+    fd = occupancy.fileno()
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    original_fstat = os.fstat
+
+    def other_device(candidate_fd: int) -> os.stat_result:
+        info = original_fstat(candidate_fd)
+        if candidate_fd == fd:
+            return _stat_with_device(info, info.st_dev + 1)
+        return info
+
+    monkeypatch.setattr(os, "fstat", other_device)
+    try:
+        with pytest.raises(OSError, match="occupancy lock identity changed before removal"):
+            goalflight_worktree_pool._release_registered_occupancy_for_removal(
+                lock_path, registry_root=registry_root, held_fd=fd
+            )
+    finally:
+        occupancy.release()
+
+
+def test_missing_registered_lock_keeps_stale_registration_error(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    lock_path = goalflight_worktree_pool.read_only_allocation_lock_path(repo)
+    with goalflight_worktree_pool._read_only_allocation_lock(repo):
+        pass
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    identity = goalflight_worktree_pool._registered_lock_identity(
+        lock_path, registry_root=registry_root
+    )
+    lock_path.unlink()
+
+    still_registered = goalflight_worktree_pool._registered_lock_identity(
+        lock_path, registry_root=registry_root
+    )
+    assert identity is not None
+    assert still_registered == identity
+    with pytest.raises(
+        OSError, match="stale_registration: registered lock is missing"
+    ) as exc:
+        goalflight_worktree_pool._open_registered_lock(
+            lock_path,
+            goalflight_worktree_pool._lock_open_flags() & ~os.O_CREAT,
+            registry_root=registry_root,
+        )
+    assert exc.value.errno == errno.EBUSY
+
+
+def test_read_only_launch_refuses_repair_when_process_census_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    checkout, _admin_dir, _lock_path = _interrupt_read_only_worktree_add(repo, base)
+    marker = checkout / "partial-population"
+    marker.write_text("incomplete", encoding="utf-8")
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "_process_cwd_snapshot", lambda **_kwargs: None
+    )
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "_native_process_cwd_snapshot", lambda **_kwargs: None
+    )
+
+    with pytest.raises(
+        goalflight_worktree_pool.WorktreeSeatError,
+        match=(
+            "process census unavailable in this environment; repair needs "
+            "an unsandboxed caller or an operator"
+        ),
+    ):
+        goalflight_worktree_pool.shared_read_only_worktree(
+            repo, base=base, reap=False
+        )
+
+    assert marker.read_text(encoding="utf-8") == "incomplete"
+    assert "locked initializing" in _git(repo, "worktree", "list", "--porcelain")
+
+
+def test_live_process_in_interrupted_read_only_checkout_blocks_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    checkout, admin_dir, lock_path = _interrupt_read_only_worktree_add(
+        repo, base, remove_lock=False
+    )
+    child_code = (
+        "import fcntl, os, sys; "
+        "lock = open(sys.argv[1], 'r+'); "
+        "fcntl.flock(lock, fcntl.LOCK_EX); "
+        "os.chdir(sys.argv[2]); "
+        "print('ready', flush=True); "
+        "sys.stdin.readline()"
+    )
+    outside_cwd = tmp_path / "outside-checkout"
+    outside_cwd.mkdir()
+    child = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(lock_path), str(outside_cwd)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "ready"
+        lock_path.unlink()
+        monkeypatch.setattr(
+            goalflight_worktree_pool,
+            "_process_cwd_snapshot",
+            lambda **_kwargs: [],
+        )
+        monkeypatch.setattr(
+            goalflight_worktree_pool,
+            "_seat_cwd_snapshot",
+            lambda _path: [],
+        )
+        assert (admin_dir / "index.lock").is_file()
+        assert not lock_path.exists(), combined
+
+        with pytest.raises(
+            goalflight_worktree_pool.WorktreeSeatError,
+            match="refusing to repair initializing read-only worktree",
+        ):
+            goalflight_worktree_pool.shared_read_only_worktree(repo, base=base)
+
+        assert checkout.is_dir()
+        assert (admin_dir / "index.lock").is_file()
+        assert goalflight_worktree_pool._read_only_worktree_initializing_lock(
+            repo, checkout, deadline=time.monotonic() + 5
+        ) is True
+    finally:
+        if child.stdin is not None:
+            child.stdin.write("done\n")
+            child.stdin.flush()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.terminate()
+            child.wait(timeout=5)
+
+
+def test_missing_registered_read_only_lock_fails_closed_with_live_old_inode(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    checkout, _ = goalflight_worktree_pool.shared_read_only_worktree(
+        repo, base=base
+    )
+    seed = goalflight_worktree_pool._try_acquire_worktree_path_lock(
+        checkout, "seed-missing-read-only-lock", shared=True
+    )
+    seed.release()
+    lock_path = goalflight_worktree_pool.worktree_path_lock_path(checkout)
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    old_identity = goalflight_worktree_pool._registered_lock_identity(
+        lock_path, registry_root=registry_root
+    )
+    assert old_identity is not None
+    child_code = (
+        "import fcntl, os, sys; "
+        "lock = open(sys.argv[1], 'r+'); "
+        "fcntl.flock(lock, fcntl.LOCK_EX); "
+        "print('ready', flush=True); "
+        "sys.stdin.readline()"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(lock_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "ready"
+        lock_path.unlink()
+
+        with pytest.raises(OSError, match="old lock inode holder scan is held"):
+            goalflight_worktree_pool._recover_missing_registered_lock(
+                lock_path, registry_root=registry_root
+            )
+        with pytest.raises(goalflight_worktree_pool.WorktreePathLockUnknown):
+            goalflight_worktree_pool._try_acquire_worktree_path_lock(
+                checkout, "reader-after-missing-lock", shared=True
+            )
+
+        assert not lock_path.exists()
+        still_registered = goalflight_worktree_pool._registered_lock_identity(
+            lock_path, registry_root=registry_root
+        )
+        assert still_registered is not None
+        assert (still_registered.st_dev, still_registered.st_ino) == (
+            old_identity.st_dev,
+            old_identity.st_ino,
+        )
+    finally:
+        if child.stdin is not None:
+            child.stdin.write("done\n")
+            child.stdin.flush()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.terminate()
+            child.wait(timeout=5)
+
+
+def test_missing_registered_lock_recovers_when_no_process_holds_old_inode(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    checkout, _ = goalflight_worktree_pool.shared_read_only_worktree(
+        repo, base=base
+    )
+    seed = goalflight_worktree_pool._try_acquire_worktree_path_lock(
+        checkout, "seed-missing-read-only-lock", shared=True
+    )
+    seed.release()
+    lock_path = goalflight_worktree_pool.worktree_path_lock_path(checkout)
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    old_identity = goalflight_worktree_pool._registered_lock_identity(
+        lock_path, registry_root=registry_root
+    )
+    assert old_identity is not None
+    lock_path.unlink()
+
+    recovered_fd = goalflight_worktree_pool._recover_missing_registered_lock(
+        lock_path, registry_root=registry_root
+    )
+    try:
+        assert lock_path.is_file()
+        new_identity = goalflight_worktree_pool._registered_lock_identity(
+            lock_path, registry_root=registry_root
+        )
+        assert new_identity is not None
+        assert (new_identity.st_dev, new_identity.st_ino) != (
+            old_identity.st_dev,
+            old_identity.st_ino,
+        )
+        assert goalflight_worktree_pool._lock_fd_matches_identity(
+            recovered_fd, new_identity
+        )
+    finally:
+        os.close(recovered_fd)
+
+
+def test_recovery_registers_fresh_token_when_replacement_reuses_inode_number(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    lock_path = goalflight_worktree_pool.read_only_allocation_lock_path(repo)
+    with goalflight_worktree_pool._read_only_allocation_lock(repo):
+        pass
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    registry_path = goalflight_worktree_pool._lock_registry_path(registry_root)
+    key = goalflight_worktree_pool._lock_registry_key(lock_path)
+    old_identity = goalflight_worktree_pool._registered_lock_identity(
+        lock_path, registry_root=registry_root
+    )
+    assert old_identity is not None
+    lock_path.unlink()
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "_native_process_holds_lock_inode",
+        lambda _identity, **_kwargs: False,
+    )
+
+    real_open = goalflight_worktree_pool._open_lock_path_safely
+    real_fstat = os.fstat
+    recovered_fd: int | None = None
+
+    def report_reused_inode(fd: int) -> os.stat_result:
+        info = real_fstat(fd)
+        if fd == recovered_fd:
+            values = list(info)
+            values[1] = old_identity.st_ino
+            return os.stat_result(values)
+        return info
+
+    def capture_recovery_fd(*args, **kwargs) -> int:
+        nonlocal recovered_fd
+        fd = real_open(*args, **kwargs)
+        if kwargs.get("create_only"):
+            recovered_fd = fd
+            monkeypatch.setattr(os, "fstat", report_reused_inode)
+        return fd
+
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "_open_lock_path_safely", capture_recovery_fd
+    )
+    recovered_fd = goalflight_worktree_pool._recover_missing_registered_lock(
+        lock_path, registry_root=registry_root
+    )
+    try:
+        record = json.loads(registry_path.read_text(encoding="utf-8"))["locks"][key]
+        assert record["st_ino"] == old_identity.st_ino
+        assert record["identity_token"] == goalflight_worktree_pool._read_lock_identity_token(
+            recovered_fd
+        )
+        assert record["identity_token"] != old_identity.identity_token
+    finally:
+        os.close(recovered_fd)
+
+
+def test_missing_registered_lock_recovery_refuses_unknown_fd_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    checkout, _ = goalflight_worktree_pool.shared_read_only_worktree(
+        repo, base=base
+    )
+    seed = goalflight_worktree_pool._try_acquire_worktree_path_lock(
+        checkout, "seed-missing-read-only-lock", shared=True
+    )
+    seed.release()
+    lock_path = goalflight_worktree_pool.worktree_path_lock_path(checkout)
+    registry_root = goalflight_worktree_pool._git_common_dir(repo)
+    lock_path.unlink()
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "_native_process_holds_lock_inode",
+        lambda _identity, **_kwargs: None,
+    )
+
+    with pytest.raises(OSError, match="old lock inode holder scan is unknown"):
+        goalflight_worktree_pool._recover_missing_registered_lock(
+            lock_path, registry_root=registry_root
+        )
+
+    assert not lock_path.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native lock scan uses libproc")
+def test_recovery_lock_scan_ignores_same_inode_on_another_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    lock_path = goalflight_worktree_pool.read_only_allocation_lock_path(repo)
+    with goalflight_worktree_pool._read_only_allocation_lock(repo):
+        pass
+    old_identity = lock_path.stat()
+    other_device = old_identity.st_dev + 1
+    lock_path.unlink()
+    pid = os.getpid()
+
+    class NativeFunction:
+        def __init__(self, function):
+            self.function = function
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self.function(*args)
+
+    class ProcFileInfo(ctypes.Structure):
+        _fields_ = [
+            ("open_flags", ctypes.c_uint32),
+            ("status", ctypes.c_uint32),
+            ("offset", ctypes.c_int64),
+            ("file_type", ctypes.c_int32),
+            ("guard_flags", ctypes.c_uint32),
+        ]
+
+    class VInfoStat(ctypes.Structure):
+        _fields_ = [
+            ("dev", ctypes.c_uint32), ("mode", ctypes.c_uint16),
+            ("nlink", ctypes.c_uint16), ("ino", ctypes.c_uint64),
+            ("uid", ctypes.c_uint32), ("gid", ctypes.c_uint32),
+            ("atime", ctypes.c_int64), ("atimensec", ctypes.c_int64),
+            ("mtime", ctypes.c_int64), ("mtimensec", ctypes.c_int64),
+            ("ctime", ctypes.c_int64), ("ctimensec", ctypes.c_int64),
+            ("birthtime", ctypes.c_int64), ("birthtimensec", ctypes.c_int64),
+            ("size", ctypes.c_int64), ("blocks", ctypes.c_int64),
+            ("blksize", ctypes.c_int32), ("flags", ctypes.c_uint32),
+            ("generation", ctypes.c_uint32), ("rdev", ctypes.c_uint32),
+            ("qspare1", ctypes.c_int64), ("qspare2", ctypes.c_int64),
+        ]
+
+    class VnodeInfo(ctypes.Structure):
+        _fields_ = [
+            ("stat", VInfoStat), ("vnode_type", ctypes.c_int),
+            ("padding", ctypes.c_int), ("fsid", ctypes.c_int32 * 2),
+        ]
+
+    class VnodeInfoPath(ctypes.Structure):
+        _fields_ = [("info", VnodeInfo), ("path", ctypes.c_char * 1024)]
+
+    class VnodeFdInfoWithPath(ctypes.Structure):
+        _fields_ = [("file", ProcFileInfo), ("vnode", VnodeInfoPath)]
+
+    def list_pids(_type, _typeinfo, buffer, _size):
+        ctypes.cast(buffer, ctypes.POINTER(ctypes.c_int))[0] = pid
+        return ctypes.sizeof(ctypes.c_int)
+
+    def process_info(_pid, flavor, _arg, buffer, size):
+        words = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_uint32))
+        if flavor == 3:  # PROC_PIDTBSDINFO
+            words[1] = 0
+            words[3] = pid
+            words[5] = os.getuid()
+            words[25] = 1
+            return size
+        if flavor == 1:  # PROC_PIDLISTFDS
+            words[0] = 10
+            words[1] = 1
+            return ctypes.sizeof(ctypes.c_int32) * 2
+        raise AssertionError(f"unexpected proc_pidinfo flavor {flavor}")
+
+    def vnode_info(_pid, _fd, _flavor, buffer, size):
+        vnode = ctypes.cast(
+            buffer, ctypes.POINTER(VnodeFdInfoWithPath)
+        ).contents
+        vnode.vnode.info.stat.dev = other_device
+        vnode.vnode.info.stat.ino = old_identity.st_ino
+        return size
+
+    class FakeLibproc:
+        proc_listpids = NativeFunction(list_pids)
+        proc_pidinfo = NativeFunction(process_info)
+        proc_pidfdinfo = NativeFunction(vnode_info)
+        proc_pidpath = NativeFunction(lambda *_args: 0)
+
+    real_cdll = ctypes.CDLL
+
+    def load_library(path, *args, **kwargs):
+        if path == "/usr/lib/libproc.dylib":
+            return FakeLibproc()
+        return real_cdll(path, *args, **kwargs)
+
+    monkeypatch.setattr(goalflight_worktree_pool.ctypes, "CDLL", load_library)
+    recovered_fd = goalflight_worktree_pool._recover_missing_registered_lock(
+        lock_path,
+        registry_root=goalflight_worktree_pool._git_common_dir(repo),
+    )
+    try:
+        assert lock_path.is_file()
+    finally:
+        os.close(recovered_fd)
+
+
+@pytest.mark.parametrize(
+    ("executable_path", "expected"),
+    [
+        ("/usr/bin/python3", None),
+        ("/usr/libexec/progressd", False),
+    ],
+)
+@pytest.mark.skipif(sys.platform != "darwin", reason="native lock scan uses libproc")
+def test_native_lock_scan_refuses_eprem_for_interpreter_process(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    executable_path: str,
+    expected: bool | None,
+) -> None:
+    class NativeFunction:
+        def __init__(self, function):
+            self.function = function
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self.function(*args)
+
+    pid = os.getpid()
+
+    def list_pids(_type, _typeinfo, buffer, _size):
+        ctypes.cast(buffer, ctypes.POINTER(ctypes.c_int))[0] = pid
+        return ctypes.sizeof(ctypes.c_int)
+
+    def process_info(_pid, flavor, _arg, buffer, size):
+        if flavor == 3:  # PROC_PIDTBSDINFO
+            words = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_uint32))
+            words[1] = 0  # status
+            words[3] = pid
+            words[5] = os.getuid()
+            words[25] = 1  # nfiles
+            return size
+        if flavor == 1:  # PROC_PIDLISTFDS
+            words = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_int32))
+            words[0] = 10
+            words[1] = 1  # PROX_FDTYPE_VNODE
+            return ctypes.sizeof(ctypes.c_int32) * 2
+        raise AssertionError(f"unexpected proc_pidinfo flavor {flavor}")
+
+    def vnode_info(*_args):
+        ctypes.set_errno(errno.EPERM)
+        return 0
+
+    def process_path(_pid, buffer, _size):
+        path = os.fsencode(executable_path) + b"\0"
+        ctypes.memmove(buffer, path, len(path))
+        return len(path) - 1
+
+    class FakeLibproc:
+        proc_listpids = NativeFunction(list_pids)
+        proc_pidinfo = NativeFunction(process_info)
+        proc_pidfdinfo = NativeFunction(vnode_info)
+        proc_pidpath = NativeFunction(process_path)
+
+    monkeypatch.setattr(
+        goalflight_worktree_pool.ctypes,
+        "CDLL",
+        lambda *_args, **_kwargs: FakeLibproc(),
+    )
+    caplog.set_level("WARNING")
+
+    assert goalflight_worktree_pool._native_process_holds_lock_inode(
+        Path(__file__).stat(), lock_path=Path(__file__)
+    ) is expected
+    if expected is None:
+        assert "occupancy inode scan exempted SIP process" not in caplog.text
+    else:
+        assert f"pid={pid} path={executable_path}" in caplog.text
 
 
 @pytest.mark.parametrize("shape", ["bash", "acp"])
@@ -2911,6 +5008,196 @@ def test_read_only_shared_checkout_leaves_authors_seat_available(
     writer_path_lock.release()
 
 
+def _read_only_admission_args(
+    repo: Path,
+    dispatch_id: str,
+    *,
+    in_place: bool = False,
+    agent: str = "codex",
+    shape: str = "bash",
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        agent=agent,
+        shape=shape,
+        read_only=True,
+        worker=[],
+        project_root=str(repo),
+        cwd=None,
+        worktree=None,
+        worktree_base=None,
+        worktree_root=None,
+        dispatch_id=dispatch_id,
+        controller_label=None,
+        skip_seat_reset=False,
+        in_place=in_place,
+        from_queue=False,
+        _worktree_seat=None,
+    )
+
+
+def _record_read_only_waiting_row(
+    repo: Path, args: SimpleNamespace
+) -> None:
+    goalflight_ledger.write_record(
+        {
+            "dispatch_id": args.dispatch_id,
+            "state": "waiting_capacity",
+            "terminal_state": "unknown",
+            "agent": args.agent,
+            "engine": "codex",
+            "shape": args.shape,
+            "project_root": str(repo),
+            "read_only": True,
+            "os_sandbox": {
+                "requested_profile": "read-only",
+                "enforced_profile": "read-only",
+            },
+        }
+    )
+
+
+def _observe_claim_update_under_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[dict[str, bool], list[dict]]:
+    lock_held = {"value": False}
+    original_lock = goalflight_worktree_pool._read_only_allocation_lock
+    original_stamp = goalflight_ledger._stamp_nonterminal_fields
+    updates: list[dict] = []
+
+    @contextlib.contextmanager
+    def observed_lock(*lock_args, **lock_kwargs):
+        with original_lock(*lock_args, **lock_kwargs) as lock_file:
+            lock_held["value"] = True
+            try:
+                yield lock_file
+            finally:
+                lock_held["value"] = False
+
+    def observed_stamp(record: dict, fields: dict) -> None:
+        assert lock_held["value"], "checkout fields must be stamped under allocator lock"
+        original_stamp(record, fields)
+        assert record.get("worktree_path") == fields.get("worktree_path")
+        updates.append(dict(fields))
+
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "_read_only_allocation_lock", observed_lock
+    )
+    monkeypatch.setattr(goalflight_ledger, "_stamp_nonterminal_fields", observed_stamp)
+    return lock_held, updates
+
+
+@pytest.mark.parametrize("in_place", [False, True], ids=["normal", "in-place"])
+def test_read_only_dispatch_records_claim_under_allocation_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_place: bool
+) -> None:
+    repo = _make_repo(tmp_path)
+    args = _read_only_admission_args(
+        repo, f"readonly-claim-{in_place}", in_place=in_place
+    )
+    _record_read_only_waiting_row(repo, args)
+    lock_held, updates = _observe_claim_update_under_lock(monkeypatch)
+
+    assert goalflight_dispatch._admit_dispatch_worktree(args) is None
+
+    row = goalflight_ledger.read_record(args.dispatch_id)
+    assert row is not None
+    assert row["worktree_path"] == args.cwd
+    assert row["worktree_id"] == Path(args.cwd).name
+    assert len(updates) == 1
+    assert lock_held["value"] is False
+
+
+def test_read_only_acp_dispatch_records_claim_under_allocation_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import goalflight_acp_run
+
+    monkeypatch.setattr(
+        goalflight_acp_run,
+        "acp_permission_read_only_supported",
+        lambda _agent: True,
+    )
+    repo = _make_repo(tmp_path)
+    args = _read_only_admission_args(
+        repo, "readonly-acp-claim", agent="codex-acp", shape="acp"
+    )
+    args.prompt_id = None
+    args.prompt = None
+    args.task_ids = []
+    args.account = None
+    args.request_envelope = None
+    args.session_id = "readonly-acp-session"
+    args.queue_launch_token = None
+    goalflight_acp_run._record_acp_ledger_state(
+        args,
+        dispatch_id=args.dispatch_id,
+        project_root=repo,
+        controller_pid=None,
+        controller_session_id=None,
+        controller_label=None,
+        status_path=tmp_path / "readonly-acp.status.json",
+        payload={
+            "os_sandbox": {
+                "requested_profile": "read-only",
+                "enforced_profile": "read-only",
+            }
+        },
+        effective_account=None,
+        lease_id=None,
+        worker_pid=None,
+        state="waiting_capacity",
+    )
+    lock_held, updates = _observe_claim_update_under_lock(monkeypatch)
+
+    assert goalflight_dispatch._admit_dispatch_worktree(args) is None
+
+    row = goalflight_ledger.read_record(args.dispatch_id)
+    assert row is not None
+    assert row["worktree_path"] == args.cwd
+    assert len(updates) == 1
+    assert lock_held["value"] is False
+
+
+def test_read_only_dispatch_aborts_if_claim_write_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    args = _read_only_admission_args(repo, "readonly-claim-refused")
+    _record_read_only_waiting_row(repo, args)
+    lock_held = {"value": False}
+    original_lock = goalflight_worktree_pool._read_only_allocation_lock
+    claim_write_attempts: list[dict] = []
+
+    @contextlib.contextmanager
+    def observed_lock(*lock_args, **lock_kwargs):
+        with original_lock(*lock_args, **lock_kwargs) as lock_file:
+            lock_held["value"] = True
+            try:
+                yield lock_file
+            finally:
+                lock_held["value"] = False
+
+    def refuse_claim_write(_record: dict, fields: dict) -> None:
+        assert lock_held["value"], "claim refusal must occur before allocator unlock"
+        claim_write_attempts.append(dict(fields))
+        raise OSError("ledger write refused")
+
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "_read_only_allocation_lock", observed_lock
+    )
+    monkeypatch.setattr(
+        goalflight_ledger, "_stamp_nonterminal_fields", refuse_claim_write
+    )
+
+    with pytest.raises(goalflight_worktree_pool.WorktreeCwdRefused):
+        goalflight_dispatch._admit_dispatch_worktree(args)
+
+    assert claim_write_attempts
+    assert args.cwd is None
+    assert getattr(args, "_worktree_path", None) is None
+    assert lock_held["value"] is False
+
+
 def test_read_only_worker_environment_drops_inherited_writer_seat_fd() -> None:
     env = {
         goalflight_worktree_pool.WORKTREE_LOCK_FD_ENV: "123",
@@ -2954,6 +5241,52 @@ def test_non_in_place_acp_read_only_resume_admits_detached_checkout(
     assert goalflight_dispatch._bind_dispatch_worktree(args) is None
     assert Path(args.cwd).resolve() == checkout.resolve()
     assert len(goalflight_worktree_pool._read_only_registered_worktrees(repo)) == 1
+
+
+@pytest.mark.parametrize("request_kind", ["cwd", "at"])
+def test_read_only_dispatch_uses_requested_commit_not_origin_main(
+    tmp_path: Path, request_kind: str
+) -> None:
+    repo = _make_repo(tmp_path)
+    origin_base = _git(repo, "rev-parse", "HEAD")
+    subject = tmp_path / "review-subject"
+    _git(repo, "worktree", "add", "--detach", str(subject), origin_base)
+    (subject / "subject.txt").write_text("review subject\n", encoding="utf-8")
+    _git(subject, "add", "subject.txt")
+    _git(subject, "commit", "-m", "review subject")
+    subject_head = _git(subject, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/main", origin_base)
+    if request_kind == "at":
+        _git(repo, "update-ref", "refs/keep/review-subject", subject_head)
+
+    args = SimpleNamespace(
+        agent="grok-code",
+        shape="bash",
+        read_only=True,
+        worker=[],
+        project_root=str(repo),
+        cwd=str(subject) if request_kind == "cwd" else None,
+        worktree=(
+            "shared-read-only"
+            if request_kind == "cwd"
+            else "refs/keep/review-subject"
+        ),
+        worktree_base=None,
+        worktree_root=None,
+        dispatch_id=f"review-request-{request_kind}",
+        controller_label=None,
+        skip_seat_reset=False,
+        in_place=False,
+        from_queue=False,
+        _worktree_seat=None,
+    )
+
+    try:
+        assert goalflight_dispatch._bind_dispatch_worktree(args) is None
+        assert _git(Path(args.cwd), "rev-parse", "HEAD") == subject_head
+        assert args._worktree_base_commit == subject_head
+    finally:
+        goalflight_dispatch._release_read_only_worktree_hold(args)
 
 
 def test_read_only_resume_falls_back_when_recorded_pool_seat_cannot_be_held(
@@ -3085,6 +5418,7 @@ def test_cmd_resume_reaches_fresh_checkout_after_read_only_reclaim(
         lease = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id, base=base)
         old_path = lease.path
         lease.release()
+        _git(repo, "commit", "--allow-empty", "-qm", "advance integration tip")
     tail = tmp_path / f"{parent_id}.tail"
     tail.write_text(f"!COMPLETE: {parent_id} — review report\n", encoding="utf-8")
     record = {
@@ -3286,6 +5620,406 @@ def test_public_shared_read_only_mode_is_rejected_for_writers(tmp_path: Path) ->
         match="internal mode and requires --read-only",
     ):
         goalflight_dispatch._bind_dispatch_worktree(args)
+
+
+def _add_read_only_reap_checkout(repo: Path, name: str) -> Path:
+    path = goalflight_worktree_pool.read_only_worktree_root(repo) / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _git(repo, "worktree", "add", "--detach", str(path), "HEAD")
+    return path
+
+
+def _read_only_reap_verdict(
+    repo: Path, path: Path, ledger_index, *, deadline: float
+) -> dict[str, str]:
+    scoped_index = goalflight_worktree_pool._read_only_reap_ledger_index_for_path(
+        ledger_index, path=path, project_root=repo, deadline=deadline
+    )
+    return goalflight_worktree_pool.read_only_worktree_usage(
+        path,
+        project_root=repo,
+        ledger_index=scoped_index,
+        identity_deadline=deadline,
+        process_cwd_census=lambda: [],
+        check_open_files=False,
+    )
+
+
+@pytest.mark.parametrize("status_field", ["worktree_path", "worker_cwd"])
+def test_read_only_reaper_recovers_path_from_matching_status_json(
+    tmp_path: Path, status_field: str,
+) -> None:
+    repo = _make_repo(tmp_path)
+    owned = _add_read_only_reap_checkout(repo, "status-owned")
+    unowned = _add_read_only_reap_checkout(repo, "status-unowned")
+    dispatch_id = "status-pathless-review"
+    attempt_id = "status-pathless-attempt"
+    record = {
+        "dispatch_id": dispatch_id,
+        "attempt_id": attempt_id,
+        "state": "running",
+        "project_root": str(repo),
+    }
+    status_dir = Path(os.environ["GOALFLIGHT_DISPATCH_DIR"])
+    status_dir.mkdir(parents=True, exist_ok=True)
+    status = {
+        "dispatch_id": dispatch_id,
+        "attempt_id": attempt_id,
+        "project_root": str(repo),
+        status_field: str(owned),
+    }
+    (status_dir / f"{dispatch_id}.status.json").write_text(
+        json.dumps(status), encoding="utf-8"
+    )
+    deadline = time.monotonic() + 10
+    ledger_index = goalflight_worktree_gc.LedgerIndex([record], [], deadline=deadline)
+    recovered = goalflight_worktree_pool._read_only_reap_ledger_index(
+        ledger_index, project_root=repo, deadline=deadline
+    )
+
+    assert recovered.records[0]["worktree_path"] == str(owned)
+    assert _read_only_reap_verdict(repo, owned, recovered, deadline=deadline)[
+        "verdict"
+    ] == goalflight_worktree_pool.NO
+    assert _read_only_reap_verdict(repo, unowned, recovered, deadline=deadline)[
+        "verdict"
+    ] == goalflight_worktree_pool.YES
+
+
+def test_read_only_reaper_recovers_reused_checkout_from_live_worker_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _make_repo(tmp_path)
+    reused = _add_read_only_reap_checkout(repo, "reused-before-attempt")
+    other = _add_read_only_reap_checkout(repo, "other-checkout")
+    worker_pid = 42421
+    record = {
+        "dispatch_id": "reused-checkout-review",
+        "attempt_id": "current-attempt",
+        "state": "running",
+        "project_root": str(repo),
+        "worker_pid": worker_pid,
+        "worker_identity": {
+            "pid": worker_pid,
+            "start_token": "worker-generation",
+        },
+        "started_at": "2099-01-01T00:00:00+00:00",
+    }
+    monkeypatch.setattr(
+        goalflight_compat,
+        "process_identity_matches",
+        lambda pid, token: (pid, token) == (worker_pid, "worker-generation"),
+    )
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "_process_cwd_snapshot",
+        lambda **_kwargs: [(worker_pid, str(reused))],
+    )
+    deadline = time.monotonic() + 10
+    ledger_index = goalflight_worktree_gc.LedgerIndex([record], [], deadline=deadline)
+    recovered = goalflight_worktree_pool._read_only_reap_ledger_index(
+        ledger_index, project_root=repo, deadline=deadline
+    )
+
+    assert recovered.records[0]["worktree_path"] == str(reused)
+    assert _read_only_reap_verdict(repo, reused, recovered, deadline=deadline)[
+        "verdict"
+    ] == goalflight_worktree_pool.NO
+    assert _read_only_reap_verdict(repo, other, recovered, deadline=deadline)[
+        "verdict"
+    ] == goalflight_worktree_pool.YES
+
+
+@pytest.mark.parametrize("identity_match", [False, None])
+def test_read_only_reaper_rejects_recycled_worker_pid_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    identity_match: bool | None,
+) -> None:
+    repo = _make_repo(tmp_path)
+    stale = _add_read_only_reap_checkout(repo, "recycled-pid-checkout")
+    worker_pid = 42425
+    record = {
+        "dispatch_id": "recycled-pid-review",
+        "attempt_id": "recycled-pid-attempt",
+        "state": "running",
+        "project_root": str(repo),
+        "worker_pid": worker_pid,
+        "worker_identity": {
+            "pid": worker_pid,
+            "start_token": "old-generation",
+        },
+    }
+    monkeypatch.setattr(
+        goalflight_compat,
+        "process_identity_matches",
+        lambda pid, token: (pid, token) == (worker_pid, "old-generation")
+        and identity_match,
+    )
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "_process_cwd_snapshot",
+        lambda **_kwargs: [(worker_pid, str(stale))],
+    )
+    deadline = time.monotonic() + 10
+    ledger_index = goalflight_worktree_gc.LedgerIndex(
+        [record], [], deadline=deadline
+    )
+
+    unresolved = goalflight_worktree_pool._read_only_reap_ledger_index(
+        ledger_index, project_root=repo, deadline=deadline
+    )
+
+    assert unresolved.records[0]["_read_only_reap_fallback"] is True
+    assert _read_only_reap_verdict(repo, stale, unresolved, deadline=deadline)[
+        "verdict"
+    ] == goalflight_worktree_pool.UNKNOWN
+
+
+def test_read_only_reaper_maps_status_subdirectory_cwd_to_checkout_root(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    owned = _add_read_only_reap_checkout(repo, "status-nested-owned")
+    nested = owned / "src" / "module"
+    nested.mkdir(parents=True)
+    other = _add_read_only_reap_checkout(repo, "status-nested-other")
+    dispatch_id = "status-nested-pathless-review"
+    status_dir = Path(os.environ["GOALFLIGHT_DISPATCH_DIR"])
+    status_dir.mkdir(parents=True, exist_ok=True)
+    (status_dir / f"{dispatch_id}.status.json").write_text(
+        json.dumps(
+            {
+                "dispatch_id": dispatch_id,
+                "attempt_id": "status-nested-attempt",
+                "project_root": str(repo),
+                "worker_cwd": str(nested),
+            }
+        ),
+        encoding="utf-8",
+    )
+    ledger_index = goalflight_worktree_gc.LedgerIndex(
+        [
+            {
+                "dispatch_id": dispatch_id,
+                "attempt_id": "status-nested-attempt",
+                "state": "running",
+                "project_root": str(repo),
+            }
+        ],
+        [],
+        deadline=time.monotonic() + 10,
+    )
+    deadline = time.monotonic() + 10
+
+    recovered = goalflight_worktree_pool._read_only_reap_ledger_index(
+        ledger_index, project_root=repo, deadline=deadline
+    )
+
+    assert recovered.records[0]["worktree_path"] == str(owned)
+    assert _read_only_reap_verdict(repo, owned, recovered, deadline=deadline)[
+        "verdict"
+    ] == goalflight_worktree_pool.NO
+    assert _read_only_reap_verdict(repo, other, recovered, deadline=deadline)[
+        "verdict"
+    ] == goalflight_worktree_pool.YES
+
+
+def test_read_only_reaper_ignores_status_from_another_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _make_repo(tmp_path)
+    stale = _add_read_only_reap_checkout(repo, "stale-attempt-checkout")
+    live = _add_read_only_reap_checkout(repo, "current-attempt-checkout")
+    dispatch_id = "stale-attempt-pathless-review"
+    worker_pid = 42422
+    status_dir = Path(os.environ["GOALFLIGHT_DISPATCH_DIR"])
+    status_dir.mkdir(parents=True, exist_ok=True)
+    (status_dir / f"{dispatch_id}.status.json").write_text(
+        json.dumps(
+            {
+                "dispatch_id": dispatch_id,
+                "attempt_id": "previous-attempt",
+                "project_root": str(repo),
+                "worktree_path": str(stale),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "_process_cwd_snapshot",
+        lambda **_kwargs: [(worker_pid, str(live))],
+    )
+    deadline = time.monotonic() + 10
+    ledger_index = goalflight_worktree_gc.LedgerIndex(
+        [
+            {
+                "dispatch_id": dispatch_id,
+                "attempt_id": "current-attempt",
+                "state": "running",
+                "project_root": str(repo),
+                "worker_pid": worker_pid,
+                "worker_identity": {
+                    "pid": worker_pid,
+                    "start_token": "worker-generation",
+                },
+            }
+        ],
+        [],
+        deadline=deadline,
+    )
+    monkeypatch.setattr(
+        goalflight_compat,
+        "process_identity_matches",
+        lambda pid, token: (pid, token) == (worker_pid, "worker-generation"),
+    )
+
+    recovered = goalflight_worktree_pool._read_only_reap_ledger_index(
+        ledger_index, project_root=repo, deadline=deadline
+    )
+
+    assert recovered.records[0]["worktree_path"] == str(live)
+    assert _read_only_reap_verdict(repo, live, recovered, deadline=deadline)[
+        "verdict"
+    ] == goalflight_worktree_pool.NO
+    assert _read_only_reap_verdict(repo, stale, recovered, deadline=deadline)[
+        "verdict"
+    ] == goalflight_worktree_pool.YES
+
+
+@pytest.mark.parametrize(
+    ("record_attempt", "status_attempt"),
+    [(None, None), ("", ""), ("current-attempt", None), (None, "status-attempt")],
+)
+def test_read_only_reaper_does_not_match_missing_attempt_ids(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    record_attempt: str | None,
+    status_attempt: str | None,
+) -> None:
+    repo = _make_repo(tmp_path)
+    stale = _add_read_only_reap_checkout(repo, "empty-attempt-status")
+    dispatch_id = "empty-attempt-pathless-review"
+    status_dir = Path(os.environ["GOALFLIGHT_DISPATCH_DIR"])
+    status_dir.mkdir(parents=True, exist_ok=True)
+    status = {
+        "dispatch_id": dispatch_id,
+        "project_root": str(repo),
+        "worktree_path": str(stale),
+    }
+    if status_attempt is not None:
+        status["attempt_id"] = status_attempt
+    (status_dir / f"{dispatch_id}.status.json").write_text(
+        json.dumps(status), encoding="utf-8"
+    )
+    record = {
+        "dispatch_id": dispatch_id,
+        "state": "running",
+        "project_root": str(repo),
+    }
+    if record_attempt is not None:
+        record["attempt_id"] = record_attempt
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "_process_cwd_snapshot",
+        lambda **_kwargs: [],
+    )
+    deadline = time.monotonic() + 10
+    ledger_index = goalflight_worktree_gc.LedgerIndex(
+        [record], [], deadline=deadline
+    )
+
+    unresolved = goalflight_worktree_pool._read_only_reap_ledger_index(
+        ledger_index, project_root=repo, deadline=deadline
+    )
+
+    assert unresolved.records[0]["_read_only_reap_fallback"] is True
+    assert _read_only_reap_verdict(repo, stale, unresolved, deadline=deadline)[
+        "verdict"
+    ] == goalflight_worktree_pool.UNKNOWN
+
+
+def test_read_only_reaper_keeps_all_checkouts_when_status_and_pid_are_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _make_repo(tmp_path)
+    first = _add_read_only_reap_checkout(repo, "unresolved-first")
+    second = _add_read_only_reap_checkout(repo, "unresolved-second")
+    dispatch_id = "unreadable-status-pathless-review"
+    status_dir = Path(os.environ["GOALFLIGHT_DISPATCH_DIR"])
+    status_dir.mkdir(parents=True, exist_ok=True)
+    (status_dir / f"{dispatch_id}.status.json").mkdir()
+    worker_pid = 42423
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "_process_cwd_snapshot",
+        lambda **_kwargs: [],
+    )
+    deadline = time.monotonic() + 10
+    ledger_index = goalflight_worktree_gc.LedgerIndex(
+        [
+            {
+                "dispatch_id": dispatch_id,
+                "state": "running",
+                "project_root": str(repo),
+                "worker_pid": worker_pid,
+            }
+        ],
+        [],
+        deadline=deadline,
+    )
+
+    unresolved = goalflight_worktree_pool._read_only_reap_ledger_index(
+        ledger_index, project_root=repo, deadline=deadline
+    )
+
+    assert unresolved.records[0]["_read_only_reap_fallback"] is True
+    assert "retaining every read-only checkout for this pass" in capsys.readouterr().err
+    assert _read_only_reap_verdict(repo, first, unresolved, deadline=deadline)[
+        "verdict"
+    ] == goalflight_worktree_pool.UNKNOWN
+    assert _read_only_reap_verdict(repo, second, unresolved, deadline=deadline)[
+        "verdict"
+    ] == goalflight_worktree_pool.UNKNOWN
+
+
+def test_read_only_reaper_ignores_terminal_pathless_rows(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    checkout = _add_read_only_reap_checkout(repo, "terminal-pathless")
+    dispatch_id = "terminal-pathless-review"
+    status_dir = Path(os.environ["GOALFLIGHT_DISPATCH_DIR"])
+    status_dir.mkdir(parents=True, exist_ok=True)
+    (status_dir / f"{dispatch_id}.status.json").write_text(
+        json.dumps(
+            {
+                "dispatch_id": dispatch_id,
+                "project_root": str(repo),
+                "worktree_path": str(checkout),
+            }
+        ),
+        encoding="utf-8",
+    )
+    record = {
+        "dispatch_id": dispatch_id,
+        "state": "complete",
+        "terminal_state": "complete",
+        "project_root": str(repo),
+    }
+    deadline = time.monotonic() + 10
+    ledger_index = goalflight_worktree_gc.LedgerIndex([record], [], deadline=deadline)
+    enriched = goalflight_worktree_pool._read_only_reap_ledger_index(
+        ledger_index, project_root=repo, deadline=deadline
+    )
+
+    assert "worktree_path" not in enriched.records[0]
+    assert _read_only_reap_verdict(repo, checkout, enriched, deadline=deadline)[
+        "verdict"
+    ] == goalflight_worktree_pool.YES
 
 
 def test_dispatch_admission_reaps_read_only_checkouts(
@@ -3516,6 +6250,117 @@ def test_direct_acp_runner_emits_permanent_worktree_refusal(
     )
     assert '"permanent": true' in refusal, refusal
     assert "inside the project checkout" in refusal, refusal
+
+
+@pytest.mark.parametrize(
+    ("failure_kind", "expected_permanent", "expected_returncode"),
+    [("timeout", False, 1), ("other", True, 64)],
+)
+def test_read_only_exclude_failure_classification_and_retry(
+    tmp_path: Path,
+    failure_kind: str,
+    expected_permanent: bool,
+    expected_returncode: int,
+) -> None:
+    repo = _make_repo(tmp_path)
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    env = _env(tmp_path, seats=1)
+    worker_marker = (
+        Path(env["GOALFLIGHT_STATE_DIR"])
+        / "remote-ci" / "spool" / "requests" / "readonly-exclude-worker-ran"
+    )
+    codex = fake_bin / "codex"
+    codex.write_text(
+        "#!/bin/sh\n"
+        f"printf ran > {str(worker_marker)!r}\n",
+        encoding="utf-8",
+    )
+    codex.chmod(0o755)
+    counter = tmp_path / "exclude-timeouts"
+    real_git = shutil.which("git")
+    assert real_git is not None
+    wrapper = fake_bin / "git"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = rev-parse ] && [ \"$2\" = --git-path ] && [ \"$3\" = info/exclude ]; then\n"
+        "  printf 'timeout\\n' >> \"$GOALFLIGHT_TEST_TIMEOUT_COUNTER\"\n"
+        "  count=$(wc -l < \"$GOALFLIGHT_TEST_TIMEOUT_COUNTER\")\n"
+        "  if [ \"$count\" -le \"$GOALFLIGHT_TEST_FAIL_COUNT\" ]; then\n"
+        "    if [ \"$GOALFLIGHT_TEST_FAILURE_KIND\" = timeout ]; then\n"
+        "      printf 'git command timed out\\n' >&2\n"
+        "      exit 124\n"
+        "    fi\n"
+        "    printf 'fatal: injected exclude failure\\n' >&2\n"
+        "    exit 128\n"
+        "  fi\n"
+        "fi\n"
+        "exec \"$GOALFLIGHT_TEST_REAL_GIT\" \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+    env["GOALFLIGHT_TEST_REAL_GIT"] = real_git
+    env["GOALFLIGHT_TEST_TIMEOUT_COUNTER"] = str(counter)
+    env["GOALFLIGHT_TEST_FAILURE_KIND"] = failure_kind
+    env["GOALFLIGHT_TEST_FAIL_COUNT"] = "2" if not expected_permanent else "1"
+    dispatch_id = "readonly-exclude-failure"
+    command = _dispatch_cmd(tmp_path, repo, dispatch_id)
+    command[command.index("--agent") + 1] = "codex"
+    command[command.index("--dispatch-id"):command.index("--dispatch-id") + 2] += ["--prompt", "test"]
+    command = command[: command.index("--") + 1]
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+    command.insert(command.index("--"), "--read-only")
+    command.remove("--launch-detached")
+    command.insert(command.index("--"), "--foreground")
+
+    proc = subprocess.run(
+        command,
+        cwd=str(repo),
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+    )
+
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == expected_returncode, combined
+    refusal = next(
+        (line for line in proc.stdout.splitlines() if line.startswith("DISPATCH-REFUSED ")),
+        None,
+    )
+    assert refusal is not None, combined
+    assert (
+        json.loads(refusal.removeprefix("DISPATCH-REFUSED "))["permanent"]
+        is expected_permanent
+    )
+    exclude_calls = counter.read_text(encoding="utf-8").splitlines()
+    if expected_permanent:
+        assert exclude_calls == ["timeout"]
+    else:
+        assert len(exclude_calls) == 2, exclude_calls
+
+    if not expected_permanent:
+        import goalflight_journal
+
+        attempt = goalflight_journal.open_or_create_journal(repo).attempt_for_dispatch(
+            dispatch_id
+        )
+        assert attempt is None or attempt.lifecycle_state != goalflight_journal.ATTEMPT_TERMINAL
+
+        successful = subprocess.run(
+            command,
+            cwd=str(repo),
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+        assert '"dispatch_id": "readonly-exclude-failure"' in successful.stdout
+        assert "DISPATCH-START " in successful.stdout
+        assert worker_marker.is_file(), (successful.stdout, successful.stderr)
 
 
 def test_acp_in_place_nested_cwd_is_rejected_with_inherited_fd(
@@ -4255,17 +7100,22 @@ def test_resume_does_not_adopt_terminal_non_parent_from_lineage(
     assert dirty_file.read_text(encoding="utf-8") == "leave the unrelated terminal checkout intact\n"
 
 
-def test_resume_refuses_unresolvable_terminal_holder_immediately(
+def test_resume_uses_recovery_pin_without_terminal_holder_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "1")
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "2")
     repo = _make_repo(tmp_path)
     monkeypatch.chdir(repo)
     parent = goalflight_worktree_pool.acquire_worktree_seat(repo, "resume-parent")
     seat = parent.path
     finish_seat_holder(parent)
     _write_terminal_seat_record("resume-parent", repo, seat)
-    unresolved = goalflight_worktree_pool.acquire_worktree_seat(repo, "missing-row")
+    unresolved = goalflight_worktree_pool.acquire_worktree_seat(
+        repo,
+        "missing-row",
+        occupy_path=seat,
+        expected_prior_dispatch_id="resume-parent",
+    )
     unresolved.release()
 
     args = SimpleNamespace(
@@ -4281,17 +7131,18 @@ def test_resume_refuses_unresolvable_terminal_holder_immediately(
     )
     clock = _drive_dispatch_deadline(monkeypatch)
     bind_probes = _record_bind_probe_durations(monkeypatch)
-    with pytest.raises(
-        goalflight_worktree_pool.WorktreeSeatReclaimed,
-        match=r"reclaimed by missing-row; expected recorded holder resume-parent",
-    ) as exc_info:
-        goalflight_dispatch._admit_dispatch_worktree(args)
-    # Terminal reclaim mismatches are non-retryable despite a positive budget.
+    resumed = goalflight_dispatch._admit_dispatch_worktree(args)
+    try:
+        assert resumed is not None
+        assert _git(resumed.path, "rev-parse", "HEAD") == _git(
+            repo, "rev-parse", "worktree/resume-parent"
+        )
+    finally:
+        if resumed is not None:
+            resumed.release()
     assert clock.requested_sleeps == []
     assert sum(clock.requested_sleeps) <= args.capacity_wait_s
     assert len(bind_probes) == 1
-    assert exc_info.value.flock_held is False
-    assert unresolved.keep_ref in str(exc_info.value)
 
 
 def test_resume_parent_validation_rejects_unreadable_record(
@@ -4728,13 +7579,12 @@ def test_resume_reseats_a_recycled_worktree_on_the_parent_branch(
     committed_head = _commit_in(old_seat, "worker committed before stopping")
     assert committed_head != recorded_head
     parent.release()
-    record_finished_holder("resume-parent")
+    _write_terminal_seat_record("resume-parent", repo, old_seat)
     _rewrite_test_seat_lock_identity_dead(repo, old_seat.name)
     reclaimer = goalflight_worktree_pool.acquire_worktree_seat(
         repo, "resume-parent-other"
     )
     parent.release()
-    _write_terminal_seat_record("resume-parent", repo, old_seat)
     args = SimpleNamespace(
         worktree="HEAD",
         parent_dispatch_id="resume-parent",
@@ -4810,7 +7660,12 @@ def test_resume_recycled_branch_divergence_is_refused_before_new_seat(
     )
 
     try:
-        _assert_pinned_resume_refusal(args, repo, old_seat, "reclaimer", monkeypatch)
+        with pytest.raises(
+            goalflight_worktree_pool.WorktreeCwdRefused,
+            match=r"branch worktree/resume-parent diverged",
+        ):
+            goalflight_dispatch._admit_dispatch_worktree(args)
+        assert not (old_seat.parent / "s-2").exists()
     finally:
         reclaimer.release()
 
@@ -5085,7 +7940,17 @@ def test_resume_recycled_dirty_state_uses_reclaim_owner(
     )
 
     try:
-        _assert_pinned_resume_refusal(args, repo, old_seat, "reclaimer", monkeypatch)
+        if reclaimed_for == "other-parent":
+            with pytest.raises(goalflight_dispatch.DispatchUsageError):
+                goalflight_dispatch._admit_dispatch_worktree(args)
+            parent_record = goalflight_ledger.read_record("resume-parent")
+            assert parent_record is not None
+            assert not parent_record.get("worktree_quarantine_ref")
+            assert not (old_seat.parent / "s-2").exists()
+        else:
+            _assert_pinned_resume_refusal(
+                args, repo, old_seat, "reclaimer", monkeypatch
+            )
         assert (old_seat / "unfinished.txt").exists() is False
     finally:
         reclaimer.release()
@@ -5169,7 +8034,7 @@ def test_resume_restores_recycled_dirty_tree_in_place_without_moving_refs(
         resumed.release()
 
 
-def test_resume_uses_latest_reclaimer_refs_over_older_lineage_snapshot(
+def test_resume_uses_child_row_refs_and_ignores_lineage_snapshots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "1")
@@ -5220,9 +8085,6 @@ def test_resume_uses_latest_reclaimer_refs_over_older_lineage_snapshot(
     untracked = seat / "latest-directory" / "latest.bin"
     untracked.parent.mkdir()
     untracked.write_bytes(untracked_bytes)
-    original_status = _git(
-        seat, "status", "--porcelain=v1", "-z", "--untracked-files=all"
-    )
     child.release()
     _write_seat_holder_record(
         parent_id,
@@ -5231,8 +8093,6 @@ def test_resume_uses_latest_reclaimer_refs_over_older_lineage_snapshot(
         state="blocked",
         ended_at="2026-01-02T00:00:00+00:00",
         parent_dispatch_id=root_id,
-        worktree_keep_ref=stale_keep_ref,
-        worktree_quarantine_ref=stale_quarantine_ref,
     )
 
     reclaimer = goalflight_worktree_pool.acquire_worktree_seat(repo, "reclaimer")
@@ -5262,36 +8122,16 @@ def test_resume_uses_latest_reclaimer_refs_over_older_lineage_snapshot(
     )
     reclaimer.release()
 
-    args = SimpleNamespace(
-        worktree="HEAD",
-        parent_dispatch_id=parent_id,
-        dispatch_id="resume-grandchild",
-        project_root=str(repo),
-        cwd=str(seat),
-        skip_seat_reset=True,
-        in_place=False,
-        controller_label=None,
-        _worktree_seat=None,
+    assert goalflight_dispatch._resume_recovery_refs_for_parent(
+        repo, parent_id
+    ) == [reclaimer.keep_ref, current_quarantine_ref]
+    assert _git(seat, "rev-parse", "--abbrev-ref", "HEAD") == (
+        "worktree/reclaimer"
     )
-    resumed = goalflight_dispatch._bind_dispatch_worktree(args)
-    try:
-        assert resumed.path == seat
-        assert _git(seat, "rev-parse", "--abbrev-ref", "HEAD") == (
-            f"worktree/{root_id}"
-        )
-        assert _git(seat, "rev-parse", "HEAD") == original_head
-        assert (seat / "tracked.txt").read_bytes() == tracked_bytes
-        assert untracked.read_bytes() == untracked_bytes
-        assert not (seat / "stale-snapshot.txt").exists()
-        assert _git(
-            seat, "status", "--porcelain=v1", "-z", "--untracked-files=all"
-        ) == original_status
-        assert _git(repo, "rev-parse", "--verify", f"{reclaimer.keep_ref}^{{commit}}") == current_keep_oid
-        assert _git(repo, "rev-parse", "--verify", f"{current_quarantine_ref}^{{commit}}") == current_quarantine_oid
-        assert _git(repo, "rev-parse", "--verify", f"{stale_keep_ref}^{{commit}}") == stale_keep_oid
-        assert _git(repo, "rev-parse", "--verify", f"{stale_quarantine_ref}^{{commit}}") == stale_quarantine_oid
-    finally:
-        resumed.release()
+    assert _git(repo, "rev-parse", "--verify", f"{reclaimer.keep_ref}^{{commit}}") == current_keep_oid
+    assert _git(repo, "rev-parse", "--verify", f"{current_quarantine_ref}^{{commit}}") == current_quarantine_oid
+    assert _git(repo, "rev-parse", "--verify", f"{stale_keep_ref}^{{commit}}") == stale_keep_oid
+    assert _git(repo, "rev-parse", "--verify", f"{stale_quarantine_ref}^{{commit}}") == stale_quarantine_oid
 
 
 def test_resume_refuses_live_recycled_seat_and_names_recovery_refs(
@@ -5369,10 +8209,10 @@ def test_resume_refuses_live_recycled_seat_and_names_recovery_refs(
         reclaimer.release()
 
 
-def test_resume_recycled_dirty_state_with_unresolved_reclaimer_refuses(
+def test_resume_rebuilds_from_own_recorded_recovery_refs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "1")
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "2")
     monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(tmp_path / "state"))
     repo = _make_repo(tmp_path)
     monkeypatch.chdir(repo)
@@ -5381,32 +8221,22 @@ def test_resume_recycled_dirty_state_with_unresolved_reclaimer_refuses(
     recorded_head = _git(repo, "rev-parse", "worktree/resume-parent")
     (old_seat / "unfinished.txt").write_text("preserve this\n", encoding="utf-8")
     parent.release()
-    record_finished_holder("resume-parent")
+    _write_terminal_seat_record("resume-parent", repo, old_seat)
 
-    reclaimer = goalflight_worktree_pool.acquire_worktree_seat(repo, "reclaimer")
+    reclaimer = goalflight_worktree_pool.acquire_worktree_seat(
+        repo,
+        "reclaimer",
+        occupy_path=old_seat,
+        expected_prior_dispatch_id="resume-parent",
+    )
     reclaimer_keep_ref = reclaimer.keep_ref
     reclaimer_quarantine_ref = f"refs/heads/{reclaimer.quarantine_branch}"
     reclaimer.release()
-    # Simulate a crash after the reclaim ref was published but before the
-    # reclaimer could publish its ledger row.
-    old = "2000-01-01T00:00:00+00:00"
-    goalflight_ledger.write_record(
-        {
-            "schema": goalflight_ledger.SCHEMA,
-            "dispatch_id": "resume-parent",
-            "agent": "codex",
-            "engine": "codex",
-            "state": "blocked",
-            "terminal_state": "blocked",
-            "project_root": str(repo),
-            "worker_cwd": str(old_seat),
-            "worktree_path": str(old_seat),
-            "worktree_branch": "worktree/resume-parent",
-            "worktree_head": recorded_head,
-            "ended_at": old,
-            "updated_at": old,
-        }
-    )
+    parent_record = goalflight_ledger.read_record("resume-parent")
+    assert parent_record is not None
+    parent_record["worktree_keep_ref"] = reclaimer_keep_ref
+    parent_record["worktree_quarantine_ref"] = reclaimer_quarantine_ref
+    goalflight_ledger.write_record(parent_record)
     args = SimpleNamespace(
         worktree="HEAD",
         parent_dispatch_id="resume-parent",
@@ -5419,30 +8249,28 @@ def test_resume_recycled_dirty_state_with_unresolved_reclaimer_refuses(
         capacity_wait_s=0.2,
     )
 
-    clock = _drive_dispatch_deadline(monkeypatch)
-    bind_probes = _record_bind_probe_durations(monkeypatch)
-    with pytest.raises(
-        goalflight_worktree_pool.WorktreeSeatReclaimed,
-        match=r"reclaimed by reclaimer; expected recorded holder resume-parent",
-    ) as exc_info:
-        goalflight_dispatch._admit_dispatch_worktree(args)
-    # An unresolved recovery proof refuses immediately despite positive budget.
-    assert clock.requested_sleeps == []
-    assert sum(clock.requested_sleeps) <= args.capacity_wait_s
-    assert len(bind_probes) == 1
-    assert exc_info.value.flock_held is False
-    assert reclaimer_keep_ref in str(exc_info.value)
-    assert reclaimer_quarantine_ref in str(exc_info.value)
+    monkeypatch.setattr(
+        goalflight_dispatch,
+        "_worktree_occupancy_before_reset",
+        lambda _args: (lambda *_args, **_kwargs: True),
+    )
+    resumed = goalflight_dispatch._bind_dispatch_worktree(args)
+    try:
+        assert resumed.path.is_dir()
+        assert _git(resumed.path, "rev-parse", "HEAD") == recorded_head
+        assert (resumed.path / "unfinished.txt").read_text(encoding="utf-8") == (
+            "preserve this\n"
+        )
+        assert _git(repo, "rev-parse", "--verify", f"{reclaimer_keep_ref}^{{commit}}")
+        assert _git(repo, "rev-parse", "--verify", f"{reclaimer_quarantine_ref}^{{commit}}")
+    finally:
+        resumed.release()
 
 
-def test_resume_reseats_when_recorded_worktree_checkout_is_missing(
+def test_resume_rebuilds_clean_missing_worktree_from_dispatch_branch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A missing checkout whose git admin dir still points at it is not recreated.
-
-    Resume must not prune that admin dir and add the slot again, and it must
-    not check the same branch out in a sibling seat.
-    """
+    """A clean missing checkout can be rebuilt from its recorded branch."""
     monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "2")
     monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(tmp_path / "state"))
     repo = _make_repo(tmp_path)
@@ -5480,14 +8308,843 @@ def test_resume_reseats_when_recorded_worktree_checkout_is_missing(
         controller_label=None,
         _worktree_seat=None,
     )
+    monkeypatch.setattr(
+        goalflight_dispatch,
+        "_worktree_occupancy_before_reset",
+        lambda _args: (lambda *_args, **_kwargs: True),
+    )
+
+    resumed = goalflight_dispatch._bind_dispatch_worktree(args)
+    try:
+        assert resumed.path.is_dir()
+        assert _git(resumed.path, "rev-parse", "--abbrev-ref", "HEAD") == (
+            "worktree/resume-parent"
+        )
+        assert _git(resumed.path, "rev-parse", "HEAD") == recorded_head
+        worktrees = _git(repo, "worktree", "list", "--porcelain")
+        assert f"worktree {old_seat}\n" not in worktrees
+        assert worktrees.count(f"worktree {resumed.path}\n") == 1
+        assert _git(repo, "branch", "--list", "worktree/resume-child") == ""
+    finally:
+        resumed.release()
+
+
+def test_resume_refuses_to_fork_when_dispatch_branch_has_present_worktree(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    parent_id = "present-branch-parent"
+    parent = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
+    seat = parent.path
+    head = _git(repo, "rev-parse", f"refs/heads/worktree/{parent_id}")
+    parent.release()
+    _write_seat_holder_record(parent_id, repo, parent, state="blocked")
+    args = _resume_args(parent_id, "present-branch-child", repo, seat)
 
     with pytest.raises(
         goalflight_worktree_pool.WorktreeCwdRefused,
-        match=r"refusing to create missing --cwd",
+        match="still registered.*refusing to fork",
+    ):
+        goalflight_dispatch._resume_recycled_worktree_in_place(
+            args,
+            project_root=repo,
+            parent_dispatch_id=parent_id,
+            recovery_refs=[],
+        )
+    assert seat.is_dir()
+    assert _git(seat, "rev-parse", "HEAD") == head
+    assert _git(seat, "rev-parse", "--abbrev-ref", "HEAD") == (
+        f"worktree/{parent_id}"
+    )
+
+
+def test_resume_treats_unknown_missing_seat_lock_as_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    parent_id = "unknown-lock-parent"
+    parent = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
+    seat = parent.path
+    parent.release()
+    _write_seat_holder_record(parent_id, repo, parent, state="blocked")
+    shutil.rmtree(seat)
+    assert goalflight_worktree_pool._worktree_checking_out_branch(
+        repo, f"worktree/{parent_id}"
+    ) == seat
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "_probe_worktree_seat_flock",
+        lambda *_args, **_kwargs: (None, None),
+    )
+
+    with pytest.raises(
+        goalflight_worktree_pool.WorktreeSeatUnavailable,
+        match="unknown lock; refusing to prune its registration",
+    ) as caught:
+        goalflight_dispatch._resume_recycled_worktree_in_place(
+            _resume_args(parent_id, "unknown-lock-child", repo, seat),
+            project_root=repo,
+            parent_dispatch_id=parent_id,
+            recovery_refs=[],
+        )
+
+    assert caught.value.flock_held is True
+    assert caught.value.reason == "identity_unknown"
+    assert goalflight_worktree_pool._worktree_checking_out_branch(
+        repo, f"worktree/{parent_id}"
+    ) == seat
+
+
+def test_resume_rebuilds_retired_seat_from_seat_refresh_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "2")
+    repo = _make_repo(tmp_path)
+    parent_id = "retired-resume-parent"
+    parent = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
+    old_seat = parent.path
+    tracked_bytes = b"tracked\x00resume\xff\r\n"
+    untracked_bytes = b"untracked\x00resume\xfe\n"
+    (old_seat / "tracked.txt").write_bytes(tracked_bytes)
+    (old_seat / "new-dir" / "new.bin").parent.mkdir()
+    (old_seat / "new-dir" / "new.bin").write_bytes(untracked_bytes)
+    original_status = _git(
+        old_seat, "status", "--porcelain=v1", "-z", "--untracked-files=all"
+    )
+    head, _tree, pin_ref = _write_seat_refresh_pin(repo, old_seat, parent_id)
+    parent.release()
+    _write_seat_holder_record(
+        parent_id,
+        repo,
+        parent,
+        state="blocked",
+        ended_at="2026-01-01T00:00:00Z",
+        worktree_keep_ref=pin_ref,
+    )
+    _git(repo, "worktree", "remove", "--force", str(old_seat))
+    args = _resume_args(parent_id, "retired-resume-child", repo, old_seat)
+    monkeypatch.setattr(
+        goalflight_dispatch,
+        "_worktree_occupancy_before_reset",
+        lambda _args: (lambda *_args, **_kwargs: True),
+    )
+
+    resumed = goalflight_dispatch._bind_dispatch_worktree(args)
+    try:
+        assert resumed.path.is_dir()
+        assert args._worktree_path == str(resumed.path)
+        assert _git(resumed.path, "rev-parse", "HEAD") == head
+        assert (resumed.path / "tracked.txt").read_bytes() == tracked_bytes
+        assert (resumed.path / "new-dir" / "new.bin").read_bytes() == untracked_bytes
+        assert _git(
+            resumed.path,
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ) == original_status
+    finally:
+        resumed.release()
+
+
+def test_resume_accepts_inherited_seat_refresh_pin_on_child_row(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    parent_id = "seat-refresh-pin-parent"
+    child_id = "seat-refresh-pin-child"
+    parent = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
+    try:
+        head, _tree, pin_ref = _write_seat_refresh_pin(repo, parent.path, parent_id)
+        child_record = {
+            "dispatch_id": child_id,
+            "worktree_keep_ref": pin_ref,
+        }
+
+        pin = goalflight_dispatch._resume_seat_refresh_pin(
+            repo, child_record, head, dispatch_id=child_id
+        )
+
+        assert pin is not None
+        assert pin[0] == pin_ref
+        assert _git(repo, "rev-parse", f"{pin_ref}^{{tree}}") == pin[1]
+    finally:
+        parent.release()
+
+
+def test_resume_restores_own_quarantine_on_branch_with_seat_refresh_keep_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "2")
+    repo = _make_repo(tmp_path)
+    parent_id = "refresh-keep-quarantine-parent"
+    parent = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
+    old_seat = parent.path
+    head = _git(old_seat, "rev-parse", "HEAD")
+    (old_seat / "pinned-only.txt").write_text("older snapshot\n", encoding="utf-8")
+    _head, _tree, pin_ref = _write_seat_refresh_pin(repo, old_seat, parent_id)
+
+    (old_seat / "pinned-only.txt").unlink()
+    (old_seat / "latest-untracked.txt").write_bytes(b"latest quarantine\x00\xff\n")
+    _git(old_seat, "add", "-A")
+    latest_tree = _git(old_seat, "write-tree")
+    quarantine_commit = _git(
+        repo,
+        "commit-tree",
+        latest_tree,
+        "-p",
+        head,
+        "-m",
+        "latest dirty state",
+    )
+    quarantine_ref = (
+        f"refs/heads/goalflight/quarantine/s-1-{parent_id}-{time.time_ns()}"
+    )
+    _git(repo, "update-ref", quarantine_ref, quarantine_commit)
+    parent.release()
+    _write_seat_holder_record(
+        parent_id,
+        repo,
+        parent,
+        state="blocked",
+        worktree_keep_ref=pin_ref,
+        worktree_quarantine_ref=quarantine_ref,
+    )
+    _git(repo, "worktree", "remove", "--force", str(old_seat))
+
+    monkeypatch.setattr(
+        goalflight_dispatch,
+        "_worktree_occupancy_before_reset",
+        lambda _args: (lambda *_args, **_kwargs: True),
+    )
+    resumed = goalflight_dispatch._bind_dispatch_worktree(
+        _resume_args(parent_id, "refresh-keep-quarantine-child", repo, old_seat)
+    )
+    try:
+        assert _git(resumed.path, "rev-parse", "HEAD") == head
+        assert not (resumed.path / "pinned-only.txt").exists()
+        assert (resumed.path / "latest-untracked.txt").read_bytes() == (
+            b"latest quarantine\x00\xff\n"
+        )
+        assert _git(
+            resumed.path,
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ) == "?? latest-untracked.txt\0"
+    finally:
+        resumed.release()
+
+
+def test_resume_rebuilds_when_recorded_seat_is_reused_by_another_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "2")
+    repo = _make_repo(tmp_path)
+    parent_id = "reused-resume-parent"
+    parent = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
+    old_seat = parent.path
+    tracked_bytes = b"parent tracked state\x00"
+    untracked_bytes = b"parent untracked state\xff"
+    (old_seat / "tracked.txt").write_bytes(tracked_bytes)
+    (old_seat / "parent-new.bin").write_bytes(untracked_bytes)
+    original_status = _git(
+        old_seat, "status", "--porcelain=v1", "-z", "--untracked-files=all"
+    )
+    head, _tree, pin_ref = _write_seat_refresh_pin(repo, old_seat, parent_id)
+    parent.release()
+    _write_seat_holder_record(
+        parent_id,
+        repo,
+        parent,
+        state="blocked",
+        ended_at="2026-01-01T00:00:00Z",
+        worktree_keep_ref=pin_ref,
+    )
+    reuser = goalflight_worktree_pool.acquire_worktree_seat(
+        repo,
+        "seat-reuser",
+        occupy_path=old_seat,
+        expected_prior_dispatch_id=parent_id,
+    )
+    assert reuser.path == old_seat
+    reuser.path.joinpath("tracked.txt").write_bytes(b"reuser state")
+    _reuser_head, _reuser_tree, reuser_pin_ref = _write_seat_refresh_pin(
+        repo, old_seat, "seat-reuser"
+    )
+    _write_seat_holder_record(
+        "seat-reuser",
+        repo,
+        reuser,
+        state="running",
+        live=True,
+        worktree_keep_ref=reuser_pin_ref,
+    )
+    args = _resume_args(parent_id, "reused-resume-child", repo, old_seat)
+    args.capacity_wait_s = 0.01
+    monkeypatch.setattr(
+        goalflight_dispatch,
+        "_worktree_occupancy_before_reset",
+        lambda _args: (lambda *_args, **_kwargs: True),
+    )
+
+    resumed = goalflight_dispatch._bind_dispatch_worktree(args)
+    try:
+        assert resumed.path != old_seat
+        assert resumed.path.is_dir()
+        assert _git(resumed.path, "rev-parse", "HEAD") == head
+        assert (resumed.path / "tracked.txt").read_bytes() == tracked_bytes
+        assert (resumed.path / "parent-new.bin").read_bytes() == untracked_bytes
+        assert _git(
+            resumed.path,
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ) == original_status
+        assert (old_seat / "tracked.txt").read_bytes() == b"reuser state"
+    finally:
+        resumed.release()
+        reuser.release()
+
+
+def test_resume_refuses_if_restored_tree_does_not_match_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "2")
+    repo = _make_repo(tmp_path)
+    parent_id = "mismatched-pin-parent"
+    parent = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
+    old_seat = parent.path
+    (old_seat / "tracked.txt").write_bytes(b"pinned bytes\x00")
+    _head, _pin_tree, pin_ref = _write_seat_refresh_pin(
+        repo, old_seat, parent_id
+    )
+    parent.release()
+    _write_seat_holder_record(
+        parent_id,
+        repo,
+        parent,
+        state="blocked",
+        ended_at="2026-01-01T00:00:00Z",
+        worktree_keep_ref=pin_ref,
+    )
+    _git(repo, "worktree", "remove", "--force", str(old_seat))
+    args = _resume_args(parent_id, "mismatched-pin-child", repo, old_seat)
+    real_git = goalflight_worktree_pool._git
+    restored_pin = False
+
+    def wrong_tree(path, *git_args, **kwargs):
+        nonlocal restored_pin
+        result = real_git(path, *git_args, **kwargs)
+        if (
+            len(git_args) >= 3
+            and git_args[0] == "checkout"
+            and git_args[1] == "--no-overlay"
+            and git_args[2] == _git(repo, "rev-parse", pin_ref)
+        ):
+            restored_pin = True
+        if restored_pin and git_args == ("write-tree",):
+            return "0" * 40
+        return result
+
+    monkeypatch.setattr(goalflight_worktree_pool, "_git", wrong_tree)
+    monkeypatch.setattr(
+        goalflight_dispatch,
+        "_worktree_occupancy_before_reset",
+        lambda _args: (lambda *_args, **_kwargs: True),
+    )
+
+    with pytest.raises(
+        goalflight_worktree_pool.WorktreeSeatError,
+        match=r"does not match quarantine tree",
     ):
         goalflight_dispatch._bind_dispatch_worktree(args)
-    assert not old_seat.exists()
-    assert not (old_seat.parent / "s-2").exists()
+
+
+def test_resume_ignores_seat_refresh_pin_not_recorded_for_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "2")
+    repo = _make_repo(tmp_path)
+    parent_id = "recorded-ref-parent"
+    parent = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
+    old_seat = parent.path
+    head = _git(old_seat, "rev-parse", "HEAD")
+    (old_seat / "foreign.txt").write_text("foreign tree\n", encoding="utf-8")
+    _foreign_head, _foreign_tree, _foreign_pin = _write_seat_refresh_pin(
+        repo, old_seat, "foreign-dispatch"
+    )
+    parent.release()
+    keep_ref = f"refs/goalflight/keep/{parent_id}/head-{time.time_ns()}"
+    _git(repo, "update-ref", keep_ref, head)
+    _write_seat_holder_record(
+        parent_id,
+        repo,
+        parent,
+        state="blocked",
+        ended_at="2026-01-01T00:00:00Z",
+        worktree_keep_ref=keep_ref,
+    )
+    _git(repo, "worktree", "remove", "--force", str(old_seat))
+    args = _resume_args(parent_id, "recorded-ref-child", repo, old_seat)
+    monkeypatch.setattr(
+        goalflight_dispatch,
+        "_worktree_occupancy_before_reset",
+        lambda _args: (lambda *_args, **_kwargs: True),
+    )
+
+    resumed = goalflight_dispatch._bind_dispatch_worktree(args)
+    try:
+        assert _git(resumed.path, "rev-parse", "--abbrev-ref", "HEAD") == (
+            f"worktree/{parent_id}"
+        )
+        assert _git(resumed.path, "rev-parse", "HEAD") == head
+        assert not (resumed.path / "foreign.txt").exists()
+        assert _git(
+            resumed.path,
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ) == ""
+    finally:
+        resumed.release()
+
+
+def test_resume_relocates_when_acquire_raises_worktree_seat_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "1")
+    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(tmp_path / "state"))
+    repo = _make_repo(tmp_path)
+    parent_id = "unavailable-resume-parent"
+    parent = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
+    seat = parent.path
+    tracked_bytes = b"parent tracked bytes\n"
+    untracked_bytes = b"parent untracked bytes\n"
+    (seat / "tracked.txt").write_bytes(tracked_bytes)
+    (seat / "parent-untracked.txt").write_bytes(untracked_bytes)
+    parent.release()
+    _write_seat_holder_record(parent_id, repo, parent, state="blocked")
+
+    reclaimer = goalflight_worktree_pool.acquire_worktree_seat(repo, "unavailable-reclaimer")
+    _write_seat_holder_record(
+        "unavailable-reclaimer",
+        repo,
+        reclaimer,
+        state="complete",
+        worktree_reclaimed_dispatch_id=parent_id,
+        worktree_keep_ref=reclaimer.keep_ref,
+        worktree_quarantine_ref=reclaimer.quarantine_branch,
+    )
+    reclaimer.release()
+
+    args = _resume_args(parent_id, "unavailable-resume-child", repo, seat)
+    monkeypatch.setattr(
+        goalflight_dispatch,
+        "_worktree_occupancy_before_reset",
+        lambda _args: (lambda *_args, **_kwargs: True),
+    )
+    acquire = goalflight_worktree_pool.acquire_worktree_seat
+    unavailable_once = True
+
+    def unavailable_for_recorded_seat(*call_args, **kwargs):
+        nonlocal unavailable_once
+        if unavailable_once and kwargs.get("occupy_path") == seat:
+            unavailable_once = False
+            raise goalflight_worktree_pool.WorktreeSeatUnavailable(
+                "recorded seat is unavailable",
+                seat_name=seat.name,
+                current_holder="unavailable-reclaimer",
+                flock_held=True,
+            )
+        return acquire(*call_args, **kwargs)
+
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "acquire_worktree_seat",
+        unavailable_for_recorded_seat,
+    )
+    resumed = goalflight_dispatch._bind_dispatch_worktree(args)
+    try:
+        assert _git(resumed.path, "rev-parse", "--abbrev-ref", "HEAD") == (
+            f"worktree/{parent_id}"
+        )
+        assert (resumed.path / "tracked.txt").read_bytes() == tracked_bytes
+        assert (resumed.path / "parent-untracked.txt").read_bytes() == untracked_bytes
+    finally:
+        resumed.release()
+
+
+def test_resume_relocates_when_recorded_seat_has_a_branch_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "1")
+    repo = _make_repo(tmp_path)
+    parent_id = "branch-mismatch-resume-parent"
+    reclaimer_id = "branch-mismatch-reclaimer"
+    parent = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
+    seat = parent.path
+    (seat / "parent-dirty.txt").write_text("recover this file\n", encoding="utf-8")
+    parent.release()
+    _write_seat_holder_record(parent_id, repo, parent, state="blocked")
+
+    reclaimer = goalflight_worktree_pool.acquire_worktree_seat(
+        repo,
+        reclaimer_id,
+        occupy_path=seat,
+        expected_prior_dispatch_id=parent_id,
+    )
+    _write_seat_holder_record(
+        reclaimer_id,
+        repo,
+        reclaimer,
+        state="complete",
+        worktree_reclaimed_dispatch_id=parent_id,
+        worktree_keep_ref=reclaimer.keep_ref,
+        worktree_quarantine_ref=reclaimer.quarantine_branch,
+    )
+    goalflight_dispatch._release_unlaunched_worktree_seat(reclaimer, reclaimer_id)
+    assert _git(seat, "rev-parse", "--abbrev-ref", "HEAD") == (
+        f"worktree/{reclaimer_id}"
+    )
+
+    monkeypatch.setattr(
+        goalflight_dispatch,
+        "_worktree_occupancy_before_reset",
+        lambda _args: (lambda *_args, **_kwargs: True),
+    )
+    resumed = goalflight_dispatch._bind_dispatch_worktree(
+        _resume_args(parent_id, "branch-mismatch-resume-child", repo, seat)
+    )
+    try:
+        assert resumed.path == seat
+        assert _git(seat, "rev-parse", "--abbrev-ref", "HEAD") == (
+            f"worktree/{parent_id}"
+        )
+        assert (seat / "parent-dirty.txt").read_text(encoding="utf-8") == (
+            "recover this file\n"
+        )
+    finally:
+        resumed.release()
+
+
+def test_resume_restores_dirty_tree_on_new_sparse_seat_for_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "2")
+    repo = _make_repo(tmp_path)
+    excluded = repo / "nested" / "excluded.txt"
+    excluded.parent.mkdir()
+    excluded.write_text("sparse checkout omits this\n", encoding="utf-8")
+    _git(repo, "add", "nested/excluded.txt")
+    _git(repo, "commit", "-m", "add sparse checkout fixture")
+    _git(repo, "config", "extensions.worktreeConfig", "true")
+    pattern = tmp_path / "seat-sparse.pattern"
+    pattern.write_text("/*\n!/nested/\n", encoding="utf-8")
+    capacity = tmp_path / "capacity.local.json"
+    capacity.write_text(
+        json.dumps(
+            {
+                "worktrees_per_repo": 2,
+                "seat_cow_templates": {str(repo): False},
+                "seat_sparse_pattern_files": {str(repo): str(pattern)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GOALFLIGHT_CAPACITY_CONF", str(capacity))
+
+    parent_id = "sparse-recovery-parent"
+    parent = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
+    seat = parent.path
+    dirty_bytes = b"recovered dirty worker file\x00\xff\n"
+    (seat / "resume-note.txt").write_bytes(dirty_bytes)
+    parent.release()
+    _write_seat_holder_record(parent_id, repo, parent, state="blocked")
+
+    reclaimer_id = "sparse-recovery-reclaimer"
+    reclaimer = goalflight_worktree_pool.acquire_worktree_seat(
+        repo,
+        reclaimer_id,
+        occupy_path=seat,
+        expected_prior_dispatch_id=parent_id,
+    )
+    assert reclaimer.quarantine_branch
+    _write_seat_holder_record(
+        reclaimer_id,
+        repo,
+        reclaimer,
+        state="running",
+        live=True,
+        worktree_reclaimed_dispatch_id=parent_id,
+        worktree_keep_ref=reclaimer.keep_ref,
+        worktree_quarantine_ref=reclaimer.quarantine_branch,
+    )
+
+    monkeypatch.setattr(
+        goalflight_dispatch,
+        "_worktree_occupancy_before_reset",
+        lambda _args: (lambda *_args, **_kwargs: True),
+    )
+    resumed = None
+    try:
+        resumed = goalflight_dispatch._bind_dispatch_worktree(
+            _resume_args(parent_id, "sparse-recovery-child", repo, seat)
+        )
+        assert resumed.created
+        assert resumed.path != seat
+        assert _git(resumed.path, "rev-parse", "--abbrev-ref", "HEAD") == (
+            f"worktree/{parent_id}"
+        )
+        assert _git(resumed.path, "config", "--get", "core.sparseCheckout") == "true"
+        assert not (resumed.path / "nested" / "excluded.txt").exists()
+        worker = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from pathlib import Path; import sys; "
+                "sys.stdout.buffer.write(Path('resume-note.txt').read_bytes())",
+            ],
+            cwd=resumed.path,
+            stdout=subprocess.PIPE,
+            check=True,
+        )
+        assert worker.stdout == dirty_bytes
+    finally:
+        if resumed is not None:
+            resumed.release()
+        reclaimer.release()
+
+
+def test_sparse_recovery_refusal_removes_new_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "2")
+    repo = _make_repo(tmp_path)
+    excluded = repo / "nested" / "excluded.txt"
+    excluded.parent.mkdir()
+    excluded.write_text("sparse checkout omits this\n", encoding="utf-8")
+    _git(repo, "add", "nested/excluded.txt")
+    _git(repo, "commit", "-m", "add sparse checkout fixture")
+    _git(repo, "config", "extensions.worktreeConfig", "true")
+    pattern = tmp_path / "seat-sparse.pattern"
+    pattern.write_text("/*\n!/nested/\n", encoding="utf-8")
+    capacity = tmp_path / "capacity.local.json"
+    capacity.write_text(
+        json.dumps(
+            {
+                "worktrees_per_repo": 2,
+                "seat_cow_templates": {str(repo): False},
+                "seat_sparse_pattern_files": {str(repo): str(pattern)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GOALFLIGHT_CAPACITY_CONF", str(capacity))
+
+    parent_id = "sparse-refusal-parent"
+    parent = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
+    seat = parent.path
+    (seat / "resume-note.txt").write_bytes(b"preserve this\n")
+    parent.release()
+    _write_seat_holder_record(parent_id, repo, parent, state="blocked")
+
+    reclaimer = goalflight_worktree_pool.acquire_worktree_seat(
+        repo,
+        "sparse-refusal-reclaimer",
+        occupy_path=seat,
+        expected_prior_dispatch_id=parent_id,
+    )
+    _write_seat_holder_record(
+        "sparse-refusal-reclaimer",
+        repo,
+        reclaimer,
+        state="running",
+        live=True,
+        worktree_reclaimed_dispatch_id=parent_id,
+        worktree_keep_ref=reclaimer.keep_ref,
+        worktree_quarantine_ref=reclaimer.quarantine_branch,
+    )
+    monkeypatch.setattr(
+        goalflight_dispatch,
+        "_worktree_occupancy_before_reset",
+        lambda _args: (lambda *_args, **_kwargs: True),
+    )
+
+    def refuse_sparse_restore(path: Path, **_kwargs) -> None:
+        (path / "partial-restore.txt").write_text("partial\n", encoding="utf-8")
+        raise goalflight_worktree_pool.WorktreeSeatResetRefused(
+            "simulated recovery restore refusal"
+        )
+
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "_restore_quarantined_worktree",
+        refuse_sparse_restore,
+    )
+    try:
+        with pytest.raises(
+            goalflight_worktree_pool.WorktreeSeatResetRefused,
+            match="simulated recovery restore refusal",
+        ):
+            goalflight_dispatch._bind_dispatch_worktree(
+                _resume_args(parent_id, "sparse-refusal-child", repo, seat)
+            )
+        assert not (seat.parent / "s-2").exists()
+        assert goalflight_worktree_pool._worktree_checking_out_branch(
+            repo, f"worktree/{parent_id}"
+        ) is None
+        assert _git(seat, "rev-parse", "--abbrev-ref", "HEAD") == (
+            "worktree/sparse-refusal-reclaimer"
+        )
+        parent_record = goalflight_ledger.read_record(parent_id)
+        assert parent_record is not None
+        assert parent_record["worktree_quarantine_ref"] == reclaimer.quarantine_branch
+        failed_seat = goalflight_worktree_pool.worktree_seat_lock_path(
+            repo, "s-2"
+        )
+        failure_record = goalflight_worktree_pool._unregistered_lock_metadata(
+            failed_seat
+        )
+        assert failure_record["dispatch_id"] == "sparse-refusal-child"
+        assert failure_record["reconciliation_required"] is True
+        assert "simulated recovery restore refusal" in failure_record[
+            "reconciliation_reason"
+        ]
+    finally:
+        reclaimer.release()
+
+
+def test_gc_reclaims_expired_terminal_seat_and_resume_relocates_from_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "2")
+    monkeypatch.setenv("GOALFLIGHT_CAPACITY_CONF", os.devnull)
+    monkeypatch.setenv("GOALFLIGHT_SEAT_ARCHIVE_DIR", str(tmp_path / "seat-archive"))
+    repo = _make_repo(tmp_path)
+    (repo / ".gitignore").write_text("*.local\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "ignore local files")
+    monkeypatch.chdir(repo)
+    parent_id = "expired-resume-parent"
+    initial = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
+    seat = initial.path
+    (seat / "reclaimed.local").write_text("ignored bytes\n", encoding="utf-8")
+    (seat / "worker-progress.txt").write_text("committed work\n", encoding="utf-8")
+    _git(seat, "add", "worker-progress.txt")
+    _git(seat, "commit", "-qm", "worker progress")
+    head = _git(seat, "rev-parse", "HEAD^{commit}")
+    finish_seat_holder(initial)
+    _rewrite_seat_holder_as_dead(repo, seat.name, parent_id)
+    ended_at = (
+        dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1, hours=1)
+    ).isoformat()
+    goalflight_ledger.write_record(
+        {
+            "schema": goalflight_ledger.SCHEMA,
+            "dispatch_id": parent_id,
+            "agent": "codex",
+            "engine": "codex",
+            "state": "blocked",
+            "terminal_state": "blocked",
+            "worker_pid": 2147483647,
+            "worker_identity": {
+                "pid": 2147483647,
+                "start_token": "exited-test-worker",
+            },
+            "project_root": str(repo),
+            "worker_cwd": str(seat),
+            "worktree_id": seat.name,
+            "worktree_path": str(seat),
+            "worktree_branch": f"worktree/{parent_id}",
+            "worktree_head": head,
+            "resume_mode": "resume",
+            "ended_at": ended_at,
+            "updated_at": ended_at,
+        }
+    )
+
+    ledger_dir = goalflight_ledger.runs_dir(create=False)
+    listed, error = goalflight_worktree_gc.list_worktrees(repo)
+    assert error is None
+    candidate = next(item for item in listed if Path(item["path"]) == seat)
+    main_path = goalflight_worktree_gc.main_worktree_path(repo)
+    current_checkout, current_error = goalflight_worktree_gc.current_checkout_path(repo)
+    entry = goalflight_worktree_gc.classify(
+        repo,
+        candidate,
+        into="main",
+        ledger_dir=ledger_dir,
+        main_path=main_path,
+        current_checkout=current_checkout,
+        current_error=current_error,
+        process_cwd_census=lambda: [],
+    )
+    assert entry["decision"] == "remove", entry
+    goalflight_worktree_gc.apply_removals(
+        repo,
+        [entry],
+        into="main",
+        ledger_dir=ledger_dir,
+        main_path=main_path,
+        current_checkout=current_checkout,
+        current_error=current_error,
+        process_cwd_census=lambda: [],
+        fresh_process_cwd_census=lambda: [],
+    )
+    assert entry["outcome"] == "removed", entry.get("reason")
+    assert not seat.exists()
+    parent_record = goalflight_ledger.read_record(parent_id)
+    archive_path = Path(parent_record["worktree_ignored_archive"])
+    assert archive_path.is_file()
+
+    goalflight_dispatch._validate_resume_worktree_source(
+        parent_id, parent_record, seat
+    )
+    args = SimpleNamespace(
+        worktree="HEAD",
+        parent_dispatch_id=parent_id,
+        dispatch_id="expired-resume-child",
+        project_root=str(repo),
+        worktree_root=str(repo / "worktrees" / "relocated-pool"),
+        cwd=str(seat),
+        skip_seat_reset=True,
+        in_place=False,
+        controller_label=None,
+        _worktree_seat=None,
+    )
+    monkeypatch.setattr(
+        goalflight_dispatch,
+        "_worktree_occupancy_before_reset",
+        lambda _args: (lambda _path, _prior=None: True),
+    )
+    lease = goalflight_dispatch._resume_recycled_worktree_in_place(
+        args,
+        project_root=repo,
+        parent_dispatch_id=parent_id,
+        recovery_refs=goalflight_dispatch._resume_recovery_refs_for_parent(
+            repo, parent_id
+        ),
+    )
+    try:
+        assert lease.path != seat
+        assert lease.path.is_dir()
+        assert _git(lease.path, "rev-parse", "HEAD^{commit}") == head
+        assert (lease.path / "worker-progress.txt").read_text(encoding="utf-8") == (
+            "committed work\n"
+        )
+        assert not (lease.path / "reclaimed.local").exists()
+        assert str(archive_path) in args._resume_ignored_restore_notice
+        assert "not restored into the relocated checkout" in (
+            args._resume_ignored_restore_notice
+        )
+        assert "restore it manually if needed" in args._resume_ignored_restore_notice
+        assert archive_path.is_file()
+    finally:
+        lease.release()
 
 
 def test_pinned_resume_missing_checkout_never_relocates_while_flock_is_held(
@@ -5526,13 +9183,6 @@ def test_pinned_resume_missing_checkout_never_relocates_while_flock_is_held(
     args.cwd = str(seat.relative_to(repo))
     cwd_before = args.cwd
     pin_before = args.worktree_pin_holder
-    monkeypatch.setattr(
-        goalflight_dispatch,
-        "_resume_recycled_worktree_in_place",
-        lambda *_args, **_kwargs: pytest.fail(
-            "pinned resume attempted worktree recovery while the path is held"
-        ),
-    )
     proc, release, lock_path = _start_flock_holder(
         tmp_path, repo, seat, "missing-seat-holder", record_ledger=False
     )
@@ -5542,10 +9192,8 @@ def test_pinned_resume_missing_checkout_never_relocates_while_flock_is_held(
         with pytest.raises(goalflight_dispatch.DispatchUsageError) as exc_info:
             goalflight_dispatch._admit_dispatch_worktree(args)
         message = str(exc_info.value)
-        assert clock.elapsed < 0.12
-        assert message.count("missing-seat-holder") == 1
-        assert "flock_liveness=held" in message
-        assert "holder_liveness=unknown" in message
+        assert clock.elapsed <= args.capacity_wait_s + 1e-9
+        assert "refusing to prune its registration" in message
         assert args.cwd == cwd_before
         assert args.worktree_pin_holder == pin_before
         assert claim.read_bytes() == claim_before
@@ -5601,7 +9249,12 @@ def test_resume_refuses_recorded_branch_owned_by_another_dispatch(
     )
 
     try:
-        _assert_pinned_resume_refusal(args, repo, old_seat, "reclaimer", monkeypatch)
+        with pytest.raises(
+            goalflight_worktree_pool.WorktreeCwdRefused,
+            match=r"root lineage branch worktree/other-dispatch",
+        ):
+            goalflight_dispatch._admit_dispatch_worktree(args)
+        assert not (old_seat.parent / "s-2").exists()
     finally:
         reclaimer.release()
 
@@ -5644,10 +9297,46 @@ def test_dispatch_quarantines_dirty_seat_instead_of_destroying(
     monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "1")
     repo = _make_repo(tmp_path)
     env = _env(tmp_path, seats=1)
-    abandoned = goalflight_worktree_pool.acquire_worktree_seat(repo, "abandoned")
-    (abandoned.path / "tracked.txt").write_text("abandoned edit\n", encoding="utf-8")
-    (abandoned.path / "abandoned.txt").write_text("preserve me\n", encoding="utf-8")
-    finish_seat_holder(abandoned)
+    dirty_writer = (
+        "from pathlib import Path; "
+        "Path('tracked.txt').write_text('abandoned edit\\n'); "
+        "Path('abandoned.txt').write_text('preserve me\\n'); "
+        "print('!BLOCKED: abandoned — stopped with finished work', flush=True)"
+    )
+    first = subprocess.run(
+        _dispatch_cmd(
+            tmp_path,
+            repo,
+            "abandoned",
+            sys.executable,
+            "-c",
+            dirty_writer,
+        ),
+        cwd=str(repo),
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+    )
+    first_output = first.stdout + first.stderr
+    assert first.returncode == 0, first_output
+    first_launch = _launched_payload(first.stdout)
+    assert first_launch.get("worktree_seat") == "s-1", first_launch
+    terminal_deadline = time.time() + 10
+    record = None
+    while time.time() < terminal_deadline:
+        record = goalflight_ledger.read_record("abandoned")
+        if (
+            isinstance(record, dict)
+            and record.get("terminal_state") == "blocked"
+            and record.get("unharvested_work") is True
+        ):
+            break
+        time.sleep(0.05)
+    assert isinstance(record, dict), "terminal dispatch record was not written"
+    assert record.get("terminal_state") == "blocked", record
+    assert record.get("unharvested_work") is True, record
 
     marker = tmp_path / "second-ready"
     worker = (
@@ -5689,6 +9378,87 @@ def test_dispatch_quarantines_dirty_seat_instead_of_destroying(
     assert len(branches) == 1, branches
     assert "s-1" in branches[0]
     assert _git(repo, "show", f"{branches[0]}:abandoned.txt") == "preserve me"
+    keep_refs = _git(
+        repo,
+        "for-each-ref",
+        "--format=%(refname)",
+        f"refs/{goalflight_worktree_pool.KEEP_REF_PREFIX}/abandoned",
+    ).splitlines()
+    dirty_ref = next((ref for ref in keep_refs if "/dirty-" in ref), None)
+    assert dirty_ref is not None, keep_refs
+    assert _git(repo, "show", f"{dirty_ref}:tracked.txt") == "abandoned edit"
+    assert _git(repo, "show", f"{dirty_ref}:abandoned.txt") == "preserve me"
+
+
+@pytest.mark.parametrize(
+    "obstacle",
+    ["index_lock", "blocked_holder"],
+    ids=["stale-index-lock", "blocked-holder"],
+)
+def test_dispatch_tries_next_seat_after_unavailable_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    obstacle: str,
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "2")
+    repo = _make_repo(tmp_path)
+    env = _env(tmp_path, seats=2)
+    env["GOALFLIGHT_WORKTREES_PER_REPO"] = "2"
+
+    first = goalflight_worktree_pool.acquire_worktree_seat(repo, "first-holder")
+    first_path = first.path
+    first.release()
+    index_lock = Path(
+        _git(first_path, "rev-parse", "--absolute-git-dir")
+    ) / "index.lock"
+    if obstacle == "index_lock":
+        _write_terminal_seat_record("first-holder", repo, first_path)
+        index_lock.write_text("left by an interrupted writer\n", encoding="utf-8")
+    else:
+        _write_seat_holder_record(
+            "first-holder",
+            repo,
+            first,
+            state="blocked",
+            live=True,
+            ended_at=goalflight_ledger.utc_now(),
+        )
+
+    marker = tmp_path / f"{obstacle}-fallback.ran"
+    worker = (
+        "from pathlib import Path; "
+        f"Path({str(marker)!r}).touch(); "
+        f"print('COMPLETE: fallback-{obstacle} — ok', flush=True)"
+    )
+    command = _dispatch_cmd(
+        tmp_path,
+        repo,
+        f"fallback-{obstacle}",
+        sys.executable,
+        "-c",
+        worker,
+    )
+    command.remove("--launch-detached")
+    command.insert(command.index("--"), "--foreground")
+    proc = subprocess.run(
+        command,
+        cwd=str(repo),
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+    )
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0, combined
+    launched = _launched_payload(proc.stdout)
+    assert launched.get("worktree_seat") == "s-2", launched
+    assert marker.is_file(), combined
+    assert _git(first_path, "rev-parse", "--abbrev-ref", "HEAD") == (
+        "worktree/first-holder"
+    )
+    if obstacle == "index_lock":
+        assert index_lock.is_file()
 
 
 def test_cwd_without_worktree_does_not_acquire_a_seat(
@@ -6529,6 +10299,239 @@ def test_explicit_project_root_cwd_allocates_captive_seat(
         if lease is not None:
             lease.release()
         goalflight_dispatch._release_worktree_occupancy_lock(args)
+
+
+@pytest.mark.parametrize("shape", ["bash", "acp"])
+def test_main_impl_prelaunch_failure_discards_root_occupancy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    repo = _make_repo(tmp_path)
+    env = _env(tmp_path, seats=2)
+    _apply_env(monkeypatch, env)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(goalflight_dispatch, "_admit_dispatch_disk_floor", lambda: True)
+    monkeypatch.setattr(goalflight_dispatch, "_prepare_attempt_controller_registration", lambda *_a, **_k: None)
+    acquired_registration: list[bool] = []
+    original_prepare = goalflight_dispatch._prepare_attempt_worktree_occupancy
+
+    def prepare_and_observe(args):
+        result = original_prepare(args)
+        lock = getattr(args, "_worktree_occupancy_lock", None)
+        assert lock is not None
+        identity = goalflight_worktree_pool._registered_lock_identity(
+            goalflight_worktree_pool.worktree_path_lock_path(Path(lock.path)),
+            registry_root=goalflight_worktree_pool._git_common_dir(repo),
+        )
+        acquired_registration.append(identity is not None)
+        return result
+
+    monkeypatch.setattr(goalflight_dispatch, "_prepare_attempt_worktree_occupancy", prepare_and_observe)
+
+    if shape == "acp":
+        monkeypatch.setattr(goalflight_dispatch, "_refuse_static_account_configuration", lambda *_a, **_k: None)
+        monkeypatch.setattr(goalflight_dispatch, "_resolve_launch_account_env", lambda *_a, **_k: (_ for _ in ()).throw(goalflight_dispatch.DispatchUsageError("injected prelaunch failure")))
+        monkeypatch.setattr(goalflight_dispatch, "_refuse_launch_model_policy", lambda *_a, **_k: None)
+        argv = ["--shape", "acp", "--agent", "claude", "--prompt", "test", "--cwd", str(repo), "--in-place", "--unregistered-forced", "--dispatch-id", "prelaunch-acp"]
+    else:
+        monkeypatch.setattr(goalflight_dispatch, "_acquire_capacity", lambda *_a, **_k: (_ for _ in ()).throw(SystemExit(73)))
+        argv = ["--shape", "bash", "--agent", "test-dispatch", "--cwd", str(repo), "--in-place", "--unregistered-forced", "--dispatch-id", "prelaunch-bash", "--", sys.executable, "-c", "pass"]
+
+    if shape == "bash":
+        with pytest.raises(SystemExit) as raised:
+            goalflight_dispatch._main_impl(argv)
+        assert raised.value.code == 73
+    else:
+        assert goalflight_dispatch._main_impl(argv) == 64
+    assert acquired_registration == [True]
+    assert goalflight_worktree_pool._repo_clean_report(repo).clean
+
+
+def test_in_process_acp_worker_return_keeps_occupancy_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    env = _env(tmp_path, seats=2)
+    _apply_env(monkeypatch, env)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(goalflight_dispatch, "_admit_dispatch_disk_floor", lambda: True)
+    monkeypatch.setattr(goalflight_dispatch, "_prepare_attempt_controller_registration", lambda *_a, **_k: None)
+    monkeypatch.setattr(goalflight_dispatch, "_refuse_static_account_configuration", lambda *_a, **_k: None)
+    monkeypatch.setattr(goalflight_dispatch, "_refuse_launch_model_policy", lambda *_a, **_k: None)
+    monkeypatch.setattr(goalflight_dispatch, "_resolve_launch_account_env", lambda *_a, **_k: {})
+    monkeypatch.setattr(goalflight_dispatch, "_validate_claude_auth_before_attempt", lambda *_a, **_k: None)
+
+    def return_stalled_runner(coro):
+        frame = coro.cr_frame
+        runner_cfg = frame.f_locals["cfg"]
+        runner_cfg._dispatch_args._worker_spawn_attempted = True
+        coro.close()
+        return {
+            "dispatch_id": "acp-stalled-registration",
+            "state": "stalled",
+            "worker_alive": True,
+            "worker_still_alive": True,
+            "worker_pid": 424242,
+        }
+
+    monkeypatch.setattr(goalflight_dispatch.asyncio, "run", return_stalled_runner)
+    argv = [
+        "--shape", "acp", "--agent", "claude", "--prompt", "stalled",
+        "--cwd", str(repo), "--in-place", "--foreground",
+        "--unregistered-forced", "--dispatch-id", "acp-stalled-registration",
+    ]
+    goalflight_dispatch._main_impl(argv)
+    lock_path = goalflight_worktree_pool.worktree_path_lock_path(repo)
+    assert goalflight_worktree_pool._registered_lock_identity(
+        lock_path, registry_root=goalflight_worktree_pool._git_common_dir(repo)
+    ) is not None
+
+
+@pytest.mark.parametrize("state", ["complete", "failed", "cancelled"])
+def test_terminal_in_place_acp_releases_occupancy_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    repo = _make_repo(tmp_path)
+    env = _env(tmp_path, seats=2)
+    _apply_env(monkeypatch, env)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(goalflight_dispatch, "_admit_dispatch_disk_floor", lambda: True)
+    monkeypatch.setattr(goalflight_dispatch, "_prepare_attempt_controller_registration", lambda *_a, **_k: None)
+    monkeypatch.setattr(goalflight_dispatch, "_refuse_static_account_configuration", lambda *_a, **_k: None)
+    monkeypatch.setattr(goalflight_dispatch, "_refuse_launch_model_policy", lambda *_a, **_k: None)
+    monkeypatch.setattr(goalflight_dispatch, "_resolve_launch_account_env", lambda *_a, **_k: {})
+    monkeypatch.setattr(goalflight_dispatch, "_validate_claude_auth_before_attempt", lambda *_a, **_k: None)
+
+    def return_terminal_runner(coro):
+        runner_cfg = coro.cr_frame.f_locals["cfg"]
+        runner_cfg._dispatch_args._worker_spawn_attempted = True
+        goalflight_ledger.write_record({
+            "dispatch_id": "acp-terminal-registration",
+            "project_root": str(repo),
+            "worker_cwd": str(repo),
+            "worker_pid": 424242,
+            "state": state,
+            "worker_alive": False,
+            "worker_still_alive": False,
+        })
+        coro.close()
+        return {
+            "dispatch_id": "acp-terminal-registration",
+            "state": state,
+            "worker_alive": False,
+            "worker_still_alive": False,
+            "worker_pid": 424242,
+        }
+
+    monkeypatch.setattr(goalflight_dispatch.asyncio, "run", return_terminal_runner)
+    argv = [
+        "--shape", "acp", "--agent", "claude", "--prompt", "terminal",
+        "--cwd", str(repo), "--in-place", "--foreground",
+        "--unregistered-forced", "--dispatch-id", "acp-terminal-registration",
+    ]
+    goalflight_dispatch._main_impl(argv)
+    lock_path = goalflight_worktree_pool.worktree_path_lock_path(repo)
+    assert goalflight_worktree_pool._registered_lock_identity(
+        lock_path, registry_root=goalflight_worktree_pool._git_common_dir(repo)
+    ) is None
+
+
+def test_terminal_resume_cwd_releases_nonseat_occupancy_registration(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    scratch = tmp_path / "scratch-checkout"
+    _git(repo, "worktree", "add", "--detach", str(scratch), "HEAD")
+    lock = goalflight_worktree_pool.try_acquire_worktree_path_lock(
+        scratch, "resume-cwd-terminal"
+    )
+    lock_path = goalflight_worktree_pool.worktree_path_lock_path(scratch)
+    args = SimpleNamespace(
+        _worktree_occupancy_lock=lock,
+        dispatch_id="resume-cwd-terminal",
+        project_root=str(repo),
+        controller_label=None,
+        worktree_root=None,
+    )
+    goalflight_ledger.write_record({
+        "dispatch_id": "resume-cwd-terminal",
+        "project_root": str(repo),
+        "worker_cwd": str(scratch),
+        "state": "complete",
+        "worker_alive": False,
+        "worker_still_alive": False,
+    })
+
+    goalflight_dispatch._release_worktree_occupancy_after_attempt(
+        args, worker_spawn_attempted=True
+    )
+
+    assert goalflight_worktree_pool._registered_lock_identity(
+        lock_path, registry_root=goalflight_worktree_pool._git_common_dir(repo)
+    ) is None
+    assert lock_path.is_file()
+    _git(repo, "worktree", "remove", "--force", str(scratch))
+
+
+def test_finish_ledger_releases_terminal_resume_registration_only_after_worker_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = {
+        "dispatch_id": "resume-terminal-hook",
+        "state": "complete",
+        "worker_still_alive": False,
+    }
+    released: list[tuple] = []
+    monkeypatch.setattr(goalflight_ledger, "cmd_finish", lambda _args: 0)
+    monkeypatch.setattr(goalflight_ledger, "read_record", lambda _dispatch_id: record)
+    monkeypatch.setattr(
+        goalflight_dispatch,
+        "_release_terminal_canonical_occupancy_registration",
+        lambda *args, **kwargs: released.append((args, kwargs)),
+    )
+
+    goalflight_dispatch._finish_ledger(
+        "resume-terminal-hook", "complete", "resume complete", worker_still_alive=False
+    )
+    goalflight_dispatch._finish_ledger(
+        "resume-terminal-hook", "complete", "resume still live", worker_still_alive=True
+    )
+
+    assert len(released) == 1
+    assert released[0][0] == ("resume-terminal-hook",)
+    assert released[0][1]["worker_still_alive"] is False
+
+
+def test_detached_acp_child_prelaunch_discards_parent_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    env = _env(tmp_path, seats=2)
+    _apply_env(monkeypatch, env)
+    monkeypatch.chdir(repo)
+    lock = goalflight_worktree_pool.try_acquire_worktree_path_lock(
+        repo, "detached-child-prelaunch"
+    )
+    child_fd = os.dup(lock.fileno())
+    os.set_inheritable(child_fd, True)
+    monkeypatch.setenv(goalflight_worktree_pool.OCCUPANCY_LOCK_FD_ENV, str(child_fd))
+    monkeypatch.setattr(goalflight_dispatch, "_admit_dispatch_disk_floor", lambda: True)
+    monkeypatch.setattr(goalflight_dispatch, "_prepare_attempt_controller_registration", lambda *_a, **_k: None)
+    monkeypatch.setattr(goalflight_dispatch, "_refuse_static_account_configuration", lambda *_a, **_k: None)
+    monkeypatch.setattr(goalflight_dispatch, "_refuse_launch_model_policy", lambda *_a, **_k: None)
+    monkeypatch.setattr(goalflight_dispatch, "_resolve_launch_account_env", lambda *_a, **_k: (_ for _ in ()).throw(goalflight_dispatch.DispatchUsageError("injected detached prelaunch failure")))
+
+    try:
+        assert goalflight_dispatch._main_impl([
+            "--shape", "acp", "--agent", "claude", "--prompt", "test",
+            "--cwd", str(repo), "--in-place", "--acp-detached-child",
+            "--unregistered-forced", "--dispatch-id", "detached-child-prelaunch",
+        ]) == 64
+        assert goalflight_worktree_pool._registered_lock_identity(
+            goalflight_worktree_pool.worktree_path_lock_path(repo),
+            registry_root=goalflight_worktree_pool._git_common_dir(repo),
+        ) is None
+    finally:
+        lock.release()
 
 
 def _assert_acp_resume_admission_keeps_parent_occupancy(
@@ -8097,8 +12100,223 @@ def test_completion_refusal_leaves_seat_occupant_unchanged(
     assert (seat / "keep-me.txt").read_text(encoding="utf-8") == "still here\n"
 
 
+def _finish_registered_occupancy(repo: Path, dispatch_id: str) -> Path:
+    """Finish a seat and leave its occupancy lock file registered."""
+    lease = goalflight_worktree_pool.acquire_worktree_seat(repo, dispatch_id)
+    occupancy = goalflight_worktree_pool.try_acquire_worktree_path_lock(
+        lease.path, dispatch_id
+    )
+    occupancy.release()
+    path = lease.path
+    finish_seat_holder(lease)
+    return path
+
+
+def test_dispatcher_self_heals_canonical_lock_from_managed_seat_context(
+    tmp_path: Path,
+) -> None:
+    """A terminal main-checkout lock is healed when dispatch starts in a seat."""
+    repo = _make_repo(tmp_path)
+    env = _env(tmp_path, seats=2)
+    controller_seat = goalflight_worktree_pool.acquire_worktree_seat(
+        repo, "controller-seat"
+    )
+    dispatch_id = "finished-in-place"
+    lock = goalflight_worktree_pool.try_acquire_worktree_path_lock(
+        repo, dispatch_id
+    )
+    lock_path = goalflight_worktree_pool.worktree_path_lock_path(repo)
+    lock.release()
+    lock_path.write_text(
+        json.dumps({
+            "dispatch_id": dispatch_id,
+            "pid": 2**30,
+            "start_token": "exited-in-place-worker",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    goalflight_ledger.write_record({
+        "dispatch_id": dispatch_id,
+        "project_root": str(repo),
+        "worker_cwd": str(repo),
+        "state": "complete",
+        "worker_pid": 2**30,
+        "worker_identity": {
+            "pid": 2**30,
+            "start_token": "exited-in-place-worker",
+        },
+        "worker_still_alive": False,
+    })
+    assert goalflight_worktree_pool._repo_clean_report(controller_seat.path).clean
+
+    marker = tmp_path / "dispatcher-cwd"
+    worker = (
+        "from pathlib import Path; import os; "
+        f"Path({str(marker)!r}).write_text(os.getcwd(), encoding='utf-8')"
+    )
+    payload: dict = {}
+    try:
+        proc = subprocess.run(
+            _dispatch_cmd(tmp_path, repo, "after-finished-in-place", sys.executable, "-c", worker),
+            cwd=str(controller_seat.path),
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+        combined = proc.stdout + proc.stderr
+        assert proc.returncode == 0, combined
+        payload = _launched_payload(proc.stdout)
+        assert payload.get("dispatch_id") == "after-finished-in-place", combined
+        seat = Path(payload["worktree_path"]).resolve()
+        assert seat == (repo / "worktrees" / "s-2").resolve(), payload
+        assert not lock_path.exists(), combined
+        assert "repo_not_clean" not in combined, combined
+        deadline = time.time() + 10
+        while time.time() < deadline and not marker.exists():
+            time.sleep(0.05)
+        assert marker.exists(), combined
+        assert Path(marker.read_text(encoding="utf-8")).resolve() == seat
+    finally:
+        _kill_launch_pids(payload)
+        controller_seat.release()
+
+
+def _kill_launch_pids(payload: dict) -> None:
+    for key in ("worker_pid", "watcher_pid", "caffeinate_pid"):
+        pid = payload.get(key)
+        if not pid:
+            continue
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except (ProcessLookupError, OSError, ValueError):
+            pass
+
+
+def test_unclean_admin_lock_skip_launches_next_seat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unclean admin lock is a skip. The next seat still launches once."""
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "2")
+    repo = _make_repo(tmp_path)
+    env = _env(tmp_path, seats=2)
+    stale = _finish_registered_occupancy(repo, "stale-admin-lock")
+    kept = _finish_registered_occupancy(repo, "kept-seat")
+    shutil.rmtree(stale)
+    report = goalflight_worktree_pool._repo_clean_report(repo)
+    assert not report.clean
+    assert any("admin_not_clean" in item for item in report.items), report.items
+    marker = tmp_path / "unclean-next-cwd"
+    worker = (
+        "from pathlib import Path; import os; "
+        f"Path({str(marker)!r}).write_text(os.getcwd(), encoding='utf-8')"
+    )
+    payload: dict = {}
+    try:
+        proc = subprocess.run(
+            _dispatch_cmd(
+                tmp_path,
+                repo,
+                "unclean-admin-next",
+                sys.executable,
+                "-c",
+                worker,
+            ),
+            cwd=str(repo),
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+        combined = proc.stdout + proc.stderr
+        assert proc.returncode == 0, combined
+        launch_lines = [
+            line
+            for line in proc.stdout.splitlines()
+            if line.startswith("DISPATCH-LAUNCHED ")
+        ]
+        assert len(launch_lines) == 1, proc.stdout
+        payload = json.loads(launch_lines[0][len("DISPATCH-LAUNCHED ") :])
+        assert payload["dispatch_id"] == "unclean-admin-next"
+        seat = Path(payload["worktree_path"]).resolve()
+        assert seat == kept.resolve(), (seat, kept)
+        assert seat.name == "s-2"
+        deadline = time.time() + 10
+        while time.time() < deadline and not marker.exists():
+            time.sleep(0.05)
+        assert marker.exists(), combined
+        assert Path(marker.read_text(encoding="utf-8")).resolve() == seat
+        for forbidden in (
+            "repo_not_clean",
+            "refusing",
+            "NOT LAUNCHED",
+            "operator must inspect",
+        ):
+            assert forbidden not in combined, (forbidden, combined)
+        assert combined.count("WARN: skipped worktree seats:") == 1, combined
+        assert "launch continues" in combined
+        assert "s-1" in combined
+        assert f"dispatched {payload['dispatch_id']}" in proc.stderr
+    finally:
+        _kill_launch_pids(payload)
+
+
+def test_unclean_admin_lock_refusal_spawns_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real refusal names the unclean lock and does not start a worker."""
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "1")
+    repo = _make_repo(tmp_path)
+    env = _env(tmp_path, seats=1)
+    stale = _finish_registered_occupancy(repo, "only-unclean-admin")
+    shutil.rmtree(stale)
+    report = goalflight_worktree_pool._repo_clean_report(repo)
+    assert not report.clean
+    assert any("admin_not_clean" in item for item in report.items), report.items
+    marker = tmp_path / "refused-cwd"
+    worker = (
+        "from pathlib import Path; import os; "
+        f"Path({str(marker)!r}).write_text(os.getcwd(), encoding='utf-8')"
+    )
+    payload: dict = {}
+    try:
+        proc = subprocess.run(
+            _dispatch_cmd(
+                tmp_path,
+                repo,
+                "unclean-admin-refused",
+                sys.executable,
+                "-c",
+                worker,
+            ),
+            cwd=str(repo),
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+        combined = proc.stdout + proc.stderr
+        assert proc.returncode == 2, combined
+        assert "DISPATCH-LAUNCHED" not in proc.stdout, proc.stdout
+        assert "DISPATCH-START" not in proc.stdout, proc.stdout
+        assert "repo_not_clean" in combined, combined
+        assert "refusing to git worktree add" in combined, combined
+        assert "launch continues" not in combined, combined
+        assert not (repo / "worktrees" / "s-2").exists()
+        for line in proc.stdout.splitlines():
+            if line.startswith("DISPATCH-LAUNCHED "):
+                payload = json.loads(line[len("DISPATCH-LAUNCHED ") :])
+        time.sleep(0.4)
+        assert not marker.exists(), combined
+    finally:
+        _kill_launch_pids(payload)
+
+
 def test_skipped_worktree_seats_are_visible_on_stderr_and_status() -> None:
-    """Skipped seats are printed and stored on the prelaunch status document."""
+    """A continued launch warns. A real refusal still prints the skip JSON."""
     rows = (("s-1", "stale_registration"),)
     args = SimpleNamespace(
         dispatch_id="skip-visible",
@@ -8123,16 +12341,48 @@ def test_skipped_worktree_seats_are_visible_on_stderr_and_status() -> None:
     ]
     assert payloads == [
         {"skipped_worktree_seats": [{"reason": "stale_registration", "seat": "s-1"}]},
-        {"skipped_worktree_seats": [{"reason": "stale_registration", "seat": "s-1"}]},
     ]
     assert (
-        "goalflight_dispatch: skipped worktree seats: s-1=stale_registration"
+        "goalflight_dispatch: WARN: skipped worktree seats: "
+        "s-1=stale_registration; launch continues"
         in text
     )
+    assert text.count("WARN: skipped worktree seats:") == 1
     metadata = goalflight_dispatch._prelaunch_status_metadata(args)
     assert metadata["skipped_worktree_seats"] == [
         {"seat": "s-1", "reason": "stale_registration"}
     ]
+    assert "seat_skip_detail" not in metadata
+
+
+def test_skipped_worktree_seat_status_is_bounded_by_rows_and_bytes() -> None:
+    args = SimpleNamespace(
+        dispatch_id="bounded-skip-status",
+        agent="codex",
+        shape="bash",
+        _skipped_worktree_seats=[
+            {"seat": f"s-{index}", "reason": "r" * 900}
+            for index in range(20)
+        ]
+    )
+    metadata = goalflight_dispatch._prelaunch_status_metadata(args)
+    encoded = json.dumps(metadata["skipped_worktree_seats"], ensure_ascii=False).encode()
+    assert len(metadata["skipped_worktree_seats"]) <= 12
+    assert len(encoded) <= 4096
+    assert len(metadata["skipped_worktree_seats"]) < 20
+    launch_rows, launch_more = goalflight_dispatch._bounded_skipped_worktree_seat_rows(
+        [
+            {"seat": f"s-{index}", "reason": "stale"}
+            for index in range(20)
+        ]
+    )
+    assert len(launch_rows) == 12
+    assert launch_more == 8
+    shown, more = goalflight_dispatch._bounded_skipped_worktree_seat_rows(
+        [{"seat": "s-1", "reason": "x" * 10000}]
+    )
+    assert shown == [{"seat": "s-1", "reason": "x" * 1024}]
+    assert more == 0
 
 
 def test_recovery_keep_and_quarantine_refs_include_nanosecond_stamps(
@@ -8418,7 +12668,7 @@ def test_resume_restores_deleted_and_renamed_paths_exactly(
         resumed.release()
 
 
-def test_resume_selects_newest_quarantine_snapshot_by_ref_time(
+def test_resume_ignores_newer_quarantine_in_another_lineage_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "1")
@@ -8433,9 +12683,9 @@ def test_resume_selects_newest_quarantine_snapshot_by_ref_time(
     _write_seat_holder_record(parent_id, repo, parent, state="blocked")
 
     keep_ref = f"refs/goalflight/keep/{parent_id}/head"
-    stale_ref = (
+    newer_lineage_ref = (
         f"refs/heads/goalflight/quarantine/s-1-{parent_id}-"
-        "20000101T000000000000Z"
+        "20400101T000000000000Z"
     )
     latest_ref = (
         f"refs/heads/goalflight/quarantine/s-1-{parent_id}-"
@@ -8474,7 +12724,7 @@ def test_resume_selects_newest_quarantine_snapshot_by_ref_time(
     latest_commit = _git(
         repo, "commit-tree", latest_tree, "-p", head, "-m", "latest snapshot"
     )
-    _git(repo, "update-ref", stale_ref, stale_commit)
+    _git(repo, "update-ref", newer_lineage_ref, stale_commit)
     _git(repo, "update-ref", latest_ref, latest_commit)
 
     reclaimer_id = "z-latest-reclaimer"
@@ -8492,7 +12742,7 @@ def test_resume_selects_newest_quarantine_snapshot_by_ref_time(
     goalflight_ledger.write_record(
         {
             "schema": goalflight_ledger.SCHEMA,
-            "dispatch_id": "a-older-reclaimer",
+            "dispatch_id": "a-newer-reclaimer",
             "agent": "codex",
             "engine": "codex",
             "state": "complete",
@@ -8500,29 +12750,15 @@ def test_resume_selects_newest_quarantine_snapshot_by_ref_time(
             "project_root": str(repo),
             "worktree_reclaimed_dispatch_id": parent_id,
             "worktree_keep_ref": keep_ref,
-            "worktree_quarantine_ref": stale_ref,
+            "worktree_quarantine_ref": newer_lineage_ref,
         }
     )
 
-    args = SimpleNamespace(
-        worktree="HEAD",
-        parent_dispatch_id=parent_id,
-        dispatch_id="snapshot-order-child",
-        project_root=str(repo),
-        cwd=str(seat),
-        skip_seat_reset=True,
-        in_place=False,
-        controller_label=None,
-        _worktree_seat=None,
-    )
-    resumed = goalflight_dispatch._bind_dispatch_worktree(args)
-    try:
-        assert (seat / "latest.txt").read_bytes() == b"latest snapshot\n"
-        assert _git(seat, "rev-parse", "HEAD") == head
-        assert _git(repo, "rev-parse", "--verify", f"{stale_ref}^{{commit}}") == stale_commit
-        assert _git(repo, "rev-parse", "--verify", f"{latest_ref}^{{commit}}") == latest_commit
-    finally:
-        resumed.release()
+    assert goalflight_dispatch._resume_recovery_refs_for_parent(
+        repo, parent_id
+    ) == [keep_ref, latest_ref]
+    assert _git(repo, "rev-parse", "--verify", f"{newer_lineage_ref}^{{commit}}") == stale_commit
+    assert _git(repo, "rev-parse", "--verify", f"{latest_ref}^{{commit}}") == latest_commit
 
 
 def test_failed_recycled_restore_leaves_seat_allocatable(
@@ -8618,7 +12854,7 @@ def test_failed_recycled_restore_leaves_seat_allocatable(
         retry.release()
 
 
-def test_restored_recovery_snapshot_does_not_block_later_resume(
+def test_resume_of_resume_falls_back_to_its_branch_tip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "1")
@@ -8649,48 +12885,6 @@ def test_restored_recovery_snapshot_does_not_block_later_resume(
     )
     reclaimer.release()
 
-    restore_verified = False
-    restore = goalflight_worktree_pool._restore_quarantined_worktree
-    git = goalflight_worktree_pool._git
-    git_proc = goalflight_worktree_pool._git_proc
-
-    def verify_before_restore_marker(path: Path, **kwargs) -> None:
-        nonlocal restore_verified
-        restore(path, **kwargs)
-        restore_verified = True
-
-    def create_marker_only_after_restore(path: Path, *args, **kwargs):
-        if args and args[0] == "update-ref" and "refs/goalflight/restored/" in str(args[1]):
-            assert restore_verified
-            assert args[-1] == ""
-        return git(path, *args, **kwargs)
-
-    def fail_marker_post_write_verification(path: Path, *args, **kwargs):
-        if args and args[0] == "rev-parse" and any(
-            "refs/goalflight/restored/" in str(arg) for arg in args
-        ):
-            return subprocess.CompletedProcess(
-                ["git", *args],
-                1,
-                stdout="",
-                stderr="simulated marker verification failure",
-            )
-        return git_proc(path, *args, **kwargs)
-
-    monkeypatch.setattr(
-        goalflight_worktree_pool,
-        "_restore_quarantined_worktree",
-        verify_before_restore_marker,
-    )
-    monkeypatch.setattr(
-        goalflight_worktree_pool, "_git", create_marker_only_after_restore
-    )
-    monkeypatch.setattr(
-        goalflight_worktree_pool,
-        "_git_proc",
-        fail_marker_post_write_verification,
-    )
-
     first_args = SimpleNamespace(
         worktree="HEAD",
         parent_dispatch_id=parent_id,
@@ -8704,14 +12898,6 @@ def test_restored_recovery_snapshot_does_not_block_later_resume(
     )
     first = goalflight_dispatch._bind_dispatch_worktree(first_args)
     try:
-        marker_refs = _git(
-            repo,
-            "for-each-ref",
-            "--format=%(refname)",
-            f"refs/goalflight/restored/{parent_id}/",
-        ).splitlines()
-        assert len(marker_refs) == 1
-        assert marker_refs[0].rsplit("/", 1)[-1].split("-", 1)[0].isdecimal()
         assert _git(seat, "rev-parse", "HEAD") == saved_head
         assert (seat / "preserved.txt").read_text(encoding="utf-8") == "recovered work\n"
         (seat / "child-commit.txt").write_text("new child work\n", encoding="utf-8")
@@ -8741,6 +12927,9 @@ def test_restored_recovery_snapshot_does_not_block_later_resume(
     )
     child_record = goalflight_ledger.read_record("consumed-snapshot-child")
     assert child_record is not None
+    assert goalflight_dispatch._resume_recovery_refs_for_parent(
+        repo, "consumed-snapshot-child"
+    ) == []
     goalflight_dispatch._validate_resume_worktree_source(
         "consumed-snapshot-child", child_record, seat
     )
@@ -8754,61 +12943,38 @@ def test_restored_recovery_snapshot_does_not_block_later_resume(
         second.release()
 
 
-def test_keep_snapshot_order_uses_nanosecond_stamps_within_one_second(
+def test_resume_ignores_unrecorded_snapshots_and_restore_markers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(tmp_path / "state"))
     repo = _make_repo(tmp_path)
     monkeypatch.chdir(repo)
-    parent_id = "ref-time-parent"
+    parent_id = "unrecorded-snapshot-parent"
     parent = goalflight_worktree_pool.acquire_worktree_seat(repo, parent_id)
     seat = parent.path
     head = _git(seat, "rev-parse", "HEAD")
-    tree = _git(repo, "rev-parse", f"{head}^{{tree}}")
     parent.release()
     _write_seat_holder_record(parent_id, repo, parent, state="blocked")
-
-    def commit_at(date: str, message: str) -> str:
-        env = {
-            **os.environ,
-            "GIT_AUTHOR_DATE": date,
-            "GIT_COMMITTER_DATE": date,
-        }
-        return subprocess.run(
-            ["git", "commit-tree", tree, "-p", head, "-m", message],
-            cwd=repo,
-            env=env,
-            text=True,
-            stdout=subprocess.PIPE,
-            check=True,
-        ).stdout.strip()
-
-    stale_commit = commit_at("2030-01-01T00:00:00+0000", "newer commit, older ref")
-    current_commit = commit_at("2000-01-01T00:00:00+0000", "older commit, newer ref")
-    same_second = 1_900_000_000_000_000_000
-    stale_stamp = same_second + 100_000_000
-    restored_stamp = same_second + 500_000_000
-    current_stamp = same_second + 800_000_000
-    assert stale_stamp // 1_000_000_000 == current_stamp // 1_000_000_000
-    stale_ref = (
-        f"refs/goalflight/keep/{parent_id}/head-{stale_stamp}-{stale_commit[:12]}"
+    stamp = time.time_ns()
+    _git(
+        repo,
+        "update-ref",
+        f"refs/goalflight/keep/{parent_id}/head-{stamp}-{head[:12]}",
+        head,
     )
-    current_ref = (
-        f"refs/goalflight/keep/{parent_id}/head-{current_stamp}-{current_commit[:12]}"
+    _git(
+        repo,
+        "update-ref",
+        f"refs/goalflight/restored/{parent_id}/{stamp}-{head[:12]}",
+        head,
     )
-    restore_marker = (
-        f"refs/goalflight/restored/{parent_id}/{restored_stamp}-{head[:12]}"
+    _git(
+        repo,
+        "update-ref",
+        f"refs/heads/goalflight/quarantine/s-1-{parent_id}-{stamp}",
+        head,
     )
-    for ref, commit in (
-        (stale_ref, stale_commit),
-        (current_ref, current_commit),
-        (restore_marker, head),
-    ):
-        _git(repo, "update-ref", ref, commit, "")
 
-    refs = goalflight_dispatch._resume_recovery_refs_for_parent(repo, parent_id)
-    assert refs[0] == current_ref
-    assert stale_ref not in refs
+    assert goalflight_dispatch._resume_recovery_refs_for_parent(repo, parent_id) == []
 
 
 def test_branch_refusal_does_not_clean_untracked_files_first(
@@ -8867,17 +13033,19 @@ def test_reclaimed_read_only_resume_prompt_names_the_new_checkout(
             args.dispatch_id,
             agent="codex",
             resume_cwd_notice=args._resume_cwd_notice,
+            read_only=True,
         )
         text = Path(assembled).read_text(encoding="utf-8")
         assert f"Your previous checkout path {old_path} was reclaimed" in text
         assert f"you are now in {new_path}" in text
         assert f"do not read {old_path}" in text
+        assert goalflight_dispatch.COMMIT_CUSTODY_PREAMBLE not in text
     finally:
         if hold is not None:
             hold.release()
 
 
-def test_resume_discovers_recovery_refs_without_reclaimer_ledger_row(
+def test_resume_ignores_recovery_refs_not_recorded_on_its_own_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "1")
@@ -8908,9 +13076,7 @@ def test_resume_discovers_recovery_refs_without_reclaimer_ledger_row(
     _git(repo, "update-ref", keep_ref, head)
     _git(repo, "update-ref", quarantine_ref, commit)
 
-    refs = goalflight_dispatch._resume_recovery_refs_for_parent(repo, parent_id)
-    assert keep_ref in refs
-    assert quarantine_ref in refs
+    assert goalflight_dispatch._resume_recovery_refs_for_parent(repo, parent_id) == []
 
 
 def test_raw_read_only_command_gets_a_writer_seat(
@@ -9533,6 +13699,59 @@ def test_release_seat_clean_integrated_dispatch_releases_and_allows_reuse(
         next_lease.release()
 
 
+def test_release_seat_reclaims_preboot_holder_and_worker(
+    tmp_path: Path,
+    isolated_pool_state,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_PIDFILE_DIR", str(tmp_path / "pidfiles"))
+    monkeypatch.setattr(goalflight_compat.sys, "platform", "darwin")
+    monkeypatch.setattr(goalflight_compat, "_current_boot_time", lambda: 1000.0)
+    repo, seat, record, lock_path = _make_release_seat_dispatch(
+        tmp_path, "release-preboot-holder"
+    )
+    preboot_identity = {"pid": 2147483647, "start_token": "darwin:900:0"}
+    lock_payload = json.loads(lock_path.read_text(encoding="utf-8"))
+    lock_payload.update(preboot_identity)
+    lock_path.write_text(json.dumps(lock_payload, sort_keys=True) + "\n", encoding="utf-8")
+    record.update(worker_pid=preboot_identity["pid"], worker_identity=preboot_identity)
+    goalflight_ledger.write_record(record)
+
+    code, result = _release_seat_command("release-preboot-holder")
+
+    assert code == 0 and result["status"] == "released", result
+    assert lock_path.read_text(encoding="utf-8") == ""
+    assert seat.exists()
+
+
+def test_pool_reclaims_preboot_holder_when_other_checks_pass(
+    tmp_path: Path,
+    isolated_pool_state,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_WORKTREE_SEATS", "1")
+    monkeypatch.setattr(goalflight_compat.sys, "platform", "darwin")
+    monkeypatch.setattr(goalflight_compat, "_current_boot_time", lambda: 1000.0)
+    repo, seat, record, lock_path = _make_release_seat_dispatch(
+        tmp_path, "pool-preboot-holder"
+    )
+    preboot_identity = {"pid": 2147483647, "start_token": "darwin:900:0"}
+    lock_payload = json.loads(lock_path.read_text(encoding="utf-8"))
+    lock_payload.update(preboot_identity)
+    lock_path.write_text(json.dumps(lock_payload, sort_keys=True) + "\n", encoding="utf-8")
+    record.update(worker_pid=preboot_identity["pid"], worker_identity=preboot_identity)
+    goalflight_ledger.write_record(record)
+
+    lease = goalflight_worktree_pool.acquire_worktree_seat(repo, "pool-preboot-reuse")
+    try:
+        assert lease.path == seat
+        assert json.loads(lock_path.read_text(encoding="utf-8"))["dispatch_id"] == (
+            "pool-preboot-reuse"
+        )
+    finally:
+        lease.release()
+
+
 def test_release_seat_serializes_with_codex_resume_claim_revalidation(
     tmp_path: Path, isolated_pool_state, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -9597,7 +13816,7 @@ def test_release_seat_serializes_with_codex_resume_claim_revalidation(
         )
 
 
-def test_release_seat_refuses_tracked_changes(
+def test_release_seat_pins_tracked_changes_before_releasing(
     tmp_path: Path, isolated_pool_state, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("GOALFLIGHT_PIDFILE_DIR", str(tmp_path / "pidfiles"))
@@ -9608,10 +13827,12 @@ def test_release_seat_refuses_tracked_changes(
 
     code, result = _release_seat_command("release-dirty")
 
-    assert code == 1 and result["reason_code"] == "tracked_changes", result
-    assert (seat / "tracked.txt").read_text(encoding="utf-8") == "dirty\n"
-    assert goalflight_ledger.read_record("release-dirty").get("seat_release") is None
-    assert json.loads(lock_path.read_text(encoding="utf-8"))["dispatch_id"] == "release-dirty"
+    assert code == 0 and result["status"] == "released", result
+    quarantine_ref = result["quarantine_ref"]
+    assert _git(repo, "show", f"{quarantine_ref}:tracked.txt") == "dirty"
+    assert (seat / "tracked.txt").read_text(encoding="utf-8") == "base\n"
+    assert goalflight_ledger.read_record("release-dirty")["worktree_quarantine_ref"] == quarantine_ref
+    assert lock_path.read_text(encoding="utf-8") == ""
 
 
 @pytest.mark.parametrize("identity", ("missing", "dead"))
@@ -9670,9 +13891,7 @@ def test_release_refuses_live_seat_cwd_without_live_lock_identity(
         )
 
         assert not released
-        assert (
-            "identity_unknown" if identity == "missing" else "worker_cwd_live"
-        ) in reason
+        assert "worker_cwd_live" in reason
         assert callback_calls == []
         assert marker.read_text(encoding="utf-8") == "preserve active work\n"
     finally:
@@ -9743,7 +13962,7 @@ def test_release_refuses_destructive_callback_when_cwd_census_is_unknown(
     assert marker.read_text(encoding="utf-8") == "preserve active work\n"
 
 
-def test_release_seat_missing_identity_refuses_before_checkout_callback(
+def test_release_seat_resolves_missing_lock_identity_from_terminal_record(
     tmp_path: Path,
     isolated_pool_state,
     monkeypatch: pytest.MonkeyPatch,
@@ -9757,22 +13976,14 @@ def test_release_seat_missing_identity_refuses_before_checkout_callback(
     lock_payload.pop("start_token", None)
     lock_path.write_text(json.dumps(lock_payload, sort_keys=True) + "\n", encoding="utf-8")
     (seat / "must-not-reset.txt").write_text("retain this work\n", encoding="utf-8")
-    callback_calls: list[Path] = []
-    monkeypatch.setattr(
-        goalflight_worktree_pool,
-        "_prepare_seat_checkout",
-        lambda path, **_kwargs: callback_calls.append(path),
-    )
-
     code, result = _release_seat_command("release-missing-identity")
 
-    assert code == 1 and result["reason_code"] == "seat_holder_unavailable", result
-    assert "identity_unknown" in result["reason"]
-    assert callback_calls == []
-    assert (seat / "must-not-reset.txt").read_text(encoding="utf-8") == "retain this work\n"
-    assert json.loads(lock_path.read_text(encoding="utf-8"))["dispatch_id"] == (
-        "release-missing-identity"
+    assert code == 0 and result["status"] == "released", result
+    assert _git(repo, "show", f"{result['quarantine_ref']}:must-not-reset.txt") == (
+        "retain this work"
     )
+    assert not (seat / "must-not-reset.txt").exists()
+    assert lock_path.read_text(encoding="utf-8") == ""
 
 
 def test_release_seat_native_dead_holder_with_occupied_census_skips_callback(
@@ -9917,6 +14128,47 @@ def test_release_seat_refuses_unmerged_branch(
     assert (seat / "branch-only.txt").exists()
     assert goalflight_ledger.read_record("release-unmerged").get("seat_release") is None
     assert json.loads(lock_path.read_text(encoding="utf-8"))["dispatch_id"] == "release-unmerged"
+
+
+def test_release_seat_accepts_work_pinned_under_heads_keep(
+    tmp_path: Path, isolated_pool_state, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_PIDFILE_DIR", str(tmp_path / "pidfiles"))
+    repo, seat, _record, lock_path = _make_release_seat_dispatch(
+        tmp_path, "release-pinned-branch"
+    )
+    head = _git(seat, "rev-parse", "HEAD^{commit}")
+    _git(repo, "update-ref", "refs/heads/keep/release-pinned-branch", head)
+
+    code, result = _release_seat_command("release-pinned-branch")
+
+    assert code == 0 and result["status"] == "released", result
+    assert goalflight_ledger.read_record("release-pinned-branch")["seat_release"][
+        "status"
+    ] == "released"
+    assert lock_path.read_text(encoding="utf-8") == ""
+
+
+def test_release_seat_retains_journal_terminal_without_worker_identity(
+    tmp_path: Path, isolated_pool_state, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GOALFLIGHT_PIDFILE_DIR", str(tmp_path / "pidfiles"))
+    repo, seat, _record, lock_path = _make_release_seat_dispatch(
+        tmp_path, "release-no-ledger"
+    )
+    goalflight_ledger.record_path("release-no-ledger").unlink()
+
+    code, result = _release_seat_command(
+        "release-no-ledger", "--project-root", str(repo)
+    )
+
+    assert code == 1 and result["reason_code"] == "seat_holder_unavailable", result
+    assert "identity_unknown" in result["reason"]
+    assert seat.is_dir()
+    assert goalflight_ledger.read_record("release-no-ledger") is None
+    assert json.loads(lock_path.read_text(encoding="utf-8"))["dispatch_id"] == (
+        "release-no-ledger"
+    )
 
 
 def test_release_seat_refuses_non_owner(

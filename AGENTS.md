@@ -42,12 +42,17 @@
   available, then repository `SKILL.md`, then only the `commands/*.md` and
   `protocols/*.md` files referenced by the invoked command.
 - **Remote / multi-node workers (fleet).** To dispatch a worker on another machine
-  over SSH — including a remote **Claude** worker via `claude-acp` — see
-  `docs/fleet.md`: node registration, the per-worker install/auth recipe, and
-  `goalflight_fleet.py dispatch`. Remote Claude needs a headless subscription token
-  on the node (`claude setup-token` → `CLAUDE_CODE_OAUTH_TOKEN` in the node env,
-  ferried to the detached worker); full recipe: docs/fleet.md "Remote Claude worker
-  (claude-acp) end-to-end". Local Claude worker surfaces (loop / one-shot):
+  over SSH, see `docs/fleet.md` for node registration and the
+  `goalflight_fleet.py dispatch` command. Remote Claude workers are disabled by
+  owner policy. An export in a shell startup file reaches every non-interactive
+  SSH shell, so any `set` or `env` there prints the credential. If a node's
+  `~/.zshenv` has the export line from the old recipe, delete it and revoke that
+  token because it may already be in logs. `~/.zprofile` and `~/.zshrc` are not
+  sourced for `ssh host cmd`, so moving the line there is not a fix for workers;
+  delete it. Re-enabling them needs a launcher that reads the secret from a mode
+  `0600` file at spawn time and applies it only to the `claude` exec's environment,
+  never exporting it into the worker shell; that launcher is not built in this
+  change. Local Claude worker surfaces (loop / one-shot):
   `protocols/dispatch-routing.md` "Claude worker surfaces".
 - For tests of orchestrator generalization, use a nondestructive task: run doctor,
   make a compact plan, check capacity, launch one read-only worker, and summarize
@@ -123,14 +128,13 @@ responsibility:
 selection_json="$(python3 scripts/dispatch_watcher_gate.py --review-pattern '<pattern-1>' --review-pattern '<pattern-2>')"
 ```
 
-The policy's `required_untracked_modules` are gitignored local-only tests. A
-green selector requires every declared path to exist in the checkout. Prefer
+The policy's `optional_untracked_modules` are gitignored local-only tests. The
+selector includes each declared path when present and ignores it when absent,
+so a clean clone can select a gate. When local-only coverage is needed, prefer
 copying `tests/python/ext/` from the main checkout into the dedicated gate
-worktree before selecting because that keeps the module inventory with the
-isolated gate environment. If that is unavailable, run the selector in the main
-checkout, where the selector itself is read-only. The selector's error lists
-missing paths and gives this remedy. Do not run a test suite in the main
-checkout because tests can reset live worktree seats.
+worktree before selecting. If that is unavailable, run the selector in the main
+checkout, where the selector itself is read-only. Do not run a test suite in the
+main checkout because tests can reset live worktree seats.
 
 After the gate run, remove the copied directory; using a throwaway gate
 worktree and removing it wholesale avoids leaving stale local-only files in a

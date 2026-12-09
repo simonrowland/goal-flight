@@ -51,9 +51,11 @@ def _fake_argv(monkeypatch, argv_by_pid: dict[int, list[str]]) -> None:
     monkeypatch.setattr(R, "_process_argv", lambda pid: argv_by_pid.get(pid))
 
 
-def _ps_python_row(pid: int, *, uid: int | None = None, comm: str = "python3") -> str:
+def _ps_python_row(
+    pid: int, *, uid: int | None = None, state: str = "S", comm: str = "python3",
+) -> str:
     owner = os.getuid() if uid is None else uid
-    return f"{pid} {owner} {comm}"
+    return f"{pid} {owner} {state} {comm}"
 
 
 def _ps_liveness_available(pid: int) -> bool:
@@ -191,6 +193,35 @@ def test_unreadable_non_candidates_do_not_poison_the_scan(monkeypatch) -> None:
 
     assert R.listener_processes_by_nonce(Path("/repos/mine")) == {}
     assert calls == [401], calls
+
+
+def test_zombie_python_does_not_make_listener_scan_unknown(monkeypatch) -> None:
+    listing = _ps_python_row(405, state="Z") + "\n" + _ps_python_row(406) + "\n"
+    monkeypatch.setattr(
+        R.subprocess,
+        "run",
+        lambda *a, **k: type("P", (), {"stdout": listing})(),
+    )
+    argv_calls: list[int] = []
+
+    def fake_argv(pid: int) -> list[str] | None:
+        argv_calls.append(pid)
+        if pid == 405:
+            return None
+        return [
+            "python3", "/s/goalflight_messages.py", "listen",
+            "--project-root", "/repos/mine", "--lease-nonce", DEAD,
+        ]
+
+    monkeypatch.setattr(R, "_process_argv", fake_argv)
+    monkeypatch.setattr(R.goalflight_compat, "process_start_identity", _fake_identity)
+    monkeypatch.setattr(R, "_known_lease_nonces", lambda _root: {DEAD})
+
+    seen = R.orphaned_listeners(Path("/repos/mine"))
+
+    assert seen["known"] is True, seen
+    assert seen["orphans"] == [], seen
+    assert argv_calls == [406], argv_calls
 
 
 def test_unreadable_candidate_makes_the_scan_unknown(monkeypatch) -> None:

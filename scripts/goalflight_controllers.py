@@ -41,6 +41,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(ROOT))
 
 import goalflight_journal
+import goalflight_checkout_guard
 import goalflight_session_status as sessions
 import goalflight_task
 import goalflight_wake
@@ -1253,6 +1254,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    goalflight_checkout_guard.warn_if_dev_checkout(checkout_root=ROOT)
     parser = build_parser()
     args = parser.parse_args(argv)
     if not isinstance(args.idle_hours, (int, float)) or args.idle_hours <= 0:

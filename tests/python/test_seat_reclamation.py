@@ -5,6 +5,8 @@ import asyncio
 import fcntl
 import hashlib
 import os
+import random
+import shutil
 import subprocess
 import sys
 import time
@@ -52,6 +54,544 @@ def _move_seat_to_legacy(repo, path, slot):
     registry["locks"][pool._lock_registry_key(legacy_lock)] = entry
     registry_path.write_text(json.dumps(registry))
     return legacy_path
+
+
+def _quarantine_diff_git(repo, *args, env=None, input_bytes=None):
+    result = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        env=env,
+        input=input_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            f"git {' '.join(args)} failed: "
+            f"{result.stderr.decode('utf-8', 'replace') or result.stdout.decode('utf-8', 'replace')}"
+        )
+    return result
+
+
+def _old_quarantine_diff_accepts(repo, paths, env, *, runner=subprocess.run):
+    """The pre-batching per-path decision, retained as a differential oracle."""
+    for path in paths:
+        command = ["git", "diff", "--quiet", "--no-ext-diff", "--", path]
+        if isinstance(path, str) and any("\udc80" <= char <= "\udcff" for char in path):
+            command = [os.fsencode(argument) for argument in command]
+        try:
+            result = runner(
+                command,
+                cwd=repo,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        except subprocess.SubprocessError:
+            return False
+        if result.returncode != 0:
+            return False
+    return True
+
+
+def _new_quarantine_diff_accepts(repo, paths, env):
+    try:
+        pool._verify_quarantine_paths(repo, paths, env=env)
+    except pool.WorktreeSeatResetRefused as exc:
+        return False, str(exc)
+    return True, ""
+
+
+def test_quarantine_raw_diff_matches_old_per_path_decision(tmp_path, monkeypatch):
+    repo = _make_repo(tmp_path)
+    # The deployed per-path call did not set GIT_LITERAL_PATHSPECS.
+    oracle_env = os.environ.copy()
+    oracle_env.pop("GIT_LITERAL_PATHSPECS", None)
+    literal_env = {**oracle_env, "GIT_LITERAL_PATHSPECS": "1"}
+    tracked_names = [
+        "modified.txt",
+        "deleted.txt",
+        "type.txt",
+        "mode.txt",
+        "node",
+        "symlink.txt",
+        "conflict.txt",
+        "ignored.bin",
+        "newline\nname.txt",
+        "-leading.txt",
+        ":(exclude)tracked.txt",
+        "note[1]",
+        "note1",
+        "note.txt",
+        "star*name.txt",
+        "starXname.txt",
+        "question?name.txt",
+        "questionXname.txt",
+        "back\\slash.txt",
+        "trailing/child.txt",
+        "filter.txt",
+        "clean-filter.txt",
+        "temp-index.txt",
+        "vanish.txt",
+        "assume.txt",
+        "skip.txt",
+        *[f"mix-{index:03d}.txt" for index in range(32)],
+    ]
+    for name in tracked_names:
+        target = repo / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"base\n")
+    (repo / ".gitignore").write_text("ignored.bin\n", encoding="utf-8")
+    (repo / ".gitattributes").write_text(
+        "filter.txt diff=quarantine-textconv\n"
+        "clean-filter.txt filter=quarantine-clean\n",
+        encoding="utf-8",
+    )
+    (repo / "ignored.bin").write_bytes(b"ignored base\n")
+    _quarantine_diff_git(
+        repo, "config", "filter.quarantine-clean.clean", "sed 's/changed/base/'",
+        env=literal_env,
+    )
+    _quarantine_diff_git(
+        repo, "config", "filter.quarantine-clean.smudge", "cat", env=literal_env
+    )
+    _quarantine_diff_git(
+        repo, "config", "filter.quarantine-clean.required", "true", env=literal_env
+    )
+    _quarantine_diff_git(repo, "add", "--", ".gitignore", ".gitattributes", env=literal_env)
+    _quarantine_diff_git(repo, "add", "-f", "--", "ignored.bin", env=literal_env)
+    _quarantine_diff_git(repo, "add", "--", *tracked_names, env=literal_env)
+    _quarantine_diff_git(repo, "config", "core.filemode", "true", env=literal_env)
+    _quarantine_diff_git(
+        repo, "config", "diff.quarantine-textconv.textconv", "sed 's/base/converted/'",
+        env=literal_env,
+    )
+    _quarantine_diff_git(repo, "config", "diff.external", "false", env=literal_env)
+
+    submodule_source = tmp_path / "submodule-source"
+    submodule_source.mkdir()
+    _quarantine_diff_git(submodule_source, "init", "-b", "main")
+    _quarantine_diff_git(submodule_source, "config", "user.email", "test@example.invalid")
+    _quarantine_diff_git(submodule_source, "config", "user.name", "Test")
+    (submodule_source / "payload.txt").write_text("base\n", encoding="utf-8")
+    _quarantine_diff_git(submodule_source, "add", "payload.txt")
+    _quarantine_diff_git(submodule_source, "commit", "-m", "base")
+    _quarantine_diff_git(
+        repo, "-c", "protocol.file.allow=always", "submodule", "add",
+        str(submodule_source), "submodule", env=literal_env,
+    )
+    _quarantine_diff_git(
+        repo / "submodule", "config", "user.email", "test@example.invalid"
+    )
+    _quarantine_diff_git(repo / "submodule", "config", "user.name", "Test")
+    _quarantine_diff_git(repo, "commit", "-am", "differential fixture", env=literal_env)
+
+    weird_bytes_path = b"nonutf-\xff.txt"
+    weird_bytes_name = os.fsdecode(weird_bytes_path)
+    weird_blob = _quarantine_diff_git(
+        repo, "hash-object", "-w", "--stdin", env=literal_env, input_bytes=b"base\n"
+    ).stdout.strip()
+    add_weird_path = subprocess.run(
+        [b"git", b"update-index", b"--add", b"--cacheinfo",
+         b"100644," + weird_blob + b"," + weird_bytes_path],
+        cwd=repo,
+        env=literal_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    assert add_weird_path.returncode == 0, add_weird_path.stderr
+
+    temp_index = tmp_path / "quarantine.index"
+    real_index = Path(
+        _quarantine_diff_git(repo, "rev-parse", "--git-path", "index")
+        .stdout.decode()
+        .strip()
+    )
+    if not real_index.is_absolute():
+        real_index = repo / real_index
+
+    def fresh_index():
+        shutil.copyfile(real_index, temp_index)
+        return {**oracle_env, "GIT_INDEX_FILE": str(temp_index)}
+
+    def compare(paths, *, setup=None):
+        env = fresh_index()
+        if setup is not None:
+            setup(env)
+        old_accepts = _old_quarantine_diff_accepts(repo, paths, env)
+        new_accepts, message = _new_quarantine_diff_accepts(repo, paths, env)
+        assert new_accepts is old_accepts, (paths, old_accepts, new_accepts, message)
+        if not new_accepts:
+            assert any(repr(path) in message for path in paths), message
+        return new_accepts
+
+    cases = [
+        (
+            "modified.txt",
+            lambda path, _env: path.write_bytes(b"modified\n"),
+            False,
+        ),
+        ("deleted.txt", lambda path, _env: path.unlink(), False),
+        (
+            "type.txt",
+            lambda path, _env: (
+                path.unlink(), path.mkdir(), (path / "child").write_text("x")
+            ),
+            False,
+        ),
+        ("mode.txt", lambda path, _env: path.chmod(0o755), False),
+        (
+            "symlink.txt",
+            lambda path, _env: (path.unlink(), path.symlink_to("target")),
+            False,
+        ),
+        (
+            "ignored.bin",
+            lambda path, _env: path.write_bytes(b"ignored changed\n"),
+            False,
+        ),
+        (
+            "newline\nname.txt",
+            lambda path, _env: path.write_bytes(b"newline changed\n"),
+            False,
+        ),
+        (
+            "-leading.txt",
+            lambda path, _env: path.write_bytes(b"leading changed\n"),
+            False,
+        ),
+        # The exclude-only pathspec still selects the missing indexed byte path.
+        (
+            ":(exclude)tracked.txt",
+            lambda path, _env: path.write_bytes(b"magic changed\n"),
+            False,
+        ),
+        (
+            "filter.txt",
+            lambda path, _env: path.write_bytes(b"textconv changed\n"),
+            False,
+        ),
+        ("vanish.txt", lambda path, _env: path.unlink(), False),
+    ]
+    for name, mutate, expected in cases:
+        target = repo / name
+        try:
+            mutate(target, None)
+            assert compare([name]) is expected
+        finally:
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            elif target.is_symlink() or target.exists():
+                target.unlink()
+            target.write_bytes(b"base\n")
+            target.chmod(0o644)
+
+    note1 = repo / "note1"
+    note1.write_bytes(b"changed through the note[1] pathspec\n")
+    assert not compare(["note[1]"])
+    note1.write_bytes(b"base\n")
+
+    note_lower = repo / "note.txt"
+    note_lower.write_bytes(b"changed through case-insensitive pathspec\n")
+    icase_env = fresh_index()
+    icase_env["GIT_ICASE_PATHSPECS"] = "1"
+    old_accepts = _old_quarantine_diff_accepts(repo, ["NOTE.txt"], icase_env)
+    new_accepts, message = _new_quarantine_diff_accepts(
+        repo, ["NOTE.txt"], icase_env
+    )
+    assert new_accepts is old_accepts is False, message
+    note_lower.write_bytes(b"base\n")
+
+    for pathspec, matching_path in (
+        ("star*name.txt", "starXname.txt"),
+        ("question?name.txt", "questionXname.txt"),
+    ):
+        matching_target = repo / matching_path
+        matching_target.write_bytes(b"changed through wildcard pathspec\n")
+        assert not compare([pathspec])
+        matching_target.write_bytes(b"base\n")
+
+    backslash_path = repo / "back\\slash.txt"
+    backslash_path.write_bytes(b"backslash path changed\n")
+    assert compare(["back\\slash.txt"]) is _old_quarantine_diff_accepts(
+        repo, ["back\\slash.txt"], fresh_index()
+    )
+    backslash_path.write_bytes(b"base\n")
+
+    trailing_child = repo / "trailing" / "child.txt"
+    trailing_child.write_bytes(b"changed beneath trailing slash\n")
+    assert not compare(["trailing/"])
+    trailing_child.write_bytes(b"base\n")
+
+    def replace_file_with_directory_and_edit_late(env):
+        node = repo / "node"
+        node.unlink()
+        node.mkdir()
+        late = node / "late"
+        late.write_bytes(b"staged directory child\n")
+        _quarantine_diff_git(
+            repo, "add", "-A", "--", "node", env=env
+        )
+        late.write_bytes(b"late edit after staging\n")
+
+    node = repo / "node"
+    try:
+        assert not compare(
+            ["node"], setup=replace_file_with_directory_and_edit_late
+        )
+    finally:
+        if node.is_dir():
+            shutil.rmtree(node)
+        node.write_bytes(b"base\n")
+        node.chmod(0o644)
+
+    try:
+        assert not compare([weird_bytes_name])
+    finally:
+        remove_weird_path = subprocess.run(
+            [b"git", b"update-index", b"--force-remove", b"--", weird_bytes_path],
+            cwd=repo,
+            env=literal_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        assert remove_weird_path.returncode == 0, remove_weird_path.stderr
+
+    def stage_and_change_untracked(env):
+        target = repo / "untracked.txt"
+        target.write_bytes(b"staged\n")
+        _quarantine_diff_git(repo, "add", "--", "untracked.txt", env=env)
+        target.write_bytes(b"changed after stage\n")
+
+    try:
+        assert not compare(["untracked.txt"], setup=stage_and_change_untracked)
+    finally:
+        (repo / "untracked.txt").unlink(missing_ok=True)
+
+    def intent_to_add_then_change(env):
+        target = repo / "intent.txt"
+        target.write_bytes(b"intent staged\n")
+        _quarantine_diff_git(repo, "add", "-N", "--", "intent.txt", env=env)
+        target.write_bytes(b"intent changed\n")
+
+    try:
+        assert not compare(["intent.txt"], setup=intent_to_add_then_change)
+    finally:
+        (repo / "intent.txt").unlink(missing_ok=True)
+
+    def conflicting_index(env):
+        _quarantine_diff_git(repo, "update-index", "--force-remove", "--", "conflict.txt", env=env)
+        blob_ids = []
+        for content in (b"base\n", b"ours\n", b"theirs\n"):
+            blob_ids.append(
+                _quarantine_diff_git(repo, "hash-object", "-w", "--stdin", env=env, input_bytes=content)
+                .stdout.decode().strip()
+            )
+        index_info = b"".join(
+            f"100644 {oid} {stage}\tconflict.txt\0".encode()
+            for stage, oid in enumerate(blob_ids, start=1)
+        )
+        _quarantine_diff_git(repo, "update-index", "-z", "--index-info", env=env, input_bytes=index_info)
+
+    assert not compare(["conflict.txt"], setup=conflicting_index)
+
+    submodule_head = _quarantine_diff_git(repo / "submodule", "rev-parse", "HEAD").stdout.decode().strip()
+    submodule_file = repo / "submodule" / "payload.txt"
+    submodule_file.write_text("submodule changed\n", encoding="utf-8")
+    _quarantine_diff_git(repo / "submodule", "add", "payload.txt")
+    _quarantine_diff_git(repo / "submodule", "commit", "-m", "new submodule head")
+    assert not compare(["submodule"])
+    assert not compare(["submodule/"])
+    _quarantine_diff_git(repo / "submodule", "checkout", "--detach", submodule_head)
+
+    nested_repo = repo / "untracked-nested-repo"
+    nested_repo.mkdir()
+    _quarantine_diff_git(nested_repo, "init", "-b", "main")
+    _quarantine_diff_git(
+        nested_repo, "config", "user.email", "test@example.invalid"
+    )
+    _quarantine_diff_git(
+        nested_repo, "config", "user.name", "Test"
+    )
+    (nested_repo / "payload.txt").write_text("nested repository\n", encoding="utf-8")
+    _quarantine_diff_git(nested_repo, "add", "payload.txt")
+    _quarantine_diff_git(nested_repo, "commit", "-m", "nested base")
+    assert compare(["untracked-nested-repo"])
+    assert compare(["untracked-nested-repo/"])
+
+    embedded_repo = repo / "embedded-repo"
+
+    def stage_embedded_repo_then_advance_head(env):
+        embedded_repo.mkdir()
+        _quarantine_diff_git(embedded_repo, "init", "-b", "main")
+        _quarantine_diff_git(
+            embedded_repo, "config", "user.email", "test@example.invalid"
+        )
+        _quarantine_diff_git(
+            embedded_repo, "config", "user.name", "Test"
+        )
+        payload = embedded_repo / "payload.txt"
+        payload.write_text("staged embedded repository\n", encoding="utf-8")
+        _quarantine_diff_git(embedded_repo, "add", "payload.txt")
+        _quarantine_diff_git(embedded_repo, "commit", "-m", "embedded base")
+        _quarantine_diff_git(repo, "add", "--", "embedded-repo", env=env)
+        payload.write_text("advanced embedded repository\n", encoding="utf-8")
+        _quarantine_diff_git(embedded_repo, "add", "payload.txt")
+        _quarantine_diff_git(
+            embedded_repo, "commit", "-m", "advance embedded HEAD"
+        )
+
+    try:
+        assert not compare(
+            ["embedded-repo"], setup=stage_embedded_repo_then_advance_head
+        )
+    finally:
+        shutil.rmtree(embedded_repo, ignore_errors=True)
+
+    clean_filtered = repo / "clean-filter.txt"
+    clean_filtered.write_bytes(b"changed\n")
+    assert compare(["clean-filter.txt"])
+    clean_filtered.write_bytes(b"base\n")
+
+    target = repo / "temp-index.txt"
+    target.write_bytes(b"staged only in temporary index\n")
+    temp_index_env = fresh_index()
+    _quarantine_diff_git(repo, "add", "--", "temp-index.txt", env=temp_index_env)
+    target.write_bytes(b"base\n")
+    old_accepts = _old_quarantine_diff_accepts(repo, ["temp-index.txt"], temp_index_env)
+    new_accepts, message = _new_quarantine_diff_accepts(repo, ["temp-index.txt"], temp_index_env)
+    assert new_accepts is old_accepts is False, message
+    target.write_bytes(b"base\n")
+
+    dirty_empty = repo / "modified.txt"
+    dirty_empty.write_bytes(b"dirty with empty path set\n")
+    empty_env = fresh_index()
+    assert _old_quarantine_diff_accepts(repo, [], empty_env)
+    with monkeypatch.context() as empty_patch:
+        empty_patch.setattr(
+            pool,
+            "_git_proc",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AssertionError("empty verification list must not run Git")
+            ),
+        )
+        assert _new_quarantine_diff_accepts(repo, [], empty_env) == (True, "")
+    dirty_empty.write_bytes(b"base\n")
+
+    for flag, reset_flag, name in (
+        ("--assume-unchanged", "--no-assume-unchanged", "assume.txt"),
+        ("--skip-worktree", "--no-skip-worktree", "skip.txt"),
+    ):
+        _quarantine_diff_git(repo, "update-index", flag, "--", name, env=literal_env)
+        (repo / name).write_bytes(b"hidden index change\n")
+        assert compare([name])
+        with pytest.raises(pool.WorktreeSeatResetRefused) as refusal:
+            pool._precheck_quarantine_worktree(repo, seat_name="differential")
+        assert "hidden index entry" in str(refusal.value) and name in str(refusal.value)
+        (repo / name).write_bytes(b"base\n")
+        _quarantine_diff_git(repo, "update-index", reset_flag, "--", name, env=literal_env)
+
+    seed = 1398
+    rng = random.Random(seed)
+    print(f"quarantine differential seed={seed} random_mixes=300", flush=True)
+    mix_names = [f"mix-{index:03d}.txt" for index in range(32)]
+    for _iteration in range(300):
+        env = fresh_index()
+        selected = rng.sample(mix_names, rng.randrange(0, 7))
+        bystander = next(name for name in mix_names if name not in selected)
+        try:
+            if rng.randrange(2):
+                (repo / bystander).write_bytes(b"outside selected paths\n")
+            for name in selected:
+                target = repo / name
+                operation = rng.choice(("same", "modify", "delete", "mode", "symlink"))
+                if operation == "modify":
+                    target.write_bytes(f"changed-{rng.randrange(1 << 30)}\n".encode())
+                elif operation == "delete":
+                    target.unlink()
+                elif operation == "mode":
+                    target.chmod(0o755)
+                elif operation == "symlink":
+                    target.unlink()
+                    target.symlink_to("mix-target")
+            old_accepts = _old_quarantine_diff_accepts(repo, selected, env)
+            new_accepts, message = _new_quarantine_diff_accepts(repo, selected, env)
+            assert new_accepts is old_accepts, (seed, selected, old_accepts, message)
+            if not new_accepts:
+                assert any(repr(path) in message for path in selected), message
+        finally:
+            for name in {*selected, bystander}:
+                target = repo / name
+                if target.is_symlink() or target.exists():
+                    target.unlink()
+                target.write_bytes(b"base\n")
+                target.chmod(0o644)
+
+    large_paths = [f"absent-{index}" for index in range(100_001)]
+    stub_old_calls = 0
+
+    def clean_git_stub(args, **_kwargs):
+        nonlocal stub_old_calls
+        stub_old_calls += 1
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    assert _old_quarantine_diff_accepts(repo, large_paths, fresh_index(), runner=clean_git_stub)
+    assert stub_old_calls == len(large_paths)
+    raw_diff_calls = []
+
+    def clean_raw_diff_stub(cwd, *args, **kwargs):
+        raw_diff_calls.append((cwd, args, kwargs))
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    monkeypatch.setattr(pool, "_git_proc", clean_raw_diff_stub)
+    assert pool._verify_quarantine_paths(repo, large_paths, env=fresh_index()) is None
+    assert len(raw_diff_calls) == 1
+    assert raw_diff_calls[0][2]["timeout"] == pool.SEAT_RESET_GIT_TIMEOUT_S
+
+
+@pytest.mark.parametrize(
+    "returncode, detail", [(128, "git failed"), (124, "timed out"), (0, "warning")]
+)
+def test_quarantine_batched_diff_fails_closed_on_git_errors(
+    tmp_path, monkeypatch, returncode, detail
+):
+    repo = _make_repo(tmp_path)
+    def failed_git(cwd, *args, **kwargs):
+        assert kwargs["timeout"] == pool.SEAT_RESET_GIT_TIMEOUT_S
+        return subprocess.CompletedProcess(["git", *args], returncode, "", detail)
+
+    monkeypatch.setattr(pool, "_git_proc", failed_git)
+    with pytest.raises(pool.WorktreeSeatResetRefused, match="tracked.txt"):
+        pool._verify_quarantine_paths(repo, ["tracked.txt"], env=os.environ.copy())
+
+
+def test_quarantine_raw_diff_runs_before_pathspec_fallback(tmp_path, monkeypatch):
+    calls = []
+    env = os.environ.copy()
+    for name in (
+        "GIT_ICASE_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_LITERAL_PATHSPECS",
+    ):
+        env.pop(name, None)
+
+    def clean_git(_cwd, *args, **_kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    monkeypatch.setattr(pool, "_git_proc", clean_git)
+    assert pool._verify_quarantine_paths(
+        tmp_path, ["tracked.txt", "note[1]"], env=env
+    ) is None
+    assert calls == [
+        ("diff", "--raw", "-z", "--no-ext-diff", "--no-renames"),
+        ("diff", "--quiet", "--no-ext-diff", "--", "note[1]"),
+    ]
 
 
 def test_terminal_holder_pins_head_and_dirty_files(holder):
@@ -276,14 +816,206 @@ def test_ignored_paths_match_tree_collisions_exactly(
         assert _git(path, "branch", "--show-current") == "worktree/old"
 
 
-def test_ignored_tracked_file_parent_type_clash_is_collision(tmp_path, monkeypatch):
-    def fake_git_nul(_cwd, *args, **_kwargs):
-        return "parent/child\0" if args[0] == "ls-files" else "parent\0"
+def test_ignored_descendant_survives_reset_when_rules_match(holder):
+    repo, path, row = holder
+    ignore_rules = "**/__pycache__/*.pyc\n"
+    (path / ".gitignore").write_text(ignore_rules)
+    _git(path, "add", ".gitignore")
+    _git(path, "commit", "-m", "ignore nested logs")
 
-    monkeypatch.setattr(pool, "_git_nul", fake_git_nul)
+    (repo / ".gitignore").write_text(ignore_rules)
+    target = repo / "docs/evidence/session/run-1/summary.md"
+    target.parent.mkdir(parents=True)
+    target.write_text("target file\n")
+    _git(repo, "add", ".gitignore", "docs/evidence/session/run-1/summary.md")
+    _git(repo, "commit", "-m", "add nested evidence")
+
+    ignored = path / "docs/evidence/session/run-1/__pycache__/attempt.pyc"
+    ignored.parent.mkdir(parents=True)
+    expected = b"ignored output to preserve\x00\xff\n"
+    ignored.write_bytes(expected)
+
+    with pool.acquire_worktree_seat(repo, "next") as lease:
+        assert lease.path == path
+        assert ignored.read_bytes() == expected
+
+
+def test_ignored_path_tracked_at_target_still_refuses(holder):
+    repo, path, row = holder
+    ignore_rules = "docs/evidence/**/*.log\n"
+    (path / ".gitignore").write_text(ignore_rules)
+    _git(path, "add", ".gitignore")
+    _git(path, "commit", "-m", "ignore nested logs")
+
+    (repo / ".gitignore").write_text(ignore_rules)
+    tracked = repo / "docs/evidence/session/run-1/attempt.log"
+    tracked.parent.mkdir(parents=True)
+    tracked.write_text("target file\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "add", "-f", "docs/evidence/session/run-1/attempt.log")
+    _git(repo, "commit", "-m", "track ignored log")
+
+    ignored = path / "docs/evidence/session/run-1/attempt.log"
+    ignored.parent.mkdir(parents=True)
+    expected = b"seat bytes to preserve\n"
+    ignored.write_bytes(expected)
+
+    with pytest.raises(pool.WorktreeSeatResetRefused, match="ignored path"):
+        pool.acquire_worktree_seat(repo, "next")
+    assert ignored.read_bytes() == expected
+    assert _git(path, "branch", "--show-current") == "worktree/old"
+
+
+def test_ignored_path_not_ignored_by_target_rules_still_refuses(holder):
+    repo, path, row = holder
+    ignore_file = path / "docs/evidence/session/.gitignore"
+    ignore_file.parent.mkdir(parents=True)
+    ignore_file.write_text("*.log\n")
+    _git(path, "add", "docs/evidence/session/.gitignore")
+    _git(path, "commit", "-m", "ignore logs")
+
+    target = repo / "docs/evidence/session/run-1/summary.md"
+    target.parent.mkdir(parents=True)
+    target.write_text("target file\n")
+    _git(repo, "add", "docs/evidence/session/run-1/summary.md")
+    _git(repo, "commit", "-m", "remove old ignore rules")
+
+    ignored = path / "docs/evidence/session/run-1/attempt.log"
+    ignored.parent.mkdir(parents=True)
+    expected = b"seat bytes to preserve\n"
+    ignored.write_bytes(expected)
+
     with pytest.raises(pool.WorktreeSeatResetRefused, match="ignored path"):
         pool._refuse_ignored_tree_collisions(
-            tmp_path, head="HEAD", target="target"
+            path,
+            head=_git(path, "rev-parse", "HEAD"),
+            target=_git(repo, "rev-parse", "HEAD"),
+        )
+
+    with pytest.raises(pool.WorktreeSeatResetRefused, match="ignored path"):
+        pool.acquire_worktree_seat(repo, "next")
+    assert ignored.read_bytes() == expected
+    assert _git(path, "branch", "--show-current") == "worktree/old"
+
+
+def test_ignored_path_under_tracked_parent_is_refused(tmp_path, monkeypatch):
+    def fake_git_nul(_cwd, *args, **_kwargs):
+        if args[0] == "ls-files":
+            return "parent/child\0"
+        return "parent\0"
+
+    def fake_git_proc(_cwd, *args, **_kwargs):
+        if args[:3] == ("config", "--bool", "core.ignorecase"):
+            return subprocess.CompletedProcess(["git", *args], 1, stdout="", stderr="")
+        if args[:4] == ("config", "--path", "--get", "core.excludesFile"):
+            return subprocess.CompletedProcess(["git", *args], 1, stdout="", stderr="")
+        raise AssertionError(args)
+
+    monkeypatch.setattr(pool, "_git_nul", fake_git_nul)
+    monkeypatch.setattr(pool, "_git_proc", fake_git_proc)
+    with pytest.raises(pool.WorktreeSeatResetRefused, match="ignored path"):
+        pool._refuse_ignored_tree_collisions(tmp_path, head="HEAD", target="target")
+
+
+@pytest.mark.parametrize(
+    ("ignore_pattern", "tracked_path", "ignored_path"),
+    [
+        ("*.pyc", "a/b", "a/b/c.pyc"),
+        ("out", "out/x", "out"),
+    ],
+)
+def test_forced_checkout_file_directory_conflicts_are_refused(
+    holder, tmp_path, ignore_pattern, tracked_path, ignored_path
+):
+    repo, path, _row = holder
+    (path / ".gitignore").write_text(ignore_pattern + "\n")
+    _git(path, "add", ".gitignore")
+    _git(path, "commit", "-m", "add ignored checkout fixture")
+    head = _git(path, "rev-parse", "HEAD")
+
+    (repo / ".gitignore").write_text(ignore_pattern + "\n")
+    target = repo / tracked_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("target bytes\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "add", "-f", tracked_path)
+    _git(repo, "commit", "-m", "add conflicting target path")
+    target_head = _git(repo, "rev-parse", "HEAD")
+
+    # Exercise Git's exact forced checkout flags in an independent worktree to
+    # prove this shape destroys the ignored payload when admitted.
+    proof = tmp_path / "checkout-proof"
+    _git(repo, "worktree", "add", "--detach", str(proof), head)
+    payload = b"ignored bytes that checkout must not destroy\x00\xff\n"
+    proof_ignored = proof / ignored_path
+    proof_ignored.parent.mkdir(parents=True, exist_ok=True)
+    proof_ignored.write_bytes(payload)
+    assert not _git(proof, "check-ignore", "-q", ignored_path)
+    _git(
+        proof,
+        "checkout",
+        "--no-overwrite-ignore",
+        "-f",
+        "-B",
+        "proof-target",
+        target_head,
+    )
+    assert not proof_ignored.is_file()
+    assert (proof / tracked_path).is_file()
+    _git(repo, "worktree", "remove", "--force", str(proof))
+
+    ignored = path / ignored_path
+    ignored.parent.mkdir(parents=True, exist_ok=True)
+    ignored.write_bytes(payload)
+    with pytest.raises(pool.WorktreeSeatResetRefused, match="ignored path"):
+        pool._refuse_ignored_tree_collisions(
+            path, head=head, target=target_head
+        )
+    assert ignored.read_bytes() == payload
+
+
+def test_changed_tracked_core_excludes_file_refuses_reset(holder):
+    repo, path, _row = holder
+    excludes = path / "global-ignore"
+    excludes.write_text("*.log\n")
+    _git(path, "add", "global-ignore")
+    _git(path, "commit", "-m", "add tracked excludes file")
+    _git(repo, "merge", "--ff-only", "worktree/old")
+    _git(path, "config", "core.excludesFile", str(excludes))
+
+    target_excludes = repo / "global-ignore"
+    target_excludes.write_text("")
+    _git(repo, "add", "global-ignore")
+    _git(repo, "commit", "-m", "remove log exclude rule")
+    target = _git(repo, "rev-parse", "HEAD")
+
+    ignored = path / "attempt.log"
+    ignored.write_bytes(b"seat log bytes\x00\xff\n")
+    assert _git(path, "check-ignore", "-q", "attempt.log") == ""
+    with pytest.raises(pool.WorktreeSeatResetRefused, match="ignored path"):
+        pool._refuse_ignored_tree_collisions(
+            path,
+            head=_git(path, "rev-parse", "HEAD"),
+            target=target,
+        )
+    assert ignored.read_bytes() == b"seat log bytes\x00\xff\n"
+
+
+def test_unresolvable_core_excludes_file_refuses_reset(holder):
+    repo, path, _row = holder
+    (path / ".gitignore").write_text("*.log\n")
+    _git(path, "add", ".gitignore")
+    _git(path, "commit", "-m", "ignore logs")
+    _git(repo, "merge", "--ff-only", "worktree/old")
+    _git(path, "config", "core.excludesFile", str(path / "missing-ignore-file"))
+    ignored = path / "attempt.log"
+    ignored.write_bytes(b"seat log bytes\n")
+
+    with pytest.raises(pool.WorktreeSeatResetRefused, match="core.excludesFile"):
+        pool._refuse_ignored_tree_collisions(
+            path,
+            head=_git(path, "rev-parse", "HEAD"),
+            target=_git(repo, "rev-parse", "HEAD"),
         )
 
 
@@ -635,7 +1367,7 @@ def test_unregistered_terminal_legacy_ring_lock_is_reused_when_pool_is_full(
     assert pool._read_ring_hwm(pool._seat_lock_root(repo)) == 1
 
 
-@pytest.mark.parametrize("metadata", ["live", "empty"])
+@pytest.mark.parametrize("metadata", ["live", "empty", "missing"])
 def test_unregistered_missing_checkout_requires_holder_evidence(
     holder, monkeypatch, metadata
 ):
@@ -659,25 +1391,20 @@ def test_unregistered_missing_checkout_requires_holder_evidence(
             lambda pid, token: True,
         )
     else:
-        global_lock.write_text("", encoding="utf-8")
+        if metadata == "empty":
+            global_lock.write_text("", encoding="utf-8")
+        else:
+            global_lock.unlink()
 
-    # git worktree remove deletes the admin dir and its occupancy lock file
-    # but leaves the registry key. That stale entry keeps the repo not clean
-    # until the operator drops it. Holder evidence is what still sends the
-    # next dispatch to a new slot instead of recreating this one.
+    # The missing admin registration stays as a barrier for s-1, but does not
+    # make the entire pool dirty or prevent allocation of s-2.
     stale_lock = (
         pool._git_common_dir(repo) / "worktrees" / path.name / pool.OCCUPANCY_LOCK_NAME
     )
     report = pool._repo_clean_report(repo)
-    assert not report.clean
-    assert any(
-        item.startswith("registry file_missing ") and str(stale_lock) in item
-        for item in report.items
-    )
-    assert "--drop-stale" in report.reason
-    pool.drop_one_stale_worktree_item(repo, str(stale_lock))
-    assert pool._repo_clean_report(repo).clean
-
+    registry = pool._read_lock_registry(pool._git_common_dir(repo))
+    assert report.clean
+    assert pool._lock_registry_key(stale_lock) in registry["locks"]
     with pool.acquire_worktree_seat(repo, "next") as lease:
         assert lease.path == repo / "worktrees" / "s-2"
 
@@ -737,7 +1464,7 @@ def test_ignored_listing_is_scoped_to_each_candidate_seat(tmp_path, monkeypatch)
     _git(repo, "commit", "-m", "add ignored seat target")
     collision = bad_path / "build"
     collision.mkdir()
-    (collision / "payload").write_text("must survive\n")
+    (collision / "x").write_text("must survive\n")
 
     ignored_listing_cwds = []
     real_git_nul = pool._git_nul
@@ -767,7 +1494,7 @@ def test_ignored_listing_is_scoped_to_each_candidate_seat(tmp_path, monkeypatch)
     with pool.acquire_worktree_seat(repo, "next") as lease:
         assert lease.path == good_path
     assert ignored_listing_cwds[:2] == [bad_path.resolve(), good_path.resolve()]
-    assert (collision / "payload").read_text() == "must survive\n"
+    assert (collision / "x").read_text() == "must survive\n"
 
 
 @pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
@@ -1383,6 +2110,7 @@ def test_resume_replacement_preserves_seat_wait_deadline(tmp_path, monkeypatch):
         "_resume_recovery_refusal",
         lambda *_args: "recovery refs are available",
     )
+    monkeypatch.setattr(pool, "_worktree_checking_out_branch", lambda *_args: None)
     monkeypatch.setattr(
         dispatch, "_controller_ring_label", lambda *_args: "unlabeled"
     )
@@ -1509,7 +2237,9 @@ def test_live_resume_holder_retains_old_branch(holder, monkeypatch):
     repo, path, row = holder
     resumed = {**row, "dispatch_id": "resumed", "worker_pid": 67890,
                "worker_identity": {"pid": 67890, "start_token": "live"}}
-    pool.worktree_lock_path_for_path(repo, path).write_text(json.dumps({"dispatch_id": "resumed"}))
+    pool.worktree_lock_path_for_path(repo, path).write_text(
+        json.dumps({"dispatch_id": "resumed"})
+    )
     monkeypatch.setattr(ledger, "read_record", lambda ident: resumed if ident == "resumed" else row)
     monkeypatch.setattr(pool.goalflight_compat, "process_identity_matches", lambda pid, token: pid == 67890)
     with pytest.raises(pool.WorktreeSeatUnavailable):
@@ -1609,6 +2339,11 @@ def test_retained_seat_waits_then_launches_same_id(tmp_path, monkeypatch):
         if key.startswith("GOALFLIGHT_"):
             monkeypatch.setenv(key, value)
     repo = _make_repo(tmp_path)
+    capacity_config = tmp_path / "capacity.local.json"
+    config = {"seat_cow_templates": {str(repo): False}}
+    capacity_config.write_text(json.dumps(config), encoding="utf-8")
+    env["GOALFLIGHT_CAPACITY_CONF"] = str(capacity_config)
+    monkeypatch.setenv("GOALFLIGHT_CAPACITY_CONF", str(capacity_config))
     holder = pool.acquire_worktree_seat(repo, "held")
     seat = holder.path
     holder.release()
@@ -1649,7 +2384,6 @@ def test_retained_seat_waits_then_launches_same_id(tmp_path, monkeypatch):
         f"from pathlib import Path; Path({str(marker)!r}).write_text('launched')",
     )
     command[command.index("--") : command.index("--")] = ["--capacity-wait-s", "5"]
-    wait_started = time.monotonic()
 
     def release_collision() -> None:
         (collision / "payload").unlink()
@@ -1663,19 +2397,26 @@ def test_retained_seat_waits_then_launches_same_id(tmp_path, monkeypatch):
         stderr=subprocess.PIPE,
         text=True,
     )
-    timer = threading.Timer(1.2, release_collision)
-    timer.start()
     try:
+        deadline = time.monotonic() + 10
+        waiting = None
+        while time.monotonic() < deadline:
+            waiting = ledger.read_record("waiting")
+            if waiting and waiting.get("state") == "waiting_capacity":
+                break
+            if proc.poll() is not None:
+                stdout, stderr = proc.communicate()
+                raise AssertionError(stdout + stderr)
+            time.sleep(0.02)
+        assert waiting and waiting["state"] == "waiting_capacity"
+        assert not marker.exists()
+        release_collision()
         stdout, stderr = proc.communicate(timeout=20)
-        waited = time.monotonic() - wait_started
         assert proc.returncode == 0, stdout + stderr
-        assert waited >= 1.0
         assert stdout.count("DISPATCH-LAUNCHED") == 1
         assert "DISPATCH-BLOCKED" not in stdout
         assert marker.exists()
     finally:
-        timer.cancel()
-        timer.join()
         if proc.poll() is None:
             proc.terminate()
             proc.communicate(timeout=5)

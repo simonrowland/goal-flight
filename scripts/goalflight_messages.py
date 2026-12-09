@@ -176,17 +176,17 @@ EVENT_TYPE_COMPATIBILITY_ALIASES: dict[str, str] = {
     "coordination-update": "advisory",
     "corpus-merge-notice": "advisory",
     "defect-notice": "advisory",
-    "fea-complete-ontario-handoff": "advisory",
-    "fea-contract-ready": "advisory",
+    "sample-complete-project-handoff": "advisory",
+    "sample-contract-ready": "advisory",
     "finding": "advisory",
-    "fki-ref-fixed": "advisory",
+    "sample-ref-fixed": "advisory",
     "forensics": "advisory",
     "idea-relay": "advisory",
     "merge-ack": "advisory",
     "merge-package-handoff": "advisory",
     "merge-request": "advisory",
     "note": "advisory",
-    "ontario-division-ack": "advisory",
+    "sample-division-ack": "advisory",
     "patch": "advisory",
     "qa-bug": "advisory",
     "qa-complete": "advisory",
@@ -2217,6 +2217,87 @@ def _carrier_rewrite_locked(transaction: CarrierTransaction, envelopes: list[dic
     transaction.replace_bytes(data)
 
 
+def scan_wedged_carriers() -> dict[str, object]:
+    """Read-only inventory of projected journal deliveries missing carrier rows."""
+    import goalflight_journal  # type: ignore
+
+    findings: list[dict[str, object]] = []
+    unreadable: list[dict[str, str]] = []
+    malformed: list[dict[str, object]] = []
+    try:
+        journal_paths = goalflight_journal.iter_journal_files()
+    except Exception as exc:
+        return {
+            "findings": findings,
+            "malformed": malformed,
+            "unreadable": [{"path": "journals", "error": str(exc)}],
+        }
+    for journal_path in journal_paths:
+        try:
+            with contextlib.closing(
+                sqlite3.connect(journal_path.as_uri() + "?mode=ro", uri=True)
+            ) as connection:
+                connection.row_factory = sqlite3.Row
+                events = connection.execute(
+                    """SELECT e.project_root, e.event_uuid, e.recipient_label,
+                              e.origin_node, e.stream_id,
+                              e.stream_seq, e.carrier_path, e.event_type
+                       FROM delivery_events AS e
+                       LEFT JOIN controller_stream_cursors AS c
+                         ON c.project_root = e.project_root
+                        AND c.label = e.recipient_label
+                        AND c.stream_id = e.stream_id
+                       WHERE e.projected_at IS NOT NULL AND e.withdrawn_at IS NULL
+                         AND e.stream_seq > COALESCE(c.position, 0)"""
+                ).fetchall()
+        except (OSError, sqlite3.Error) as exc:
+            unreadable.append({"path": str(journal_path), "error": str(exc)})
+            continue
+        for event in events:
+            carrier_path = Path(str(event["carrier_path"]))
+            if str(event["carrier_path"]).startswith("journal:"):
+                # Journal attention carriers are materialized from their own
+                # attention item rows and intentionally have no JSONL file.
+                continue
+            result = _read_envelope_records(
+                carrier_path,
+                tolerate_errors=True,
+                record_quarantine=False,
+            )
+            malformed.extend(
+                {
+                    **error,
+                    "stream_id": str(event["stream_id"]),
+                    "carrier_path": str(carrier_path),
+                }
+                for error in result.errors
+            )
+            matched = any(
+                item.get("id") == event["event_uuid"]
+                and isinstance(item.get("source"), dict)
+                and item["source"].get("node") == event["origin_node"]
+                and item.get("dispatch_id") == event["stream_id"]
+                and item.get("type") == event["event_type"]
+                and int(item.get("seq") or 0) == int(event["stream_seq"])
+                for item in result.envelopes
+            )
+            if not matched:
+                findings.append(
+                    {
+                        "project_root": str(event["project_root"]),
+                        "journal": str(journal_path),
+                        "stream_id": str(event["stream_id"]),
+                        "stream_seq": int(event["stream_seq"]),
+                        "event_uuid": str(event["event_uuid"]),
+                        "recipient_label": str(event["recipient_label"]),
+                        "origin_node": str(event["origin_node"]),
+                        "carrier_path": str(carrier_path),
+                        "reason": "journal delivery assignment has no projected carrier row",
+                    }
+                )
+    return {"findings": findings, "malformed": malformed, "unreadable": unreadable}
+
+
 CarrierResult = TypeVar("CarrierResult")
 
 
@@ -2479,7 +2560,6 @@ def post_message(
     retain_terminal_worker_view: bool = False,
     addressee: dict | None = None,
     skip_if: Callable[[dict], bool] | None = None,
-    replace_if: Callable[[dict], bool] | None = None,
     event_id: str | None = None,
     event_ts: str | None = None,
     author_capability: str | None = None,
@@ -2727,23 +2807,12 @@ def post_message(
             envelope,
         )
         line = serialize_envelope_line(envelope)
-        replaced = [item for item in existing if replace_if is not None and replace_if(item)]
         assignment = (
-            _prepare_journal_delivery(
-                envelope,
-                path,
-                replaced_envelopes=replaced,
-            )
+            _prepare_journal_delivery(envelope, path)
             if project_journal_delivery and not worker_context
             else ()
         )
-        if replace_if is not None:
-            _carrier_rewrite_locked(
-                transaction,
-                [item for item in existing if item not in replaced] + [envelope],
-            )
-        else:
-            _carrier_append_locked(transaction, envelope)
+        _carrier_append_locked(transaction, envelope)
         if project_journal_delivery and worker_context:
             # Commit the carrier before the worker's best-effort journal write.
             # A denied journal projection is staged in this dispatch's outbox
@@ -2755,7 +2824,6 @@ def post_message(
                 worker_dispatch_id=str(
                     os.environ.get("GOALFLIGHT_DISPATCH_ID") or ""
                 ),
-                replaced_envelopes=replaced,
                 )
             )
         else:
@@ -4112,30 +4180,9 @@ def _withdraw_journal_delivery(envelope: dict, path: Path) -> None:
 
 
 def _steer_worker_classification(record: dict) -> str:
-    state = str(record.get("state") or "running")
-    detached_live = bool(record.get("detached")) and (
-        state == "controller_dead"
-        or (state == "orphaned" and (record.get("reason") or record.get("error")) == "controller_dead")
-    )
-    if _record_is_terminal(record) and not detached_live:
-        return str(record.get("terminal_state") or state)
-    if state in {"queued", "waiting_capacity"}:
-        return "queued_capacity"
-    pid = record.get("worker_pid") or record.get("claimant_pid")
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return "unknown_no_pid"
-    prior = record.get("worker_identity") or record.get("claimant_identity") or {}
-    start_token = prior.get("start_token") if isinstance(prior, dict) else None
-    if not isinstance(start_token, str) or not start_token:
-        return "identity_indeterminate"
-    try:
-        return (
-            "expected_live"
-            if goalflight_compat.process_identity_matches(pid, start_token) is True
-            else "identity_indeterminate"
-        )
-    except _EXPECTED_OPTIONAL_ERRORS:
-        return "identity_indeterminate"
+    import goalflight_ledger  # type: ignore
+
+    return goalflight_ledger.classify(record)
 
 
 def _deliver_message_to_worker(
@@ -4186,7 +4233,15 @@ def _deliver_message_to_worker(
             and (record.get("reason") or record.get("error")) == "controller_dead"
         )
     )
-    if _record_is_terminal(record) and not detached_live:
+    if (
+        _record_is_terminal(record)
+        and classification not in {
+            "expected_live",
+            "identity_indeterminate",
+            "unknown_no_pid",
+        }
+        and not detached_live
+    ):
         state = record.get("terminal_state") or record.get("state") or "terminal"
         if not retain_terminal_worker_view:
             return {
@@ -4585,6 +4640,32 @@ def post_controller_steer(
     cross_project: bool = False,
 ) -> dict:
     """Record a legacy steer command, then materialize its worker-visible view."""
+    if reply_to is not None:
+        import goalflight_steer_mailbox
+
+        reply_to = goalflight_steer_mailbox.normalize_worker_wait_id(reply_to)
+        if decision is None:
+            try:
+                entries = goalflight_steer_mailbox.read_steer_entries_read_only(
+                    goalflight_steer_mailbox.steer_file(dispatch_id)
+                )
+            except OSError:
+                # An unreadable kind is not evidence that this is a confirmation.
+                # Let the existing delivery path decide whether it can accept the
+                # reply, rather than refusing a USER-NEED answer by guessing.
+                entries = None
+            if entries is not None and (
+                goalflight_steer_mailbox._worker_wait_question_kind(
+                    entries,
+                    dispatch_id=dispatch_id,
+                    wait_id=reply_to,
+                )
+                == "USER-CONFIRM"
+            ):
+                raise MessageError(
+                    "USER-CONFIRM reply requires --decision yes or --decision no"
+                )
+
     sender = _steer_sender_identity()
     project_identity = _validate_steer_sender_project(
         dispatch_id,
@@ -6068,9 +6149,8 @@ def _listener_envelope(
             (str(authority.project_root), origin_node, event_uuid,
              str(row.get("stream_id") or ""), stream_seq, carrier_path),
         )
-        # Nudge coalescing withdraws the old assignment before rewriting the
-        # carrier. A cursor snapshot can still contain that superseded row.
-        # Projection alone cannot distinguish compaction from lost mail.
+        # A withdrawn projection was explicitly removed from this recipient's
+        # pending delivery. Unwithdrawn missing assignments remain fail-closed.
         if assignments and all(
             item["projected_at"] is not None and item["withdrawn_at"] is not None
             for item in assignments
@@ -8135,7 +8215,7 @@ def _read_relay_shown_record(path: Path) -> dict[str, object] | None:
     return record
 
 
-def _save_relay_shown_snapshot(
+def _prepare_relay_shown_snapshot(
     *,
     project_root: Path,
     controller_label: str,
@@ -8145,7 +8225,7 @@ def _save_relay_shown_snapshot(
     positions: dict[str, int],
     stream_snapshots: dict[str, str],
     visible_items: list[tuple[dict, dict]],
-) -> None:
+) -> tuple[Path, Path]:
     shown_count = sum(
         1
         for row, _envelope in visible_items
@@ -8158,57 +8238,101 @@ def _save_relay_shown_snapshot(
         controller_label=controller_label,
         session_id=session_id,
     )
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise MessageError(f"{path}: relay snapshot target is not a regular file")
+    temporary_path = path.with_name(
+        f".{path.name}.pending-{uuid.uuid4().hex}"
+    )
+    try:
+        _write_relay_shown_record(
+            temporary_path,
+            {
+                "project_root": str(project_root.resolve()),
+                "controller_label": controller_label,
+                "lease_nonce": lease_nonce,
+                "session_id": session_id,
+                "cursor_version": cursor_version,
+                "positions": positions,
+                "stream_snapshots": stream_snapshots,
+                "acknowledged_events": shown_count,
+            },
+        )
+    except Exception:
+        try:
+            temporary_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return path, temporary_path
+
+
+def _discard_relay_shown_snapshot(prepared: tuple[Path, Path] | None) -> None:
+    if prepared is None:
+        return
+    try:
+        prepared[1].unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _commit_relay_shown_snapshot(
+    prepared: tuple[Path, Path],
+    *,
+    project_root: Path,
+    controller_label: str,
+    lease_nonce: str,
+) -> None:
+    path, temporary_path = prepared
+    os.replace(temporary_path, path)
+    _fsync_directory(path.parent)
+
     # A relay is made under the current ACTIVE lease. Discard older generations
     # for this project and label so a session cannot leave stale snapshots behind.
-    if path.parent.is_dir():
-        for candidate in path.parent.iterdir():
-            if candidate.suffix != ".json" or candidate == path:
-                continue
+    try:
+        candidates = list(path.parent.iterdir())
+    except OSError:
+        return
+    for candidate in candidates:
+        if candidate.suffix != ".json" or candidate == path:
+            continue
+        try:
+            record = json.loads(_read_nofollow_bytes(candidate))
+        except (OSError, MessageError, json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if (
+            isinstance(record, dict)
+            and record.get("project_root") == str(project_root.resolve())
+            and record.get("controller_label") == controller_label
+            and record.get("lease_nonce") != lease_nonce
+        ):
             try:
-                record = json.loads(_read_nofollow_bytes(candidate))
-            except (OSError, MessageError, json.JSONDecodeError, UnicodeDecodeError):
-                continue
-            if (
-                isinstance(record, dict)
-                and record.get("project_root") == str(project_root.resolve())
-                and record.get("controller_label") == controller_label
-                and record.get("lease_nonce") != lease_nonce
-            ):
                 candidate.unlink(missing_ok=True)
-                continue
-            if (
-                isinstance(record, dict)
-                and record.get("controller_label") == controller_label
-                and isinstance(record.get("session_id"), (str, type(None)))
-                and record.get("lease_nonce")
-            ):
-                legacy_identity = json.dumps(
-                    [
-                        str(project_root.resolve()),
-                        controller_label,
-                        record["lease_nonce"],
-                        record.get("session_id") or "",
-                    ],
-                    separators=(",", ":"),
-                )
-                legacy_digest = hashlib.sha256(
-                    legacy_identity.encode("utf-8")
-                ).hexdigest()
-                if candidate.name == f"{legacy_digest}.json":
+            except OSError:
+                pass
+            continue
+        if (
+            isinstance(record, dict)
+            and record.get("controller_label") == controller_label
+            and isinstance(record.get("session_id"), (str, type(None)))
+            and record.get("lease_nonce")
+        ):
+            legacy_identity = json.dumps(
+                [
+                    str(project_root.resolve()),
+                    controller_label,
+                    record["lease_nonce"],
+                    record.get("session_id") or "",
+                ],
+                separators=(",", ":"),
+            )
+            legacy_digest = hashlib.sha256(
+                legacy_identity.encode("utf-8")
+            ).hexdigest()
+            if candidate.name == f"{legacy_digest}.json":
+                try:
                     candidate.unlink(missing_ok=True)
-    _write_relay_shown_record(
-        path,
-        {
-            "project_root": str(project_root.resolve()),
-            "controller_label": controller_label,
-            "lease_nonce": lease_nonce,
-            "session_id": session_id,
-            "cursor_version": cursor_version,
-            "positions": positions,
-            "stream_snapshots": stream_snapshots,
-            "acknowledged_events": shown_count,
-        },
-    )
+                except OSError:
+                    pass
 
 
 def _active_controller_labels(authority) -> list[str]:
@@ -8647,46 +8771,31 @@ def cmd_relay(args: argparse.Namespace) -> int:
             payload["summary"] = summary_rows
         else:
             payload["items"] = visible_envelopes
-        print(json.dumps(payload, sort_keys=True))
-        if not summary_only and not since_text and not drain:
-            try:
-                _save_relay_shown_snapshot(
-                    project_root=root,
-                    controller_label=controller_label,
-                    lease_nonce=lease.nonce,
-                    session_id=sessions.resolve_controller_session_id(),
-                    cursor_version=peek.cursor_version,
-                    positions=positions,
-                    stream_snapshots=position_snapshots,
-                    visible_items=visible_items,
-                )
-            except (OSError, MessageError, ValueError) as exc:
-                print(f"relay: could not save displayed snapshot: {exc}", file=sys.stderr)
-                return 2
-        emit_listener_activity_signal(
-            project_root=root, controller_label=controller_label
-        )
-        return 0
-    if summary_only:
-        summary = format_stream_summaries(visible_items)
-        if summary:
-            print(summary)
-    elif getattr(args, "bodies", False):
-        print(json.dumps(visible_envelopes))
+        output = json.dumps(payload, sort_keys=True) + "\n"
     else:
-        headlines = format_envelope_headlines(visible_envelopes)
-        if headlines:
-            print(headlines)
-            print("bodies: re-run with --bodies")
-    print(format_pending_counts(counts))
-    if not summary_only and not since_text and not drain:
+        output_parts: list[str] = []
+        if summary_only:
+            summary = format_stream_summaries(visible_items)
+            if summary:
+                output_parts.append(summary + "\n")
+        elif getattr(args, "bodies", False):
+            output_parts.append(json.dumps(visible_envelopes) + "\n")
+        else:
+            headlines = format_envelope_headlines(visible_envelopes)
+            if headlines:
+                output_parts.append(headlines + "\n")
+                output_parts.append("bodies: re-run with --bodies\n")
+        output_parts.append(format_pending_counts(counts) + "\n")
+        output = "".join(output_parts)
+
+    prepared_snapshot = None
+    if not summary_only and not since_text:
         try:
-            session_id = sessions.resolve_controller_session_id()
-            _save_relay_shown_snapshot(
+            prepared_snapshot = _prepare_relay_shown_snapshot(
                 project_root=root,
                 controller_label=controller_label,
                 lease_nonce=lease.nonce,
-                session_id=session_id,
+                session_id=sessions.resolve_controller_session_id(),
                 cursor_version=peek.cursor_version,
                 positions=positions,
                 stream_snapshots=position_snapshots,
@@ -8695,6 +8804,26 @@ def cmd_relay(args: argparse.Namespace) -> int:
         except (OSError, MessageError, ValueError) as exc:
             print(f"relay: could not save displayed snapshot: {exc}", file=sys.stderr)
             return 2
+
+    try:
+        sys.stdout.write(output)
+        sys.stdout.flush()
+    except OSError:
+        _discard_relay_shown_snapshot(prepared_snapshot)
+        return 2
+    if prepared_snapshot is not None:
+        try:
+            _commit_relay_shown_snapshot(
+                prepared_snapshot,
+                controller_label=controller_label,
+                lease_nonce=lease.nonce,
+                project_root=root,
+            )
+        except (OSError, MessageError, ValueError) as exc:
+            print(f"relay: could not save displayed snapshot: {exc}", file=sys.stderr)
+            return 2
+        finally:
+            _discard_relay_shown_snapshot(prepared_snapshot)
     emit_listener_activity_signal(
         project_root=root, controller_label=controller_label
     )
@@ -9109,6 +9238,7 @@ def cmd_advance_cursor(args: argparse.Namespace) -> int:
             "--controller-label",
             label,
             "--new",
+            "--json",
         ]
     )
     try:
@@ -9194,35 +9324,16 @@ def cmd_advance_cursor(args: argparse.Namespace) -> int:
                     "--acked derives cursor-version, stream-snapshot and position "
                     "itself; pass it alone"
                 )
+            if nonce is not None:
+                active = goalflight_journal.Journal.open_reader(
+                    project_root
+                ).active_lease(label)
+                if active is None or active.nonce != nonce:
+                    raise ValueError("lease generation changed or is no longer active")
             if not session_id:
-                peek = controller_cursor_peek(
-                    project_root=project_root,
-                    controller_label=label,
-                    lease_nonce=nonce,
-                    limit=_ACKED_PEEK_LIMIT,
-                    complete_addressed_streams=True,
-                )
-                advances, carrier_errors = _materialized_ack_positions(
-                    project_root,
-                    peek,
-                )
-                snapshots = _cursor_snapshots_for_rows(peek.items, advances)
-                exact_command = _cursor_advance_command(
-                    project_root=project_root,
-                    controller_label=label,
-                    lease_nonce=str(nonce),
-                    cursor_version=peek.cursor_version,
-                    positions=advances,
-                    stream_snapshots=snapshots,
-                )
-                detail = (
-                    "use this exact per-position command: " + exact_command
-                    if exact_command is not None
-                    else f"run {relay_command} to see pending events"
-                )
                 raise ValueError(
-                    "--acked requires GOALFLIGHT_CONTROLLER_SESSION_ID; " + detail
-                    + (f"; {_stuck_ack_detail(carrier_errors)}" if carrier_errors else "")
+                    "--acked requires GOALFLIGHT_CONTROLLER_SESSION_ID; "
+                    f"run {relay_command} and use its advance_command"
                 )
             shown_path = _relay_shown_record_path(
                 project_root=project_root,
@@ -9231,35 +9342,9 @@ def cmd_advance_cursor(args: argparse.Namespace) -> int:
             )
             shown = _read_relay_shown_record(shown_path)
             if shown is None:
-                peek = controller_cursor_peek(
-                    project_root=project_root,
-                    controller_label=label,
-                    lease_nonce=nonce,
-                    limit=_ACKED_PEEK_LIMIT,
-                    complete_addressed_streams=True,
-                )
-                advances, carrier_errors = _materialized_ack_positions(
-                    project_root,
-                    peek,
-                )
-                snapshots = _cursor_snapshots_for_rows(peek.items, advances)
-                exact_command = _cursor_advance_command(
-                    project_root=project_root,
-                    controller_label=label,
-                    lease_nonce=str(nonce),
-                    cursor_version=peek.cursor_version,
-                    positions=advances,
-                    stream_snapshots=snapshots,
-                )
-                if exact_command is None:
-                    raise ValueError(
-                        f"no relay display recorded; run {relay_command} to see pending events"
-                        + (f"; {_stuck_ack_detail(carrier_errors)}" if carrier_errors else "")
-                    )
                 raise ValueError(
-                    "no relay display recorded; use this exact per-position command: "
-                    + exact_command
-                    + (f"; {_stuck_ack_detail(carrier_errors)}" if carrier_errors else "")
+                    "no relay display recorded; "
+                    f"run {relay_command} and use its advance_command"
                 )
             if (
                 shown.get("controller_label") != label
@@ -14180,6 +14265,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_scan_wedged(args: argparse.Namespace) -> int:
+    del args
+    print(json.dumps(scan_wedged_carriers(), indent=2, sort_keys=True))
+    return 0
+
+
 def _run_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Goal Flight message envelopes")
     parser.add_argument("--messages-dir", type=Path, default=default_messages_dir())
@@ -14283,6 +14374,12 @@ def _run_cli(argv: list[str] | None = None) -> int:
     status = sub.add_parser("status")
     status.add_argument("--write-aggregate", action="store_true")
     status.set_defaults(func=cmd_status)
+
+    scan_wedged = sub.add_parser(
+        "scan-wedged",
+        help="read-only scan for projected journal deliveries missing carrier rows",
+    )
+    scan_wedged.set_defaults(func=cmd_scan_wedged)
 
     relay = sub.add_parser("relay")
     relay.add_argument("--project-root", default=None)

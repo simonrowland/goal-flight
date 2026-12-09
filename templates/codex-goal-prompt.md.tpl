@@ -129,8 +129,20 @@ Search inside your own worktree with `git ls-files`, `rg --files`, or `rg <patte
 Never run `find` or recursive globbing above your worktree: not from a repo root that contains `worktrees/`,
 `$HOME`, `~/.goal-flight`, `/tmp`, `/private/tmp`, or `$TMPDIR`.
 For a file outside your worktree, use its known path.
-Use `$TMPDIR` for scratch files, separate clones, logs and browser profiles; it is the dispatch scratch directory or a private child, is retention-managed and removed after dispatch ends. Do not create `/tmp/<name>` or `/private/tmp/<name>` entries.
+Use `$TMPDIR` for scratch files, logs and browser profiles; it is the dispatch scratch directory or a private child. Do not create
+`/tmp/<name>` or `/private/tmp/<name>` entries. To compare with another commit, read it with `git show <rev>:<path>` or
+`git diff <rev>`; do not check out a copy just to read it. When you must run code at another commit, make ONE copy: a local
+`git clone -q <repo> "$TMPDIR/<name>"` (objects are hardlinked; the checked-out tree is a full copy), or on APFS `cp -cR <src>
+"$TMPDIR/<name>"` and delete the copied `.git`, because a worktree's `.git` points back to the source repo. Avoid plain `cp -R` and
+`rsync` of the repo. Delete every copy you made before your final response: scratch is not reclaimed promptly.
 Start headless Chrome or Chromium with `--use-mock-keychain` and `--user-data-dir` under `$TMPDIR`; Grok and Cursor account homes have no keychain, so Chrome may show a dialog on the owner's screen.
+
+Remote shell safety:
+- For another host, send the script on stdin (`ssh host /bin/bash -s <<'EOF'`) or make the entire script one quoted command, e.g. `ssh host 'set -eu; cmd'`.
+- Never run `ssh host bash -c '…'` with the script as a separate argument or wrap inner `bash -c` in one string (`ssh host "/bin/bash -c set -eu; cmd"`): ssh rejoins arguments, so `bash -c` gets only its first word.
+- As a result, `set`, `env`, or `printenv` can run without arguments and print every variable.
+- Never run bare `set`, `env`, `printenv`, `export -p`, or `declare -p` on a remote host or anywhere output is logged.
+- Never print a credential or secret by name (`printenv NAME`, `declare -p NAME`, `echo "$NAME"`, or similar); check presence only with `[ -n "${NAME+x}" ] && echo NAME is set`, never values.
 
 Final response (must include all of the following, in this order):
 - Memo path: <path to the written memo>

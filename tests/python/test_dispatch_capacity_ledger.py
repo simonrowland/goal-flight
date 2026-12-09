@@ -18,6 +18,7 @@ import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 DISPATCH = ROOT / "scripts" / "goalflight_dispatch.py"
@@ -25,6 +26,7 @@ STATUS = ROOT / "scripts" / "goalflight_status.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import goalflight_ledger  # noqa: E402
+import goalflight_journal  # noqa: E402
 import goalflight_rate_pressure as rp  # noqa: E402
 import goalflight_watch  # noqa: E402
 import goalflight_worktree_pool  # noqa: E402
@@ -374,6 +376,122 @@ def _assert_terminal_record_and_lease(
     assert all(lease.get("state") == expected_lease_state for lease in leases), leases
     if expected_lease_state != "active":
         assert all(lease.get("released_at") for lease in leases), leases
+
+
+def test_unregistered_forced_completion_survives_missing_json_mirror() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        env = _env(tmp)
+        for key in (
+            "GOALFLIGHT_CONTROLLER_LABEL",
+            "GOALFLIGHT_CONTROLLER_SESSION_ID",
+            "GOALFLIGHT_CONTROLLER_LEASE_NONCE",
+            "GOALFLIGHT_CONTROLLER_PID",
+        ):
+            env.pop(key, None)
+        gitconfig = tmp / "gitconfig"
+        gitconfig.write_text(
+            "[user]\n\tname = Goal Flight Test\n"
+            "\temail = goalflight-test@example.invalid\n",
+            encoding="utf-8",
+        )
+        env["GIT_CONFIG_GLOBAL"] = str(gitconfig)
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env.pop("GIT_CONFIG_COUNT", None)
+        env.pop("GIT_CONFIG_PARAMETERS", None)
+        dispatch_id = "unregistered-forced-no-mirror-complete"
+        worker_ready = tmp / "worker-ready"
+        allow_completion = tmp / "allow-completion"
+        worker_code = (
+            "from pathlib import Path\n"
+            "import time\n"
+            f"Path({str(worker_ready)!r}).write_text('ready')\n"
+            f"release = Path({str(allow_completion)!r})\n"
+            "deadline = time.monotonic() + 30\n"
+            "while not release.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            f"print('COMPLETE: {dispatch_id} — saved', flush=True)\n"
+        )
+        record_path = tmp / "state" / "runs.d" / f"{dispatch_id}.json"
+        status_path = tmp / f"{dispatch_id}.status.json"
+        command = _dispatch_command(
+            tmp,
+            dispatch_id,
+            worker_code,
+            poll_secs="0.1",
+            max_idle_secs="20",
+        )
+        command.insert(command.index("--"), "--in-place")
+        proc = subprocess.Popen(
+            command,
+            cwd=ROOT,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            def worker_started() -> bool:
+                if worker_ready.exists():
+                    return True
+                if proc.poll() is not None:
+                    stdout, stderr = proc.communicate()
+                    raise AssertionError(
+                        f"dispatch exited before worker start\nstdout={stdout}\nstderr={stderr}"
+                    )
+                return False
+
+            _wait_for(worker_started, timeout_s=20.0)
+            _wait_for(lambda: record_path.exists(), timeout_s=5.0)
+            with patch.dict(os.environ, env, clear=False):
+                authority = goalflight_journal.Journal.open_reader(tmp)
+            attempt = authority.read_all(
+                "SELECT lifecycle_state, owner_controller_label FROM dispatch_attempts "
+                "WHERE dispatch_id = ?",
+                (dispatch_id,),
+            )
+            assert len(attempt) == 1, attempt
+            assert attempt[0]["owner_controller_label"] is None, attempt
+            record_path.unlink()
+            allow_completion.touch()
+            stdout, stderr = proc.communicate(timeout=90)
+            assert proc.returncode == 0, (
+                f"dispatch rc={proc.returncode}\nstdout={stdout}\nstderr={stderr}"
+            )
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            assert status.get("state") == "complete", status
+            terminal = authority.read_all(
+                """SELECT a.lifecycle_state, a.terminal_state, o.event_type,
+                          o.payload_json
+                   FROM dispatch_attempts AS a JOIN terminal_outbox AS o
+                     ON o.attempt_id = a.attempt_id
+                   WHERE a.dispatch_id = ?""",
+                (dispatch_id,),
+            )
+            assert len(terminal) == 1, terminal
+            assert (
+                terminal[0]["lifecycle_state"]
+                == goalflight_journal.ATTEMPT_TERMINAL
+            ), terminal
+            assert terminal[0]["terminal_state"] == "complete", terminal
+            assert terminal[0]["event_type"] == "result", terminal
+            assert (
+                json.loads(str(terminal[0]["payload_json"]))["complete"] is True
+            ), terminal
+            assert not any(
+                item["item_type"] == "terminal_owner_unavailable"
+                and json.loads(str(item["payload_json"])).get("dispatch_id")
+                == dispatch_id
+                for item in authority.attention_items()
+            )
+        finally:
+            allow_completion.touch()
+            if proc.poll() is None:
+                try:
+                    proc.communicate(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    proc.communicate(timeout=5)
 
 
 def case_status_sees_dispatch_and_lease_releases() -> None:
@@ -1303,15 +1421,36 @@ def case_worker_dead_state_releases_and_classifies_terminal() -> None:
         _assert_terminal_record_and_lease(env, dispatch_id, "worker_dead")
 
 
-def case_idle_timeout_live_worker_retains_lease_and_classifies_terminal() -> None:
+def _case_live_timeout_worker_stays_nonterminal_and_retains_lease(
+    *, post_terminal: bool
+) -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         env = _env(tmp)
         env["GOALFLIGHT_TEST_MODE"] = "1"
         env["GOALFLIGHT_TEST_PGROUP_CPU_PCT"] = "0.0"
-        dispatch_id = "dispatch-idle-timeout"
+        dispatch_id = (
+            "dispatch-post-terminal-idle-timeout"
+            if post_terminal
+            else "dispatch-idle-timeout"
+        )
+        expected_state = "inconclusive_timeout" if post_terminal else "idle_timeout"
         subprocess.run(
             ["git", "init", "-q", "-b", "main"],
+            cwd=tmp,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        subprocess.run(
+            ["git", "config", "user.name", "Goal Flight Test"],
+            cwd=tmp,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        subprocess.run(
+            ["git", "config", "user.email", "goal-flight-test@example.invalid"],
             cwd=tmp,
             check=True,
             stdout=subprocess.DEVNULL,
@@ -1341,37 +1480,74 @@ def case_idle_timeout_live_worker_retains_lease_and_classifies_terminal() -> Non
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
-        setup_lease = goalflight_worktree_pool.acquire_worktree_seat(
-            tmp,
-            "idle-timeout-seat-setup",
-        )
-        worker_cwd = setup_lease.path
-        setup_lease.release()
         worker_pid = None
         try:
-            proc = _run_dispatch(
+            command = _dispatch_command(
                 tmp,
-                env,
                 dispatch_id,
-                "import time; time.sleep(60)",
+                (
+                    f"import time; print('!COMPLETE: {dispatch_id} — saved result', "
+                    "flush=True); time.sleep(60)"
+                    if post_terminal
+                    else "import time; time.sleep(60)"
+                ),
                 poll_secs="0.1",
                 max_idle_secs="0.2",
-                cwd=worker_cwd,
-                timeout_s=90,
+                cwd=tmp,
+            )
+            command[command.index("--") : command.index("--")] = [
+                "--worktree",
+                "create",
+            ]
+            proc = subprocess.run(
+                command,
+                cwd=ROOT,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=90,
             )
             worker_pid = _worker_pid_from_stdout(proc.stdout)
             assert proc.returncode == 2, f"dispatch rc={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
-            status = json.loads((tmp / f"{dispatch_id}.status.json").read_text())
-            assert status["state"] == "idle_timeout", status
-            assert status.get("tree_probe") == "measured", status
-            # Idle timeout is terminal for the dispatch, but the sleeping
-            # worker remains live for re-attachment; its capacity lease must
-            # stay active until that exact worker generation is gone.
-            _assert_terminal_record_and_lease(
-                env, dispatch_id, "idle_timeout", lease_state="active"
+            end_line = next(
+                line[len("DISPATCH-END ") :]
+                for line in proc.stdout.splitlines()
+                if line.startswith("DISPATCH-END ")
             )
+            end_payload = json.loads(end_line)
+            assert end_payload["watcher_exit"] == 2, end_payload
+            assert end_payload["terminal_state"] == expected_state, end_payload
+            assert end_payload["worker_still_alive"] is True, end_payload
+            status = json.loads((tmp / f"{dispatch_id}.status.json").read_text())
+            assert status["state"] == expected_state, status
+            assert status.get("tree_probe") == "measured", status
+            # A live identity overrides the stale idle verdict in status and
+            # keeps the attempt nonterminal until that exact worker is gone.
+            payload = _status(env, cwd=tmp)
+            row = _record(payload, dispatch_id)
+            assert row and row.get("classification") == "expected_live", row
+            assert row.get("terminal_state") == "unknown", row
+            leases = _leases(payload, dispatch_id)
+            assert leases and all(lease.get("state") == "active" for lease in leases)
         finally:
             _kill_if_alive(worker_pid)
+
+
+def case_idle_timeout_live_worker_stays_nonterminal_and_retains_lease() -> None:
+    _case_live_timeout_worker_stays_nonterminal_and_retains_lease(post_terminal=False)
+
+
+def case_post_terminal_idle_timeout_live_worker_stays_nonterminal_and_retains_lease() -> None:
+    _case_live_timeout_worker_stays_nonterminal_and_retains_lease(post_terminal=True)
+
+
+def test_idle_timeout_live_worker_stays_nonterminal_and_retains_lease() -> None:
+    case_idle_timeout_live_worker_stays_nonterminal_and_retains_lease()
+
+
+def test_post_terminal_idle_timeout_live_worker_stays_nonterminal_and_retains_lease() -> None:
+    case_post_terminal_idle_timeout_live_worker_stays_nonterminal_and_retains_lease()
 
 
 def case_watcher_failure_retains_live_lease_and_records_failure() -> None:
@@ -1771,7 +1947,8 @@ def main() -> None:
     case_dispatch_end_worker_still_alive_flags()
     case_dispatch_id_collision_suffix()
     case_worker_dead_state_releases_and_classifies_terminal()
-    case_idle_timeout_live_worker_retains_lease_and_classifies_terminal()
+    case_idle_timeout_live_worker_stays_nonterminal_and_retains_lease()
+    case_post_terminal_idle_timeout_live_worker_stays_nonterminal_and_retains_lease()
     case_watcher_failure_retains_live_lease_and_records_failure()
     case_nonzero_watcher_running_status_finalizes_failed()
     case_wait_ignores_stale_terminal_status_for_prior_worker()

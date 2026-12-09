@@ -1,43 +1,57 @@
-# CoW worktree seat rollout
+# CoW worktree seats
 
-Enable one repository at a time with one entry in the laptop's
-`~/.goal-flight/capacity.local.json`:
+Copy-on-write seat population is enabled by default. The optional
+`seat_cow_templates` setting disables it for an individual repository:
 
 ```json
-"seat_cow_templates": {"/absolute/path/to/repo": true}
+{"seat_cow_templates": {"/absolute/path/to/repo": false}}
 ```
 
-Start with `project-a`, then `example-sim`, `battery-tool-v2`,
-`pm2`, and `kiln`. Keep the existing sparse profile for each repository; when
-none is configured, the template covers the full tracked tree.
+Templates refresh when changed blobs exceed 1% of the requested sparse tree
+by default. Set `seat_cow_template_refresh_fraction` per repository to tune the
+fraction from `0` to `1`:
 
-## Laptop verification
+```json
+{"seat_cow_template_refresh_fraction": {"/absolute/path/to/repo": 0.1}}
+```
 
-For each repository, create a new seat, then release it cleanly and reuse it at
+To explicitly refresh a repository's template to its current `origin/HEAD`,
+run:
+
+```sh
+python3 scripts/goalflight_worktree_pool.py refresh-seat-cow-templates \
+  --project-root /absolute/path/to/repo
+```
+
+When `origin/HEAD` is unavailable, the command uses `origin/main` when present,
+then the current `HEAD`. Superseded generations remain while a reader holds
+their generation lock; a later refresh or seat preparation can remove them after release.
+
+When the filesystem or template cannot support cloning and CoW is optional, seat
+creation catches `CowFallback`, completes a plain Git checkout, and records the
+fallback reason. Operations that require CoW return a retryable failure.
+Leaving CoW enabled is safe on non-APFS hosts.
+
+## Verification
+
+On an APFS repository, create a new seat, then release it cleanly and reuse it at
 the **same base commit**. Inspect the seat's
 `.git/worktrees/<seat>/goalflight-cow.json` report, or read it with
-`goalflight_seat_cow.read_seat_cow_report(Path(seat_path))`. For the new seat,
-confirm `population: cow`, `clone: clonefile`, `filesystem: apfs`, and
-`operation: new`. For the clean same-base reuse, confirm the same values with
-`operation: reuse`.
+`goalflight_seat_cow.read_seat_cow_report(Path(seat_path))`. Confirm
+`population: cow`, `clone: clonefile`, `filesystem: apfs`, and `operation: new`
+for creation, then the same values with `operation: reuse`.
 
-A reuse that changes the base commit intentionally skips CoW priming so Git's
-existing index can remove outgoing tracked paths. Its report is
-`population: plain`, `cow_skipped: true`, and `reason: base-changed`; tracked
-changes also skip priming and report `reason: tracked-changes`. These are
-expected skips, not filesystem or conversion fallbacks. A fallback instead
-reports `population: plain` without `cow_skipped` and with its fallback
-`reason`; keep that seat and investigate the reason before enabling another
-repository.
+A CoW seat reused at a different base is retired and recreated from the target
+generation, preserving recovery refs and ignored payloads. Its report records
+`operation: remint-on-reuse`. Same-base reuse leaves the checkout in place.
+Repositories without a usable CoW template retain the ordinary in-place reset
+path.
 
-Enable the next repository only after one new-seat report and one clean
-same-base reuse report both show the expected CoW path. This confirms those
-operations for the observed repository, filesystem, Git conversion settings,
-sparse profile, and template generation. It does not validate other
-repositories or configurations, or prove that changed-base and tracked-dirty
-reuse used CoW; those cases are expected to skip it.
+Each report confirms only the observed repository, filesystem, Git conversion
+settings, sparse profile, and template generation. It does not validate other
+repositories or configurations.
 
-Verify the write comparison in a temporary repo with:
+The write comparison can be checked in a temporary repo with:
 
 ```sh
 python3 -m pytest -q -s tests/python/test_worktree_seat_cow.py::test_measured_write_bytes_for_three_thousand_file_seat
@@ -47,12 +61,12 @@ It prints APFS private payload bytes for a full seat, the template before its
 first clone, the first seat after cloning, and a warm seat. The first value is
 the one-time cost per template generation; the warm value is per seat. It also
 prints the cumulative payload allocation for the cold and warm preparations.
-The report excludes Git administrative files and filesystem metadata. Run the
-existing idle-seat dedupe once and confirm it reports little or no sharing work
-for these seats.
+The report excludes Git administrative files and filesystem metadata. The
+existing idle-seat dedupe should report little or no sharing work for these
+seats.
 
-## Rollback
+## Disable
 
-Set the repository's value to `false` or remove its entry. New and reused seats
-then follow the existing checkout path immediately. In-flight seats remain
+Set the repository's value to `false` to keep new and reused seats on the plain
+checkout path. Removing the entry restores the default. In-flight seats remain
 valid, and `goalflight_seat_dedupe.py` remains available for idle seats.

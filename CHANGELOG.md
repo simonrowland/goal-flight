@@ -6,6 +6,47 @@ incremented when meaningful skill behaviour changes.
 
 ## [Unreleased]
 
+## [1.7.7] - 2026-12-08
+
+### Added
+
+- Muse is available as a worker adapter, with version and update checks.
+
+### Changed
+
+- **Remote CI.** Project runs now use isolated, tree-pinned environments. Snapshot
+  transfers reuse bounded bundles and versioned policy caches; terminal receipts
+  survive retries and worker loss, and cleanup releases old run payloads safely.
+  Placement waits for capacity and drains, honors configured box restrictions,
+  and reports progress and command refusals clearly.
+- **Worktree seats and reaping.** Copy-on-write seats can be refreshed and
+  re-minted while preserving shared data. Recovery checks checkout identity,
+  quarantines incomplete seats, and retains work when ownership or occupancy is
+  uncertain. Home and seat reapers advance incrementally and expose sweep
+  progress.
+- **Dispatch.** Dispatch records preserve writable custody and dirty-seat state.
+  Late holds and interrupted workers recover without treating a live process as
+  failed, and long output tails can provide dispatch-bound completion evidence.
+  Admission and cleanup use bounded waits and stronger process identity checks.
+- **Upgrade notes for 1.7.6 users.** Dispatch admission now uses a 10 GB free
+  space floor and waits up to 1800 seconds
+  (`GOALFLIGHT_DISPATCH_DISK_FLOOR_WAIT_SECONDS`) before refusing. Codex worker
+  homes are retained for 24 hours of awake time and then deleted; resuming an
+  older session after deletion fails with `rollout missing`. Copy-on-write seats
+  are enabled by default when `seat_cow_templates` is absent. When CoW is
+  optional, a slow or failed population can fall back to a plain checkout;
+  operations requiring CoW return a retryable failure. Scratch retention is
+  one day, the low-space threshold is 50 GB, and the removed
+  `--scratch-expire-resumable-days` flag is no longer accepted.
+- **Controller tools.** Status reports expose worker liveness, session and
+  worktree details, and reconcile eligible terminal output. Fleet status handles
+  queue entries removed during a read, while controller commands warn about
+  stale development checkouts and bound remote probes.
+
+### Known issues
+
+- Seat population can be slow on large repositories. A fix is planned for 1.7.8.
+
 ## [1.7.6] - 2026-10-27
 
 ### Added
@@ -322,7 +363,7 @@ incremented when meaningful skill behaviour changes.
 
 - Journal-host mail RPC (`scripts/goalflight_mail_rpc.py`) so a Grok Bot
   controller can peek, drain, and post through `goalflight_messages.py`
-  over Tailscale or loopback. Bearer auth, default bind `127.0.0.1:8787`,
+  over VPN or loopback. Bearer auth, default bind `127.0.0.1:8787`,
   public `0.0.0.0` / `::` refused without an explicit opt-in. Wake webhooks
   stay nudge-only. See `docs/hosts/mail-rpc.md`.
 
@@ -3134,7 +3175,7 @@ oops, X+1").
   marker-vocabulary line is missing — without it, workers can't signal back
   through the marker channel.
 - **Private-domain leak in worked examples**: the inline-office-hours section's
-  example was specific to plasma-physics research; replaced with a
+  example included domain-specific research details; replaced with a
   domain-agnostic `status='cancelled'` rows / aggregate example readable by
   any project. The codex-goal-prompt template's pre-paste-anti-example
   similarly genericized.

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
+import copy
 import datetime as dt
 import errno
 import hashlib
@@ -109,6 +111,128 @@ def runs_archive_dir(*, create: bool = True) -> Path:
     if create:
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
     return path
+
+
+def runs_tombstone_dir(*, create: bool = True) -> Path:
+    path = state_dir() / "runs.d.tombstones"
+    if create:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return path
+
+
+PRE_WORKER_DISCARD_STATES = frozenset(
+    {"queued", "queued_capacity", "waiting_capacity", "submitted", "claimed", "prelaunch_failed"}
+)
+
+
+def _preworker_discard_tombstone_paths(dispatch_id: str) -> list[Path]:
+    tombstone_dir = runs_tombstone_dir(create=False)
+    if goalflight_fs.path_presence(tombstone_dir) != "present":
+        return []
+    prefix = f"{goalflight_compat.safe_dispatch_filename(dispatch_id)}."
+    try:
+        return sorted(tombstone_dir.glob(f"{prefix}*.json"))
+    except OSError:
+        return []
+
+
+def _has_preworker_discard_tombstone(
+    dispatch_id: str, file_identity: tuple[int, int, int, int] | None
+) -> bool:
+    if file_identity is None:
+        return False
+    for path in _preworker_discard_tombstone_paths(dispatch_id):
+        try:
+            tombstone = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if (
+            isinstance(tombstone, dict)
+            and tombstone.get("dispatch_id") == dispatch_id
+            and tombstone.get("state") == "discarded_preworker"
+            and (
+                tombstone.get("record_device"),
+                tombstone.get("record_inode"),
+                tombstone.get("record_mtime_ns"),
+                tombstone.get("record_size"),
+            ) == file_identity
+        ):
+            return True
+    return False
+
+
+def discard_preworker_record(
+    dispatch_id: str, *, discard_identity: str
+) -> str | None:
+    """Tombstone and unlink only this attempt's still-pre-worker mirror.
+
+    The caller holds StateLock, so reread, ownership check, tombstone and unlink
+    cannot cross another ledger publisher.
+    """
+    path = record_path(dispatch_id, create=False)
+    presence = goalflight_fs.path_presence(path)
+    if presence == "absent":
+        return None
+    if presence != "present":
+        return f"ledger row is unreadable: {path}"
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return f"ledger row is unreadable: {path}"
+    if not isinstance(record, dict):
+        return f"ledger row is not an object: {path}"
+    if record.get("preworker_discard_identity") != discard_identity:
+        return f"ledger row belongs to a different attempt: {path}"
+    if record.get("state") not in PRE_WORKER_DISCARD_STATES:
+        return f"ledger row is no longer pre-worker ({record.get('state')}): {path}"
+    if any(
+        record.get(key) not in (None, "", {}, [])
+        for key in (
+            "worker_pid", "worker_identity", "expected_worker_identity",
+            "worker_pgid", "worker_instance", "worker_process_identity",
+            "engine_pid",
+        )
+    ) or record.get("worker_spawn_attempted") not in (None, False) or record.get(
+        "spawn_state"
+    ) not in (None, "", "none"):
+        return f"ledger row has worker spawn evidence: {path}"
+
+    stat = path.stat()
+    tombstone_dir = runs_tombstone_dir()
+    tombstone = {
+        "dispatch_id": dispatch_id,
+        "attempt_identity": discard_identity,
+        "state": "discarded_preworker",
+        "timestamp": utc_now(),
+        "record_device": stat.st_dev,
+        "record_inode": stat.st_ino,
+        "record_mtime_ns": stat.st_mtime_ns,
+        "record_size": stat.st_size,
+    }
+    tombstone_path = tombstone_dir / (
+        f"{goalflight_compat.safe_dispatch_filename(dispatch_id)}.{discard_identity}.json"
+    )
+    temporary = tombstone_path.with_suffix(f".json.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as handle:
+            handle.write(json.dumps(tombstone, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(tombstone_path)
+        dir_fd = os.open(tombstone_dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        path.unlink()
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return None
 
 
 def lock_path() -> Path:
@@ -291,6 +415,12 @@ def _process_identity_before_deadline(
 ) -> dict | None:
     if not pid:
         return None
+
+    def start_token() -> str | None:
+        if start_token_result is not _START_TOKEN_UNSET:
+            return start_token_result
+        return _process_start_token(pid)
+
     try:
         liveness = goalflight_compat.pid_liveness(pid)
     except (OSError, subprocess.SubprocessError):
@@ -298,16 +428,16 @@ def _process_identity_before_deadline(
     if liveness is False:
         return None
     if liveness is None:
-        return {
+        ident = {
             "pid": pid,
             "identity_available": False,
             "identity_probe_error": True,
             "identity_source": "pid_probe_error",
         }
-    def start_token() -> str | None:
-        if start_token_result is not _START_TOKEN_UNSET:
-            return start_token_result
-        return _process_start_token(pid)
+        token = start_token()
+        if token:
+            ident["start_token"] = token
+        return ident
 
     def unknown_identity() -> dict:
         ident = {
@@ -487,6 +617,15 @@ def compare_process_identities(
     """Pure worker identity comparison shared by verdict and reap paths."""
     if current_identity is None:
         return False, "dead"
+    if expected_identity:
+        expected_start_token = expected_identity.get("start_token")
+        actual_start_token = current_identity.get("start_token")
+        if (
+            expected_start_token
+            and actual_start_token
+            and actual_start_token != expected_start_token
+        ):
+            return False, "pid_reused_start_token"
     if current_identity.get("identity_probe_error"):
         # A failed probe is absence of evidence. Keep boolean consumers on the
         # conservative maybe-live side while carrying the explicit reason to
@@ -527,6 +666,15 @@ def compare_fine_process_identities(
     """Require the fine start token before authorizing a destructive action."""
     if current_identity is None:
         return False, "dead"
+    if expected_identity:
+        expected_start_token = expected_identity.get("start_token")
+        actual_start_token = current_identity.get("start_token")
+        if (
+            expected_start_token
+            and actual_start_token
+            and actual_start_token != expected_start_token
+        ):
+            return False, "pid_reused_start_token"
     if current_identity.get("identity_probe_error"):
         return False, "identity_indeterminate"
     if not expected_identity:
@@ -615,6 +763,7 @@ def worker_identity_liveness(
     record: dict,
     *,
     current_identity: object = _IDENTITY_UNSET,
+    identity_probe=None,
 ) -> tuple[str, str]:
     """Three-state worker liveness: ``live`` / ``dead`` / ``unknown``, plus reason.
 
@@ -623,12 +772,62 @@ def worker_identity_liveness(
     different process (``pid_reused_*``) is ``dead``: the recorded worker is
     gone even though the PID number survives.
     """
-    matched, reason = identity_matches(record, current_identity=current_identity)
-    if reason in {"no_pid", "identity_indeterminate"}:
+    try:
+        if identity_probe is not None:
+            matched, reason = identity_probe(record)
+        elif current_identity is _IDENTITY_UNSET:
+            matched, reason = identity_matches(record)
+        else:
+            matched, reason = identity_matches(record, current_identity=current_identity)
+    except Exception as exc:
+        return "unknown", f"identity_check_error:{type(exc).__name__}"
+    if reason in {
+        "no_pid",
+        "identity_indeterminate",
+        "identity_pid_mismatch",
+    } or str(reason).startswith("identity_check_error"):
         return "unknown", reason
     if matched:
         return "live", reason
     return "dead", reason
+
+
+def live_timeout_outcome(
+    record: dict,
+    *,
+    state: object = None,
+    reason: object = None,
+    worker_still_alive: bool | None = None,
+    identity_record: dict | None = None,
+) -> bool:
+    """Whether a timeout outcome must remain open for a live worker."""
+    outcome_reason = reason or record.get("reason") or record.get("error")
+    normalized_state = (
+        terminal_state_for(state, outcome_reason) if state is not None else "unknown"
+    )
+    if normalized_state == "idle_timeout":
+        outcome_states = (state,)
+    elif state == "terminal_pending":
+        outcome_states = (record.get("terminal_pending_state"),)
+    elif state is None or normalized_state == "unknown":
+        outcome_states = (
+            record.get("terminal_pending_state"),
+            record.get("terminal_state"),
+            record.get("state"),
+        )
+    else:
+        # A newer explicit terminal outcome takes precedence over a stale
+        # timeout state retained in the source record.
+        return False
+    if not any(
+        terminal_state_for(outcome_state, outcome_reason) == "idle_timeout"
+        for outcome_state in outcome_states
+        if outcome_state is not None
+    ):
+        return False
+    if worker_still_alive is True:
+        return True
+    return worker_identity_liveness(identity_record or record)[0] == "live"
 
 
 def _terminal_sidecar_observation(
@@ -736,33 +935,32 @@ def _is_detached_controller_dead_record(record: dict) -> bool:
 
 def classify(record: dict) -> str:
     state = record.get("state", "running")
-    if _is_detached_controller_dead_record(record):
-        ok, reason = identity_matches(record)
-        if reason == "identity_indeterminate":
-            return "identity_indeterminate"
-        if ok:
-            return "expected_live"
-        if reason == "dead":
-            return "worker_dead"
-        if reason == "no_pid":
-            return "unknown_no_pid"
-        return f"stale_{reason}"
-    if goalflight_dispatch_states.is_terminal_state(state):
-        return state
     if state in {"queued", "waiting_capacity"}:
         # Queued for a capacity slot: no worker exists yet, so the identity
         # checks below would misread this as unknown/ambiguous. It is a live,
         # expected phase of dispatch (bounded by the capacity-wait deadline).
         return "queued_capacity"
-    ok, reason = identity_matches(record)
-    if reason == "identity_indeterminate":
-        return "identity_indeterminate"
-    if ok:
+    liveness, reason = worker_identity_liveness(record)
+    if _is_detached_controller_dead_record(record):
+        if liveness == "unknown":
+            return "unknown_no_pid" if reason == "no_pid" else "identity_indeterminate"
+        if liveness == "live":
+            return "expected_live"
+        if reason == "dead":
+            return "worker_dead"
+        return f"stale_{reason}"
+    if goalflight_dispatch_states.is_terminal_state(state):
+        if liveness == "live":
+            return "expected_live"
+        if liveness == "unknown":
+            return state if reason == "no_pid" else "identity_indeterminate"
+        return state
+    if liveness == "unknown":
+        return "unknown_no_pid" if reason == "no_pid" else "identity_indeterminate"
+    if liveness == "live":
         return "expected_live"
     if state == "watcher_stopped":
         return "watcher_stopped"
-    if reason == "no_pid":
-        return "unknown_no_pid"
     return f"stale_{reason}"
 
 
@@ -797,6 +995,68 @@ def preserve_first_terminal_time(record: dict, terminal_at: object = None) -> st
     return None
 
 
+_ATTEMPT_RESUME_METADATA_KEYS = (
+    "agent",
+    "account",
+    "engine",
+    "effective_account",
+    "engine_session_id",
+    "codex_session_id",
+    "codex_home",
+    "codex_home_owner_dispatch_id",
+    "parent_dispatch_id",
+    "shape",
+    "worker_cwd",
+    "worktree_id",
+    "worktree_seat",
+    "worktree_path",
+    "worktree_base",
+    "worktree_head",
+    "worktree_branch",
+    "worktree_keep_ref",
+    "worktree_quarantine_ref",
+    "worktree_reclaimed_dispatch_id",
+    "worktree_ignored_archive",
+    "model",
+    "reasoning_effort",
+    "read_only",
+    "os_sandbox",
+    "dispatch_argv",
+)
+
+
+def _sync_attempt_resume_metadata(record: dict) -> None:
+    """Keep launch and resume facts on the journal attempt as ledger learns them."""
+    dispatch_id = str(record.get("dispatch_id") or "").strip()
+    root_value = record.get("project_root")
+    if not dispatch_id or root_value in (None, ""):
+        return
+    metadata = {
+        key: record[key]
+        for key in _ATTEMPT_RESUME_METADATA_KEYS
+        if record.get(key) not in (None, "")
+    }
+    if not metadata:
+        return
+    root = goalflight_task.resolve_project_root_for_read(str(root_value))
+    if root is None:
+        return
+    journal_path = goalflight_journal.resolve_journal_path(root)
+    if not journal_path.is_file():
+        return
+    reader = goalflight_journal.Journal.open_reader(root)
+    if reader.attempt_for_dispatch(dispatch_id) is None:
+        return
+    result = goalflight_journal.Journal(root).update_attempt_resume_metadata(
+        dispatch_id, metadata
+    )
+    if not result.committed or result.value is not True:
+        raise RuntimeError(
+            f"could not persist resume metadata for dispatch {dispatch_id}: "
+            f"{result.reason or 'attempt disappeared'}"
+        )
+
+
 def write_record(record: dict) -> Path:
     """Persist one ledger row without destroying unreadable existing evidence.
 
@@ -809,6 +1069,14 @@ def write_record(record: dict) -> Path:
         record["project_root"] = canonicalize_project_root_on_store(
             record["project_root"]
         )
+    path = _write_canonical_record(record)
+    _sync_attempt_resume_metadata(record)
+    return path
+
+
+def _write_canonical_record(record: dict) -> Path:
+    """Publish a row whose project identity was resolved before taking a lock."""
+    goalflight_journal.validate_dispatch_owner_fields(record)
     path = record_path(record["dispatch_id"])
     presence = goalflight_fs.path_presence(path)
     if presence == "unknown":
@@ -919,6 +1187,10 @@ def _unreadable_record(path: Path, dispatch_id: str | None = None) -> dict:
 
 
 def read_record(dispatch_id: str) -> dict | None:
+    return _read_record(dispatch_id)
+
+
+def _read_record(dispatch_id: str) -> dict | None:
     """Read one ledger row by dispatch_id. Unreadable is not absent.
 
     ``read_records`` scans the whole runs dir. Recovery used to call that on
@@ -933,29 +1205,38 @@ def read_record(dispatch_id: str) -> dict | None:
         return _unreadable_record(
             path, goalflight_compat.safe_dispatch_filename(dispatch_id)
         )
-    if presence == "absent":
-        archive_root = runs_archive_dir(create=False)
-        archive_presence = goalflight_fs.path_presence(archive_root)
-        if archive_presence == "absent":
-            return None
-        if archive_presence == "unknown":
-            return _unreadable_record(
-                archive_root,
-                goalflight_compat.safe_dispatch_filename(dispatch_id),
-            )
-        filename = f"{goalflight_compat.safe_dispatch_filename(dispatch_id)}.json"
+    if presence == "present":
         try:
-            months = sorted(os.listdir(archive_root), reverse=True)
-        except OSError:
-            return _unreadable_record(archive_root, filename[:-5])
-        for month in months:
-            candidate = archive_root / month / filename
-            if goalflight_fs.path_presence(candidate) != "present":
-                continue
-            path = candidate
-            break
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            # Archival can move a canonical row after the presence check.
+            pass
+        except (OSError, json.JSONDecodeError):
+            return _unreadable_record(path)
         else:
-            return None
+            return record if isinstance(record, dict) else _unreadable_record(path)
+    archive_root = runs_archive_dir(create=False)
+    archive_presence = goalflight_fs.path_presence(archive_root)
+    if archive_presence == "absent":
+        return None
+    if archive_presence == "unknown":
+        return _unreadable_record(
+            archive_root,
+            goalflight_compat.safe_dispatch_filename(dispatch_id),
+        )
+    filename = f"{goalflight_compat.safe_dispatch_filename(dispatch_id)}.json"
+    try:
+        months = sorted(os.listdir(archive_root), reverse=True)
+    except OSError:
+        return _unreadable_record(archive_root, filename[:-5])
+    for month in months:
+        candidate = archive_root / month / filename
+        if goalflight_fs.path_presence(candidate) != "present":
+            continue
+        path = candidate
+        break
+    else:
+        return None
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -1121,8 +1402,24 @@ def _peek_top_level_state(raw: str) -> str | None:
     return match.group(1) if match else None
 
 
+_LAUNCH_RECORD_CACHE = contextvars.ContextVar("launch_record_cache", default=None)
+
+
+@contextlib.contextmanager
+def _cache_launch_records():
+    """Reuse parsed unchanged files, never the directory listing, for one launch."""
+    token = _LAUNCH_RECORD_CACHE.set({"rows": {}, "reuse_before_ns": None})
+    try:
+        yield
+    finally:
+        _LAUNCH_RECORD_CACHE.reset(token)
+
+
 def read_records(
-    *, skip_terminal: bool = False, recent_window_days: float | None = None
+    *,
+    skip_terminal: bool = False,
+    recent_window_days: float | None = None,
+    vanished: str = "unknown",
 ) -> list[dict]:
     """Load ledger rows.
 
@@ -1143,8 +1440,13 @@ def read_records(
     timestamps before moving them out of this directory. An absent ledger
     directory returns an empty list; an indeterminate directory presence
     raises ``OSError`` so callers fail closed instead of treating an unreadable
-    ledger as an observed empty one.
+    ledger as an observed empty one. ``vanished="unknown"`` preserves that
+    fail-closed distinction for a listed name missing during the read, after
+    first checking whether it was archived. Report-only scans may request
+    ``vanished="absent"``.
     """
+    if vanished not in {"unknown", "absent"}:
+        raise ValueError("vanished must be 'unknown' or 'absent'")
     if recent_window_days is not None and (
         not math.isfinite(float(recent_window_days)) or float(recent_window_days) < 0
     ):
@@ -1154,6 +1456,19 @@ def read_records(
         if recent_window_days is not None
         else None
     )
+    cache_state = _LAUNCH_RECORD_CACHE.get() if not skip_terminal and recent_cutoff is None else None
+    cache = cache_state["rows"] if cache_state is not None else None
+    if cache_state is not None and cache_state["reuse_before_ns"] is None:
+        # Git's racy-clean rule: equal metadata cannot prove recent bytes.
+        # Two seconds covers HFS/FAT granularity. A rename or write after T0
+        # sets ctime >= T0 (within that granularity), so it cannot collide with
+        # a cached row whose mtime AND ctime strictly precede this bound.
+        cache_state["reuse_before_ns"] = time.time_ns() - 2_000_000_000
+    next_cache = {}
+
+    def identity(st):
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
     records: list[dict] = []
     listed = 0
     parsed = 0
@@ -1161,6 +1476,8 @@ def read_records(
     path = runs_dir(create=False)
     presence = goalflight_fs.path_presence(path)
     if presence == "absent":
+        if cache is not None:
+            cache.clear()
         _LAST_READ_WORK.update(listed=0, parsed=0, skipped_terminal=0)
         return records
     if presence == "unknown":
@@ -1177,13 +1494,59 @@ def read_records(
             continue
         listed += 1
         p = path / name
+        key = None
+        file_identity = None
+        try:
+            listed_stat = p.stat()
+            file_identity = (
+                listed_stat.st_dev,
+                listed_stat.st_ino,
+                listed_stat.st_mtime_ns,
+                listed_stat.st_size,
+            )
+        except OSError:
+            listed_stat = None
+        if cache is not None:
+            if listed_stat is not None:
+                key = identity(listed_stat)
+            previous = cache.get(p)
+            if key is not None and previous is not None and previous[0] == key and max(key[2], key[3]) < cache_state["reuse_before_ns"] and os.access(p, os.R_OK):
+                records.append(copy.deepcopy(previous[1]))
+                next_cache[p] = previous
+                continue
         try:
             raw = p.read_text()
+        except FileNotFoundError:
+            # A terminal row may have moved to month-partitioned archive
+            # storage while this snapshot was being read. Reuse it when found;
+            # otherwise ownership-sensitive scans must retain uncertainty.
+            archived = read_record(p.stem)
+            if archived is not None:
+                if skip_terminal and is_terminal_state(_terminal_key(archived)):
+                    skipped_terminal += 1
+                    continue
+                if (
+                    recent_cutoff is not None
+                    and is_terminal_state(_terminal_key(archived))
+                    and (terminal_at := _terminal_record_time(archived)) is not None
+                    and terminal_at.timestamp() < recent_cutoff
+                ):
+                    skipped_terminal += 1
+                    continue
+                records.append(archived)
+            elif _has_preworker_discard_tombstone(p.stem, file_identity):
+                continue
+            elif vanished == "unknown":
+                records.append(_unreadable_record(p, p.stem))
+            continue
         except OSError:
             parsed += 1
             records.append(_unreadable_record(p))
             continue
-        peeked = _peek_top_level_state(raw)
+        peeked = (
+            _peek_top_level_state(raw)
+            if skip_terminal or recent_cutoff is not None else None
+        )
         if skip_terminal:
             if peeked is not None and goalflight_dispatch_states.is_terminal_state(peeked):
                 skipped_terminal += 1
@@ -1197,22 +1560,35 @@ def read_records(
                 if p.stat().st_mtime < recent_cutoff:
                     skipped_terminal += 1
                     continue
+            except FileNotFoundError:
+                continue
             except OSError:
                 parsed += 1
                 records.append(_unreadable_record(p))
                 continue
         try:
-            records.append(json.loads(raw))
+            row = json.loads(raw)
         except json.JSONDecodeError:
             records.append(_unreadable_record(p))
+        else:
+            records.append(row)
+            if cache is not None and key is not None:
+                try:
+                    if key == identity(p.stat()):
+                        next_cache[p] = (key, copy.deepcopy(row))
+                except OSError:
+                    pass  # changed/disappeared evidence must not seed the cache
         parsed += 1
+    if cache is not None:
+        cache.clear()
+        cache.update(next_cache)
     _LAST_READ_WORK.update(
         listed=listed, parsed=parsed, skipped_terminal=skipped_terminal
     )
     return records
 
 
-def _read_archived_records() -> list[dict]:
+def _read_archived_records(*, include_source_path: bool = False) -> list[dict]:
     """Load archived rows for reconciliation, which repairs terminal history."""
     archive_root = runs_archive_dir(create=False)
     presence = goalflight_fs.path_presence(archive_root)
@@ -1224,6 +1600,9 @@ def _read_archived_records() -> list[dict]:
     for month in sorted(os.listdir(archive_root), reverse=True):
         month_dir = archive_root / month
         if not month_dir.is_dir():
+            unreadable = _unreadable_record(month_dir)
+            unreadable["archive_error"] = "not_directory"
+            records.append(unreadable)
             continue
         for name in sorted(os.listdir(month_dir)):
             if not name.endswith(".json"):
@@ -1231,12 +1610,20 @@ def _read_archived_records() -> list[dict]:
             path = month_dir / name
             try:
                 record = json.loads(path.read_text())
-            except (OSError, json.JSONDecodeError):
-                records.append(_unreadable_record(path))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                unreadable = _unreadable_record(path)
+                unreadable["archive_error"] = type(exc).__name__
+                records.append(unreadable)
                 continue
             if isinstance(record, dict):
                 record["_archived_record"] = True
+                if include_source_path:
+                    record["_archive_path"] = str(path)
                 records.append(record)
+            else:
+                unreadable = _unreadable_record(path)
+                unreadable["archive_error"] = "not_object"
+                records.append(unreadable)
     return records
 
 
@@ -1360,68 +1747,170 @@ def _terminal_record_time(record: dict) -> dt.datetime | None:
     return None
 
 
-def archive_terminal_records(*, now: dt.datetime | None = None) -> dict[str, object]:
-    """Move settled rows past retention into month-partitioned cold storage."""
+def _prune_preworker_discard_tombstones(cutoff: dt.datetime) -> None:
+    tombstone_dir = runs_tombstone_dir(create=False)
+    if goalflight_fs.path_presence(tombstone_dir) != "present":
+        return
+    for path in tombstone_dir.iterdir():
+        if not path.is_file():
+            continue
+        if path.name.endswith(".tmp"):
+            try:
+                expired = dt.datetime.fromtimestamp(
+                    path.stat().st_mtime, tz=dt.timezone.utc
+                ) < cutoff
+            except OSError:
+                continue
+            if expired:
+                path.unlink(missing_ok=True)
+            continue
+        if not path.name.endswith(".json"):
+            continue
+        try:
+            tombstone = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            try:
+                expired = dt.datetime.fromtimestamp(
+                    path.stat().st_mtime, tz=dt.timezone.utc
+                ) < cutoff
+            except OSError:
+                continue
+            if expired:
+                path.unlink(missing_ok=True)
+            continue
+        if not isinstance(tombstone, dict):
+            continue
+        tombstone_at = parse_utc(tombstone.get("timestamp"))
+        if (
+            tombstone.get("state") == "discarded_preworker"
+            and tombstone_at is not None
+            and tombstone_at < cutoff
+        ):
+            path.unlink(missing_ok=True)
+
+
+def archive_terminal_records(
+    *, now: dt.datetime | None = None, deadline: float | None = None,
+) -> dict[str, object]:
+    """Scan unlocked; move only rows whose eligibility still holds under lock."""
+    import goalflight_reap_dispatch_homes as reaper
+
     current = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
     cutoff = current - dt.timedelta(days=TERMINAL_RECORD_RETENTION_DAYS)
-    moved = 0
-    skipped = 0
+    summary: dict[str, object] = {
+        "moved": 0, "skipped": 0, "remaining": 0, "cutoff": cutoff.isoformat(),
+    }
     source_dir = runs_dir(create=False)
     archive_root = runs_archive_dir(create=False)
-    with StateLock():
-        presence = goalflight_fs.path_presence(source_dir)
-        if presence == "absent":
-            return {"moved": 0, "skipped": 0, "cutoff": cutoff.isoformat()}
-        if presence == "unknown":
-            raise OSError(f"ledger directory unreadable: {source_dir}")
+    lock = StateLock() if deadline is None else StateLock.try_acquire(deadline)
+    if lock is None:
+        summary["deadline_reached"] = True
+        return summary
+    with lock:
+        if deadline is not None and time.monotonic() >= deadline:
+            summary["deadline_reached"] = True
+            return summary
+        _prune_preworker_discard_tombstones(cutoff)
+    presence = goalflight_fs.path_presence(source_dir)
+    if presence == "absent":
+        return summary
+    if presence == "unknown":
+        raise OSError(f"ledger directory unreadable: {source_dir}")
 
-        candidates: list[tuple[Path, Path]] = []
-        for name in sorted(os.listdir(source_dir)):
-            if not name.endswith(".json"):
-                continue
-            source = source_dir / name
-            try:
-                record = json.loads(source.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                skipped += 1
-                continue
-            if not isinstance(record, dict) or not goalflight_dispatch_states.is_terminal_state(
-                _terminal_key(record)
+    def eligible(record: dict) -> bool:
+        terminal_at = _terminal_record_time(record)
+        return (
+            goalflight_dispatch_states.is_terminal_state(_terminal_key(record))
+            and terminal_at is not None and terminal_at < cutoff
+            and not reaper._scratch_chain_unharvested({"row"}, {"row": record})
+        )
+
+    # Ledger writers publish by atomic replace. A directory change invalidates
+    # the reference inventory; abandon this sweep rather than parse it locked.
+    directory_version = source_dir.stat().st_mtime_ns
+    candidates: list[Path] = []
+    references: set[str] = set()
+    for name in sorted(os.listdir(source_dir)):
+        if deadline is not None and time.monotonic() >= deadline:
+            summary["deadline_reached"] = True
+            summary["remaining"] = len(candidates)
+            return summary
+        if not name.endswith(".json"):
+            continue
+        source = source_dir / name
+        try:
+            record = json.loads(source.read_text(encoding="utf-8"))
+            if not isinstance(record, dict):
+                raise ValueError("ledger row is not an object")
+        except (OSError, ValueError):
+            # An unreadable row may own a resume reference.
+            summary["reason"] = "ledger_unreadable"
+            return summary
+        if not goalflight_dispatch_states.is_terminal_state(_terminal_key(record)):
+            for field in ("parent_dispatch_id", "codex_home_owner_dispatch_id", "requeued_from"):
+                value = record.get(field)
+                if value:
+                    references.add(goalflight_compat.safe_dispatch_filename(str(value)))
+        if eligible(record):
+            candidates.append(source)
+        else:
+            summary["skipped"] += 1
+    summary["remaining"] = len(candidates)
+    for source in candidates:
+        if deadline is not None and time.monotonic() >= deadline:
+            summary["deadline_reached"] = True
+            break
+        lock = StateLock() if deadline is None else StateLock.try_acquire(deadline)
+        if lock is None:
+            summary["deadline_reached"] = True
+            break
+        with lock:
+            if source_dir.stat().st_mtime_ns != directory_version:
+                summary["reason"] = "ledger_changed"
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                summary["deadline_reached"] = True
+                break
+            pending = reaper._pending_codex_home_resume_ids()
+            if pending is None:
+                summary["reason"] = "queue_unreadable"
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                summary["deadline_reached"] = True
+                break
+            record = read_record(source.stem)
+            if (
+                record is None or record_is_unreadable(record)
+                or not eligible(record)
+                or source.stem in references
+                or source.stem in {
+                    goalflight_compat.safe_dispatch_filename(value) for value in pending
+                }
             ):
-                skipped += 1
+                summary["skipped"] += 1
+                summary["remaining"] -= 1
                 continue
             terminal_at = _terminal_record_time(record)
-            if terminal_at is None or terminal_at >= cutoff:
-                skipped += 1
-                continue
-            destination = archive_root / terminal_at.strftime("%Y-%m") / name
+            destination = archive_root / terminal_at.strftime("%Y-%m") / source.name
             destination_presence = goalflight_fs.path_presence(destination)
-            if destination_presence == "present":
-                raise OSError(f"archive destination already exists: {destination}")
-            if destination_presence == "unknown":
-                raise OSError(f"archive destination unreadable: {destination}")
-            candidates.append((source, destination))
-
-        for _source, destination in candidates:
+            if destination_presence != "absent":
+                print(f"goalflight_ledger: archive skipped {source.name}: "
+                      f"destination {destination_presence}: {destination}", file=sys.stderr)
+                summary["skipped"] += 1
+                summary["remaining"] -= 1
+                continue
             destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        for source, destination in candidates:
-            if goalflight_fs.path_presence(destination) != "absent":
-                raise OSError(f"archive destination already exists: {destination}")
             source.replace(destination)
-            moved += 1
-
-        if candidates:
-            for directory in {
-                source_dir,
-                archive_root,
-                *(destination.parent for _, destination in candidates),
-            }:
+            directory_version = source_dir.stat().st_mtime_ns
+            summary["moved"] += 1
+            summary["remaining"] -= 1
+            for directory in (source_dir, archive_root, destination.parent):
                 fd = os.open(directory, os.O_RDONLY)
                 try:
                     os.fsync(fd)
                 finally:
                     os.close(fd)
-    return {"moved": moved, "skipped": skipped, "cutoff": cutoff.isoformat()}
+    return summary
 
 
 def elapsed_seconds(record: dict, ended_at: str | None = None) -> float | None:
@@ -1438,6 +1927,44 @@ def elapsed_seconds(record: dict, ended_at: str | None = None) -> float | None:
     return round(elapsed, 3)
 
 
+def _muse_policy_terminal_override(
+    record: dict,
+    *,
+    state: str,
+    reason: object,
+    terminal_state: str | None = None,
+    prelaunch_failure: bool | None = None,
+) -> dict | None:
+    """Classify Muse policy evidence for each journal terminal entry path."""
+    if (
+        str(record.get("agent") or "").strip().casefold() != "muse"
+        or prelaunch_failure is True
+        or record.get("prelaunch_failure") is True
+    ):
+        return None
+    proposed_outcome = {
+        "state": state,
+        "terminal_state": terminal_state or terminal_state_for(state, reason),
+        "reason": reason,
+    }
+    tail_path = record.get("stdout_path") or record.get("tail_path")
+    if not isinstance(tail_path, (str, Path)) or not str(tail_path).strip():
+        return {
+            "defer_reason": "muse_policy_evidence_unknown: dispatch tail path missing"
+        }
+    failure = goalflight_terminal.muse_failure_from_tail(Path(tail_path))
+    if failure is None:
+        return None
+    if failure.get("state") == "policy_evidence_unknown":
+        return {"defer_reason": str(failure["reason"])}
+    return {
+        "proposed_outcome": proposed_outcome,
+        "failure": failure,
+        "state": str(failure["state"]),
+        "reason": failure["reason"],
+    }
+
+
 def commit_terminal_authority(
     record: dict,
     *,
@@ -1449,6 +1976,27 @@ def commit_terminal_authority(
     prelaunch_failure: bool | None = None,
 ) -> goalflight_journal.WriteResult[goalflight_journal.TerminalCommit]:
     """Sole journal emitter used by every terminal classifier."""
+    policy = _muse_policy_terminal_override(
+        record,
+        state=state,
+        reason=reason,
+        terminal_state=terminal_state,
+        prelaunch_failure=prelaunch_failure,
+    )
+    if policy is not None and policy.get("defer_reason"):
+        return goalflight_journal.WriteResult(
+            goalflight_journal.WriteDisposition.RETRYABLE,
+            reason=str(policy["defer_reason"]),
+        )
+    muse_policy_override = None
+    if policy is not None:
+        muse_policy_override = {
+            "proposed_outcome": policy["proposed_outcome"],
+            "failure": policy["failure"],
+        }
+        state = str(policy["state"])
+        reason = policy["reason"]
+        terminal_state = None
     resolved_terminal = terminal_state or terminal_state_for(state, reason)
     if (
         terminal_state is None
@@ -1463,6 +2011,25 @@ def commit_terminal_authority(
         return goalflight_journal.WriteResult(
             goalflight_journal.WriteDisposition.RETRYABLE,
             reason=f"derived outcome {resolved_terminal!r} is not terminal",
+        )
+    if live_timeout_outcome(
+        record,
+        state=resolved_terminal,
+        reason=reason,
+        worker_still_alive=worker_still_alive,
+    ):
+        return goalflight_journal.WriteResult(
+            goalflight_journal.WriteDisposition.RETRYABLE,
+            reason="timeout outcome deferred while worker is still alive",
+        )
+    if (
+        muse_policy_override is None
+        and state == "watcher_stopped"
+        and worker_still_alive is True
+    ):
+        return goalflight_journal.WriteResult(
+            goalflight_journal.WriteDisposition.RETRYABLE,
+            reason="watcher_stopped outcome deferred while worker is still alive",
         )
     outcome_record = {
         **record,
@@ -1538,6 +2105,10 @@ def commit_terminal_authority(
         "outcome": failure_envelope(reason) or {},
         "worker_still_alive": worker_still_alive,
     }
+    if record.get("unharvested_work") is True:
+        observation["unharvested_work"] = True
+    if muse_policy_override is not None:
+        observation["muse_policy_override"] = muse_policy_override
     if isinstance(headline, str) and headline.strip():
         observation["headline"] = headline.strip()
     if prelaunch_failure is not None:
@@ -1601,6 +2172,50 @@ def controller_attribution_from_active_lease(
     if lease is None or lease.nonce != nonce:
         return {}
     return {"controller_label": lease.label, "controller_session_id": lease.nonce}
+
+
+def _record_terminal_owner_gap(
+    project_root: str | Path,
+    *,
+    dispatch_id: str,
+    state: object,
+    reason: object,
+    source: str,
+    owner_controller_label: object = None,
+) -> goalflight_journal.WriteResult[dict[str, object]]:
+    """Keep an unowned terminal outcome discoverable without minting an attempt."""
+    resolved_state = str(state or "failed")
+    resolved_terminal = terminal_state_for(resolved_state, reason)
+    payload = goalflight_output_redact.redact_data(
+        {
+            "dispatch_id": dispatch_id,
+            "state": resolved_state,
+            "terminal_state": resolved_terminal,
+            "outcome": failure_envelope(reason) or {},
+            "source": source,
+            "text": (
+                f"terminal outcome {resolved_terminal!r} for {dispatch_id} "
+                "could not be assigned because dispatch ownership is unavailable"
+            ),
+        }
+    )
+    authority = goalflight_journal.open_or_create_journal(project_root)
+    # Only ownerless anomalies use the wildcard so a controller can find them.
+    attention_recipient = (
+        "*"
+        if owner_controller_label in (None, "")
+        else goalflight_journal.validate_controller_label(
+            owner_controller_label, field="owner_controller_label"
+        )
+    )
+    return authority.record_system_attention(
+        item_type="terminal_owner_unavailable",
+        reason="dispatch_owner_missing",
+        dedupe_namespace="terminal-owner-gap",
+        dedupe_key=dispatch_id,
+        payload=payload,
+        recipient_label=attention_recipient,
+    )
 
 
 def claim_attempt_running(
@@ -1674,6 +2289,9 @@ def wait_attempt_running(
 #: match cmd_record's state="running" not-yet-RUNNING payload (committed
 #: behaviour; do not re-fabricate "cas_lost").
 RECORD_DISPOSITION_ATTEMPT_NOT_YET_RUNNING = "attempt_not_yet_running"
+
+# Closed-launch refusal under StateLock. Not the retryable startup race.
+RECORD_DISPOSITION_RUNNING_REGISTRATION_REFUSED = "running_registration_refused"
 
 #: Bounded deadline for re-recording a state="running" transition refused
 #: with RECORD_DISPOSITION_ATTEMPT_NOT_YET_RUNNING.
@@ -1849,6 +2467,23 @@ def scan_surplus(records: list[dict], limit: int = 20) -> list[dict] | None:
     return surplus
 
 
+def _running_registration_refusal(
+    dispatch_id: str,
+    existing: dict | None,
+    authority: goalflight_journal.Journal,
+) -> str | None:
+    """Why this running publish must not replace the closed launch."""
+    if isinstance(existing, dict) and (
+        goalflight_dispatch_states.is_terminal_state(existing.get("state"))
+        or goalflight_dispatch_states.is_terminal_state(existing.get("terminal_state"))
+    ):
+        return "ledger row is terminal"
+    attempt = authority.attempt_for_dispatch(dispatch_id)
+    if attempt is None or attempt.lifecycle_state != goalflight_journal.ATTEMPT_RUNNING:
+        return "journal attempt is not RUNNING"
+    return None
+
+
 def cmd_record(args: argparse.Namespace) -> int:
     dispatch_id = args.dispatch_id or str(uuid.uuid4())
     worker_identity = process_identity(args.worker_pid)
@@ -1959,11 +2594,27 @@ def cmd_record(args: argparse.Namespace) -> int:
         "stderr_path": args.stderr_path,
         "status_path": args.status_path,
         "os_sandbox": os_sandbox,
+        "read_only": bool(getattr(args, "read_only", False)),
         "state": args.state,
         "terminal_state": terminal_state_for(args.state),
         "started_at": utc_now(),
         "hostname": socket.gethostname(),
     }
+    for key in (
+        "worker_pgid",
+        "worker_group_leader_identity",
+        "producer_descendants",
+        "producer_group_contract",
+        "producer_group_contract_enforced",
+    ):
+        value = getattr(args, key, None)
+        if value is not None:
+            record[key] = value
+    preworker_discard_identity = getattr(args, "preworker_discard_identity", None)
+    if args.state == "waiting_capacity" and isinstance(
+        preworker_discard_identity, str
+    ) and preworker_discard_identity:
+        record["preworker_discard_identity"] = preworker_discard_identity
     model = getattr(args, "model", None)
     if isinstance(model, str) and model.strip():
         record["model"] = model.strip()
@@ -1984,6 +2635,16 @@ def cmd_record(args: argparse.Namespace) -> int:
         value = getattr(args, key, None)
         if value:
             record[key] = value
+    # Launch paths pass this with the spawned pid. A later record cannot
+    # invent it, and cmd_record never copies it from an older row.
+    engine_pid = getattr(args, "engine_pid", None)
+    if (
+        isinstance(engine_pid, int)
+        and not isinstance(engine_pid, bool)
+        and engine_pid > 0
+        and engine_pid == record.get("worker_pid")
+    ):
+        record["engine_pid"] = engine_pid
     if record.get("codex_session_id") and not record.get("engine_session_id"):
         record["engine_session_id"] = record["codex_session_id"]
     if request_envelope is not None:
@@ -2114,13 +2775,39 @@ def cmd_record(args: argparse.Namespace) -> int:
         record["attempt_id"] = identity.attempt_id
         record["launch_token"] = identity.launch_token
         record["launch_epoch"] = identity.launch_epoch
+    # Resolving a linked checkout runs git. Do it before the global ledger
+    # lock, which protects only the read/merge/atomic publication below.
+    if record.get("project_root") not in (None, ""):
+        record["project_root"] = canonicalize_project_root_on_store(record["project_root"])
     with StateLock():
         path = record_path(dispatch_id)
+        existing = None
         if path.exists():
             try:
                 existing = json.loads(path.read_text())
             except (OSError, json.JSONDecodeError):
                 existing = {}
+        if args.state == "running":
+            reason = _running_registration_refusal(
+                dispatch_id,
+                existing if isinstance(existing, dict) else None,
+                authority,
+            )
+            if reason:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "dispatch_id": dispatch_id,
+                            "disposition": RECORD_DISPOSITION_RUNNING_REGISTRATION_REFUSED,
+                            "retryable": False,
+                            "error": reason,
+                        },
+                        sort_keys=True,
+                    )
+                )
+                return 3
+        if isinstance(existing, dict):
             if existing.get("started_at"):
                 record["started_at"] = existing["started_at"]
             if (
@@ -2177,7 +2864,6 @@ def cmd_record(args: argparse.Namespace) -> int:
                 "parent_dispatch_id",
                 "model",
                 "reasoning_effort",
-                "lock_holder",
                 "superseded_by",
                 "superseded_at",
                 "supersession_actor",
@@ -2188,7 +2874,13 @@ def cmd_record(args: argparse.Namespace) -> int:
                     record[key] = existing[key]
             if record.get("codex_session_id") and not record.get("engine_session_id"):
                 record["engine_session_id"] = record["codex_session_id"]
-        path = write_record(record)
+            prior_worker = existing.get("worker_pid")
+            if prior_worker not in (None, "") and existing.get("engine_pid") != record.get(
+                "worker_pid"
+            ):
+                record.pop("engine_pid", None)
+        path = _write_canonical_record(record)
+    _sync_attempt_resume_metadata(record)
     try:
         # Prompt mirrors are immutable and write-once. This derived projection
         # must never make a dispatch fail; the hourly producer catch-up repairs
@@ -2282,14 +2974,21 @@ def _unreadable_dispatch_payload(dispatch_id: str) -> dict[str, object]:
 
 
 def cmd_finish(args: argparse.Namespace) -> int:
-    path = record_path(args.dispatch_id, create=False)
-    record = read_record(args.dispatch_id)
+    # Keep archival from moving the canonical path between presence and read.
+    try:
+        with StateLock():
+            record = read_record(args.dispatch_id)
+    except OSError:
+        print(json.dumps(_unreadable_dispatch_payload(args.dispatch_id), sort_keys=True))
+        return 2
     if record is None:
         print(json.dumps(_missing_dispatch_payload(args.dispatch_id), sort_keys=True))
         return 1
     if record_is_unreadable(record):
         print(json.dumps(_unreadable_dispatch_payload(args.dispatch_id), sort_keys=True))
         return 2
+    if getattr(args, "unharvested_work", False) is True:
+        record["unharvested_work"] = True
     requested_terminal = getattr(args, "terminal_state", None)
     committed = commit_terminal_authority(
         record,
@@ -2330,7 +3029,17 @@ def cmd_finish(args: argparse.Namespace) -> int:
         }, sort_keys=True))
         return 2
     with StateLock():
-        record = json.loads(path.read_text())
+        # Archival may have moved the row while terminal authority committed.
+        # Re-read the winning body through cold storage and publish canonically.
+        record = read_record(args.dispatch_id)
+        if record is None or record_is_unreadable(record):
+            print(json.dumps(_unreadable_dispatch_payload(args.dispatch_id), sort_keys=True))
+            return 2
+        if (
+            getattr(args, "unharvested_work", False) is True
+            or winner.observation.get("unharvested_work") is True
+        ):
+            record["unharvested_work"] = True
         terminal_state = winner.terminal_state
         existing_terminal = _terminal_key(record)
         winner_state = str(winner.observation.get("state") or terminal_state)
@@ -2651,10 +3360,264 @@ def terminal_record_projection(
     return current
 
 
+def _project_committed_terminal(
+    record: dict,
+    terminal: goalflight_journal.TerminalCommit,
+    reason: object,
+    *,
+    archived_only: bool,
+    locked_row: dict | None = None,
+) -> dict:
+    """History row for one committed terminal. Archived rows are not written.
+
+    ``locked_row`` was loaded under StateLock. Otherwise the read and write
+    take that lock themselves.
+    """
+    if archived_only:
+        archived = dict(record)
+        archived.pop("_archived_record", None)
+        return archived
+    if locked_row is None:
+        with StateLock():
+            current_path = record_path(str(record["dispatch_id"]))
+            current = (
+                json.loads(current_path.read_text())
+                if current_path.exists()
+                else dict(record)
+            )
+            projected = terminal_record_projection(current, terminal, reason)
+            write_record(projected)
+            return projected
+    projected = terminal_record_projection(locked_row, terminal, reason)
+    write_record(projected)
+    return projected
+
+
+# Running rows wait out this quiet window before an inferred death. A
+# watcher_stopped row has already lost its watcher, so it does not wait.
+# Callers cannot shrink the window.
+PROVEN_EXITED_STALE_S = 300.0
+_PROVEN_EXITED_RUNNING_STATES = frozenset({"running", "running_quiet"})
+
+
+def _start_token(payload: dict) -> str | None:
+    identity = payload.get("worker_identity")
+    if not isinstance(identity, dict):
+        identity = payload.get("expected_worker_identity")
+    if not isinstance(identity, dict):
+        return None
+    token = identity.get("start_token")
+    if isinstance(token, str) and token:
+        return token
+    return None
+
+
+def _same_worker_instance(left: dict, right: dict) -> bool:
+    return (
+        left.get("worker_pid") == right.get("worker_pid")
+        and _start_token(left) == _start_token(right)
+    )
+
+
+def _recorded_worker_pgid(record: dict) -> int | None:
+    """Return the launch-time pgid, never the group of a reused pid.
+
+    ``cmd_record`` stores ps ``pgid=`` on ``worker_pgid`` while the recorded
+    pid is alive. Spawn's ``start_new_session`` makes that the worker session
+    for an exec'd engine, moonshot's shell (it execs), the codex wrapper
+    (a forked engine stays in the group), and the sandbox-exec child. The
+    redact filter is a separate session. A missing pgid is unknown.
+    """
+    candidates = [record.get("worker_pgid")]
+    identity = record.get("worker_identity")
+    if isinstance(identity, dict):
+        candidates.append(identity.get("pgid"))
+    for raw in candidates:
+        if isinstance(raw, bool) or raw in (None, ""):
+            continue
+        try:
+            pgid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if pgid > 1:
+            return pgid
+    return None
+
+
+def _worker_process_group_empty(pgid: int) -> bool:
+    """True only when ``killpg(pgid, 0)`` reports no members.
+
+    Signal 0 does not kill. Permission errors and other failures are unknown,
+    and unknown stays open.
+    """
+    if pgid <= 1 or not hasattr(os, "killpg"):
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def proven_worker_exited(record: dict) -> bool:
+    """True when the recorded worker and its process group are both gone.
+
+    The pid probe is proven-exited only when ``process_identity_matches`` is
+    ``False`` (the pid is absent or its start token differs). The recorded
+    pgid must then have no live member. A missing pid, a missing start token,
+    an unreadable process table, or any group probe other than ESRCH stays
+    unproven. This never signals a process.
+    """
+    pid = record.get("worker_pid")
+    identity = record.get("worker_identity")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if not isinstance(identity, dict):
+        return False
+    token = identity.get("start_token")
+    if not isinstance(token, str) or not token:
+        return False
+    if identity.get("pid", pid) != pid:
+        return False
+    try:
+        pid_gone = goalflight_compat.process_identity_matches(pid, token) is False
+    except Exception:
+        return False
+    if not pid_gone:
+        return False
+    pgid = _recorded_worker_pgid(record)
+    if pgid is None:
+        return False
+    return _worker_process_group_empty(pgid)
+
+
+def _record_hostname_is_local(
+    record: dict,
+    hostname_aliases: tuple[str, ...] | list[str] | None = None,
+) -> bool:
+    host = record.get("hostname")
+    if not isinstance(host, str) or not host:
+        return False
+    try:
+        local = socket.gethostname()
+    except OSError:
+        local = None
+    if local is not None and host == local:
+        return True
+    for alias in hostname_aliases or ():
+        if isinstance(alias, str) and alias and host == alias:
+            return True
+    return False
+
+
+def _record_transport_is_local_dispatch(record: dict) -> bool:
+    # A missing transport is a local ledger row. Local ACP and ACP-resume
+    # rows record "acp". fleet-ssh stays excluded.
+    return record.get("transport") in (None, "", "dispatch", "acp")
+
+
+def _recorded_pid_is_engine(record: dict) -> bool:
+    """True when this launch stored ``engine_pid`` equal to ``worker_pid``."""
+    engine_pid = record.get("engine_pid")
+    if isinstance(engine_pid, bool) or not isinstance(engine_pid, int) or engine_pid <= 0:
+        return False
+    return engine_pid == record.get("worker_pid")
+
+
+def _progress_stamp(stamps: list[float], raw: object) -> None:
+    parsed = parse_utc(raw)
+    if parsed is not None:
+        stamps.append(parsed.timestamp())
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        stamps.append(float(raw))
+
+
+def _nonterminal_progress_age_s(
+    record: dict, now_s: float | None = None
+) -> float | None:
+    """Age of the newest ledger or sidecar ``updated_at``, or None."""
+    now = time.time() if now_s is None else now_s
+    stamps: list[float] = []
+    _progress_stamp(stamps, record.get("updated_at"))
+    status_path = record.get("status_path")
+    if isinstance(status_path, str) and status_path:
+        try:
+            payload = json.loads(Path(status_path).expanduser().read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeError):
+            payload = None
+        if isinstance(payload, dict):
+            _progress_stamp(stamps, payload.get("updated_at"))
+    if not stamps:
+        return None
+    return now - max(stamps)
+
+
+def eligible_proven_exited_record(
+    record: dict,
+    *,
+    stale_s: float = PROVEN_EXITED_STALE_S,
+    now_s: float | None = None,
+    hostname_aliases: tuple[str, ...] | list[str] | None = None,
+) -> bool:
+    """Rows reconcile may close as worker_dead without killing anything.
+
+    ``watcher_stopped`` needs proven-exited identity only. ``running`` and
+    ``running_quiet`` also need a quiet progress window so a watcher can
+    still publish a real terminal marker. The window is at least 300s.
+    An empty process group counts only when the recorded pid is the engine.
+    Unknown liveness stays open. ``hostname_aliases`` match for this call
+    only and do not relax any other proof.
+    """
+    if not isinstance(record, dict):
+        return False
+    if not record.get("dispatch_id") or not record.get("project_root"):
+        return False
+    if record_is_unreadable(record):
+        return False
+    state = str(record.get("state") or "")
+    if state != "watcher_stopped" and state not in _PROVEN_EXITED_RUNNING_STATES:
+        return False
+    if not _record_hostname_is_local(record, hostname_aliases):
+        return False
+    if not _record_transport_is_local_dispatch(record):
+        return False
+    if _terminal_sidecar_observation(record) is not None:
+        return False
+    if state in _PROVEN_EXITED_RUNNING_STATES:
+        quiet_s = max(float(stale_s), PROVEN_EXITED_STALE_S)
+        age = _nonterminal_progress_age_s(record, now_s)
+        if age is None or age < quiet_s:
+            return False
+    if not proven_worker_exited(record):
+        return False
+    return _recorded_pid_is_engine(record)
+
+
+def _reread_same_worker_instance(record: dict) -> dict | None:
+    """Re-read the ledger row when it still names the probed worker."""
+    if record.get("_archived_record"):
+        return record
+    dispatch_id = record.get("dispatch_id")
+    if not isinstance(dispatch_id, str) or not dispatch_id:
+        return None
+    path = record_path(dispatch_id, create=False)
+    try:
+        fresh = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return None
+    if not isinstance(fresh, dict) or not _same_worker_instance(fresh, record):
+        return None
+    return fresh
+
+
 def reconcile_terminal_outbox(
     project_root: Path | str,
     *,
     messages_dir: Path | None = None,
+    stale_s: float = PROVEN_EXITED_STALE_S,
+    hostname_aliases: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, object]:
     """Repair terminal authority and classify provably dead workers once."""
     canonical_root = goalflight_task.resolve_project_root(str(project_root))
@@ -2757,6 +3720,7 @@ def reconcile_terminal_outbox(
             record.update(hydrated)
             _stamp_nonterminal_fields(record, hydrated)
     for record in records:
+        identity_locked_commit = False
         if not isinstance(record, dict) or not record.get("dispatch_id"):
             continue
         if not record.get("project_root"):
@@ -2946,57 +3910,154 @@ def reconcile_terminal_outbox(
                 "prior_state": record.get("state"),
             }
         elif terminal_state in {"", "unknown", "watcher_stopped"}:
-            classification = classify(record)
-            if classification not in {"worker_dead", "stale_dead"}:
+            # classify()'s stale_dead arm used to commit here with no host,
+            # transport, token, or quiet check. The same predicate covers
+            # that arm and proven-exited watcher_stopped rows.
+            if not eligible_proven_exited_record(
+                record,
+                stale_s=stale_s,
+                hostname_aliases=hostname_aliases,
+            ):
                 continue
+            fresh = _reread_same_worker_instance(record)
+            if fresh is None or not eligible_proven_exited_record(
+                fresh,
+                stale_s=stale_s,
+                hostname_aliases=hostname_aliases,
+            ):
+                continue
+            record = fresh
             state = "worker_dead"
             terminal_state = "worker_dead"
             reason = {
                 "reason": "reconciler_observed_identity_dead",
                 "prior_state": record.get("state"),
             }
-        if expired_launch:
-            result = authority.commit_expired_attempt(
-                str(expired_launches[str(record["dispatch_id"])]["attempt_id"]),
-                observed_at=reconcile_at,
-                terminal_state=terminal_state,
-                observation={
-                    "state": state,
-                    "terminal_state": terminal_state,
-                    "outcome": failure_envelope(reason) or {},
-                    "worker_still_alive": False,
-                },
-            )
-        else:
-            result = commit_terminal_authority(
-                record,
-                state=state or terminal_state,
-                reason=reason,
-                terminal_state=terminal_state,
-                worker_still_alive=False,
-                headline=headline,
-            )
+            # Compare, journal commit, and the worker_dead projection share
+            # this StateLock: ledger -> journal, then ledger -> capacity.
+            # cmd_record re-checks that row under the same lock before publish.
+            with StateLock():
+                live_path = record_path(str(record["dispatch_id"]))
+                try:
+                    loaded = (
+                        json.loads(live_path.read_text(encoding="utf-8"))
+                        if live_path.exists()
+                        else None
+                    )
+                except (OSError, json.JSONDecodeError, UnicodeError):
+                    continue
+                if live_path.exists():
+                    if not isinstance(loaded, dict) or not _same_worker_instance(
+                        loaded, record
+                    ):
+                        continue
+                    current = loaded
+                elif record.get("_archived_record"):
+                    current = record
+                else:
+                    current = dict(record)
+                result = commit_terminal_authority(
+                    record,
+                    state=state or terminal_state,
+                    reason=reason,
+                    terminal_state=terminal_state,
+                    worker_still_alive=False,
+                    headline=headline,
+                )
+                if (
+                    result.committed
+                    and result.value is not None
+                    and needs_ledger_projection
+                ):
+                    committed_outcome = result.value.observation.get("outcome")
+                    committed_reason = (
+                        committed_outcome.get("reason")
+                        or committed_outcome.get("error")
+                        or reason
+                        if isinstance(committed_outcome, dict)
+                        else reason
+                    )
+                    history_records.append(
+                        _project_committed_terminal(
+                            current,
+                            result.value,
+                            committed_reason,
+                            archived_only=bool(
+                                current.get("_archived_record")
+                                and not isinstance(loaded, dict)
+                            ),
+                            locked_row=current,
+                        )
+                    )
+            identity_locked_commit = True
+        if not identity_locked_commit:
+            if expired_launch:
+                policy = _muse_policy_terminal_override(
+                    record,
+                    state=state or terminal_state,
+                    reason=reason,
+                    terminal_state=terminal_state,
+                )
+                if policy is not None and policy.get("defer_reason"):
+                    result = goalflight_journal.WriteResult(
+                        goalflight_journal.WriteDisposition.RETRYABLE,
+                        reason=str(policy["defer_reason"]),
+                    )
+                else:
+                    policy_observation = None
+                    if policy is not None:
+                        state = str(policy["state"])
+                        reason = policy["reason"]
+                        terminal_state = terminal_state_for(state, reason)
+                        policy_observation = {
+                            "proposed_outcome": policy["proposed_outcome"],
+                            "failure": policy["failure"],
+                        }
+                    observation = {
+                        "state": state,
+                        "terminal_state": terminal_state,
+                        "outcome": failure_envelope(reason) or {},
+                        "worker_still_alive": False,
+                    }
+                    if policy_observation is not None:
+                        observation["muse_policy_override"] = policy_observation
+                    result = authority.commit_expired_attempt(
+                        str(expired_launches[str(record["dispatch_id"])]["attempt_id"]),
+                        observed_at=reconcile_at,
+                        terminal_state=terminal_state,
+                        observation=observation,
+                    )
+            else:
+                result = commit_terminal_authority(
+                    record,
+                    state=state or terminal_state,
+                    reason=reason,
+                    terminal_state=terminal_state,
+                    worker_still_alive=False,
+                    headline=headline,
+                )
         if result.committed and result.value is not None:
+            committed_outcome = result.value.observation.get("outcome")
+            committed_reason = (
+                committed_outcome.get("reason")
+                or committed_outcome.get("error")
+                or reason
+                if isinstance(committed_outcome, dict)
+                else reason
+            )
             if result.value.idempotent:
                 already_terminal += 1
             else:
                 committed += 1
-            if needs_ledger_projection:
-                if record.get("_archived_record"):
-                    archived_history = dict(record)
-                    archived_history.pop("_archived_record", None)
-                    history_records.append(archived_history)
-                else:
-                    with StateLock():
-                        current_path = record_path(str(record["dispatch_id"]))
-                        current = (
-                            json.loads(current_path.read_text())
-                            if current_path.exists()
-                            else dict(record)
-                        )
-                        current = terminal_record_projection(current, result.value, reason)
-                        write_record(current)
-                    history_records.append(dict(current))
+            if needs_ledger_projection and not identity_locked_commit:
+                history_records.append(
+                    _project_committed_terminal(
+                        record,
+                        result.value,
+                        committed_reason,
+                        archived_only=bool(record.get("_archived_record")),
+                    )
+                )
             try:
                 import goalflight_capacity
 
@@ -3073,19 +4134,34 @@ def reconcile_terminal_outbox(
 
 
 def cmd_reconcile_outbox(args: argparse.Namespace) -> int:
-    payload = reconcile_terminal_outbox(args.project_root)
+    aliases = tuple(
+        alias
+        for alias in (getattr(args, "local_hostname_alias", None) or ())
+        if isinstance(alias, str) and alias
+    )
+    payload = reconcile_terminal_outbox(
+        args.project_root,
+        hostname_aliases=aliases,
+    )
     print(json.dumps(payload, indent=None if args.json else 2, sort_keys=True))
     return 0 if payload["ok"] else 2
 
 
 def cmd_archive(args: argparse.Namespace) -> int:
-    payload = archive_terminal_records()
+    import goalflight_reap_dispatch_homes as reaper
+
+    payload = archive_terminal_records(
+        deadline=time.monotonic() + reaper._SWEEP_TIMEOUT_SECONDS,
+    )
     print(json.dumps(payload, indent=None if args.json else 2, sort_keys=True))
     return 0
 
 
 def status_payload() -> dict:
-    records = read_records(recent_window_days=STATUS_RECENT_WINDOW_DAYS)
+    records = read_records(
+        recent_window_days=STATUS_RECENT_WINDOW_DAYS,
+        vanished="absent",
+    )
     rows = []
     for r in records:
         classification = classify(r)
@@ -3296,7 +4372,7 @@ def stats_payload(window: str | None = None, *, now: dt.datetime | None = None, 
     by_engine: dict[str, dict] = {}
     by_shape: dict[str, dict] = {}
     considered = 0
-    for record in read_records():
+    for record in read_records(vanished="absent"):
         if not _in_window(record, since):
             continue
         considered += 1
@@ -3532,6 +4608,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="repair terminal journal authority and project pending outbox rows",
     )
     reconcile.add_argument("--project-root", type=Path, default=Path.cwd())
+    reconcile.add_argument(
+        "--local-hostname-alias",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help=(
+            "Treat rows stored under NAME as this host for this invocation "
+            "only. Repeatable. Other exit proofs still apply."
+        ),
+    )
     reconcile.add_argument("--json", action="store_true")
     reconcile.set_defaults(func=cmd_reconcile_outbox)
 

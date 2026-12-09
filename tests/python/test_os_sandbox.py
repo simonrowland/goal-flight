@@ -16,6 +16,7 @@ from support import (
 import argparse
 import asyncio
 import contextlib
+import errno
 import io
 import json
 import os
@@ -27,6 +28,8 @@ import sys
 import tempfile
 import time
 from unittest import mock
+
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -631,6 +634,110 @@ def case_profile_grants_dev_null_write() -> None:
         assert '(subpath "/dev' not in profile_text, (profile, profile_text)
 
 
+def test_codex_read_only_remote_ci_profile_text(tmp_path: Path) -> None:
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    spool = tmp_path / "spool"
+    (spool / "requests").mkdir(parents=True)
+    (spool / "results").mkdir()
+    worker_tmp = tmp_path / "worker-tmp"
+    worker_tmp.mkdir()
+    question_outbox = tmp_path / "questions"
+    question_outbox.mkdir()
+    environment = {
+        "CODEX_HOME": str(codex_home),
+        "GOALFLIGHT_REMOTE_CI_SPOOL_DIR": str(spool),
+        "TMPDIR": str(worker_tmp),
+        "GOALFLIGHT_QUESTION_OUTBOX_DIR": str(question_outbox),
+    }
+
+    profile_text, roots = goalflight_os_sandbox_mod.macos_codex_read_only_remote_ci_profile(
+        environment
+    )
+    assert "(allow default)" in profile_text, profile_text
+    assert "(deny file-write*)" in profile_text, profile_text
+    assert profile_text.index("(deny file-write*)") < profile_text.index(
+        "(allow file-write*"
+    ), profile_text
+    expected = {
+        codex_home.resolve(),
+        (spool / "requests").resolve(),
+        (spool / "results").resolve(),
+        worker_tmp.resolve(),
+        Path("/dev").resolve(),
+        question_outbox.resolve(),
+    }
+    assert {Path(root).resolve() for root in roots} == expected
+    for root in expected:
+        assert f'(subpath "{root}")' in profile_text, (root, profile_text)
+
+
+def test_codex_read_only_remote_ci_real_seatbelt_write_roots(
+    tmp_path: Path,
+) -> None:
+    reason = sandbox_exec_unavailable_reason()
+    if reason is not None:
+        pytest.skip(reason)
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    spool = tmp_path / "spool"
+    requests = spool / "requests"
+    results = spool / "results"
+    requests.mkdir(parents=True)
+    results.mkdir()
+    worker_tmp = tmp_path / "worker-tmp"
+    worker_tmp.mkdir()
+    environment = {
+        **os.environ,
+        "CODEX_HOME": str(codex_home),
+        "GOALFLIGHT_REMOTE_CI_SPOOL_DIR": str(spool),
+        "TMPDIR": str(worker_tmp),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    checkout_write = checkout / "denied.txt"
+    request_write = requests / "allowed.txt"
+    tmp_write = worker_tmp / "allowed.txt"
+    code = (
+        "from pathlib import Path\n"
+        "import errno\n"
+        f"checkout = Path({str(checkout_write)!r})\n"
+        "try:\n"
+        "    checkout.write_text('denied')\n"
+        "except OSError as exc:\n"
+        "    if exc.errno not in (errno.EPERM, errno.EACCES):\n"
+        "        raise\n"
+        "    print('checkout-denied')\n"
+        "else:\n"
+        "    raise SystemExit('checkout write unexpectedly succeeded')\n"
+        f"Path({str(request_write)!r}).write_text('allowed')\n"
+        f"Path({str(tmp_write)!r}).write_text('allowed')\n"
+    )
+    profile_text, _roots = (
+        goalflight_os_sandbox_mod.macos_codex_read_only_remote_ci_profile(
+            environment
+        )
+    )
+    sandbox_exec = shutil.which("sandbox-exec")
+    assert sandbox_exec is not None
+    result = subprocess.run(
+        [sandbox_exec, "-p", profile_text, sys.executable, "-c", code],
+        cwd=checkout,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "checkout-denied" in result.stdout, result.stdout
+    assert not checkout_write.exists()
+    assert request_write.read_text(encoding="utf-8") == "allowed"
+    assert tmp_write.read_text(encoding="utf-8") == "allowed"
+
+
 def case_spool_grants_requests() -> None:
     if _skip_unless_sandbox_exec_case("case_spool_grants_requests"):
         return
@@ -790,6 +897,100 @@ def case_sandboxed_worker_question_outbox_is_dispatch_scoped() -> None:
         assert not steer_file.read_text(encoding="utf-8")
         assert not (sibling_outbox / "forbidden.json").exists()
         assert not (journal_dir / "forbidden.json").exists()
+
+
+def case_cursor_read_only_data_dir_is_dispatch_scoped() -> None:
+    reason = sandbox_exec_unavailable_reason()
+    if reason is not None:
+        note_skip("case_cursor_read_only_data_dir_is_dispatch_scoped", reason)
+        return
+    with tempfile.TemporaryDirectory(
+        prefix="goalflight-cursor-data-", dir="/tmp"
+    ) as own_raw, tempfile.TemporaryDirectory(
+        prefix="goalflight-cursor-data-", dir="/tmp"
+    ) as other_raw:
+        own = Path(own_raw)
+        other = Path(other_raw)
+        nested = own / "projects" / "Users-simonrowland-Repos-example"
+        other_target = other / "forbidden.txt"
+        worktree_target = ROOT / f".goalflight-cursor-sandbox-probe-{os.getpid()}"
+        assert not worktree_target.exists()
+        other_link = own / "other-dispatch"
+        worktree_link = own / "worktree"
+        other_link.symlink_to(other, target_is_directory=True)
+        worktree_link.symlink_to(ROOT, target_is_directory=True)
+        env = {
+            **os.environ,
+            "CURSOR_DATA_DIR": str(own),
+            "GOALFLIGHT_CURSOR_CONTEXT_MODE": "on",
+            "PYTHONPATH": os.pathsep.join(
+                [str(ROOT / "scripts"), str(ROOT), os.environ.get("PYTHONPATH", "")]
+            ),
+        }
+        inherited_roots = goalflight_os_sandbox_mod.macos_write_roots(
+            str(ROOT),
+            OS_SANDBOX_READ_ONLY,
+            agent="cursor",
+            command="cursor-agent",
+            environment=env,
+        )
+        assert own.resolve() not in {Path(root).resolve() for root in inherited_roots}
+        code = (
+            "from pathlib import Path\n"
+            "import os\n"
+            "own = Path(os.environ['CURSOR_DATA_DIR'])\n"
+            "nested = own / 'projects' / 'Users-simonrowland-Repos-example'\n"
+            "nested.mkdir(parents=True)\n"
+            "(nested / 'mcp-disabled.json').write_text('[]\\n')\n"
+            "for target, label in ((Path(os.environ['CURSOR_DATA_DIR']).parent "
+            "/ 'forbidden.txt', 'parent'), "
+            f"(Path({str(other_link / 'forbidden.txt')!r}), 'other-symlink'), "
+            f"(Path({str(worktree_link / '.goalflight-cursor-sandbox-probe')!r}), 'worktree-symlink'), "
+            f"(Path({str(other_target)!r}), 'other'), "
+            f"(Path({str(worktree_target)!r}), 'worktree')):\n"
+            "    try:\n"
+            "        target.write_text('forbidden')\n"
+            "    except OSError:\n"
+            "        print(label + '-denied')\n"
+            "    else:\n"
+            "        raise SystemExit(label + ' write unexpectedly allowed')\n"
+        )
+        prepared = prepare_os_sandbox_command(
+            sys.executable,
+            ["-c", code],
+            cwd=str(ROOT),
+            os_sandbox=OS_SANDBOX_READ_ONLY,
+            agent="cursor",
+            environment=env,
+            cursor_data_dir=own,
+        )
+        try:
+            result = subprocess.run(
+                [prepared.command, *prepared.args],
+                cwd=str(ROOT),
+                text=True,
+                capture_output=True,
+                timeout=15,
+                check=False,
+                env=env,
+            )
+        finally:
+            worktree_target.unlink(missing_ok=True)
+        assert result.returncode == 0, result
+        assert (nested / "mcp-disabled.json").read_text() == "[]\n"
+        assert not other_target.exists()
+        assert not worktree_target.exists()
+        assert "other-denied" in result.stdout, result
+        assert "worktree-denied" in result.stdout, result
+        assert "parent-denied" in result.stdout, result
+        assert "other-symlink-denied" in result.stdout, result
+        assert "worktree-symlink-denied" in result.stdout, result
+
+
+def test_cursor_read_only_data_dir_is_dispatch_scoped() -> None:
+    case_cursor_read_only_data_dir_is_dispatch_scoped()
+
+
 def case_rejects_cwd_under_temp_root() -> None:
     if _skip_unless_sandbox_exec_case("case_rejects_cwd_under_temp_root"):
         return
@@ -1790,6 +1991,7 @@ def main() -> None:
     case_profile_grants_dev_null_write()
     case_spool_grants_requests()
     case_sandboxed_worker_question_outbox_is_dispatch_scoped()
+    case_cursor_read_only_data_dir_is_dispatch_scoped()
     case_rejects_cwd_under_temp_root()
     case_agent_state_roots_are_explicit_exception()
     case_rejects_cwd_under_agent_state_root()

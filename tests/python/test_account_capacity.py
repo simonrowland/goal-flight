@@ -7,9 +7,11 @@ import contextlib
 import datetime as dt
 import io
 import json
+import subprocess
 import sys
 import textwrap
 import time
+import unicodedata
 from types import SimpleNamespace
 
 import pytest
@@ -42,6 +44,12 @@ def _allow_accounts_without_seat_state_in_unrelated_tests(
 def isolated_capacity(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("GOALFLIGHT_CAPACITY_CONF", "/dev/null")
+    monkeypatch.setattr(
+        dispatch.goalflight_agent_limits,
+        "ACCOUNT_PROJECT_ALLOWLIST_LOAD_ERROR",
+        None,
+        raising=False,
+    )
     monkeypatch.setattr(cap, "ACCOUNT_CAPS", {"codex": {"alpha": 2, "beta": 2}})
     monkeypatch.setattr(cap, "current_rate_pressure", lambda args=None: None)
     cap.save_state(
@@ -156,6 +164,32 @@ def test_grok_accounts_fill_independently_to_default_account_cap(isolated_capaci
             assert rc == 0, (account, payload)
     rc, payload = _acquire("alpha", max_total=200, agent="grok-research")
     assert rc == 2 and payload["reason"] == "account_worker_cap", payload
+
+
+def test_zero_cap_account_blocks_budget_and_acquire_without_releasing_live_lease(
+    isolated_capacity,
+):
+    cap.ACCOUNT_CAPS["codex"] = {"disabled": 1}
+    rc, first = _acquire("disabled")
+    assert rc == 0, first
+    lease_id = first["lease"]["lease_id"]
+
+    cap.ACCOUNT_CAPS["codex"]["disabled"] = 0
+    budget = cap.launch_slot_budget("codex", account="disabled")
+    assert budget["account_remaining"] == 0
+    assert budget["by_account"]["codex/disabled"]["cap"] == 0
+
+    args = _args(account="disabled")
+    args.agent_cap = 100
+    args.priority = "critical"
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        rc = cap.cmd_acquire(args)
+    refused = json.loads(output.getvalue())
+    assert rc == 2
+    assert refused["reason"] == "account_out_of_rotation"
+    assert refused["account_cap"] == 0
+    assert cap.load_state()["leases"][lease_id]["state"] == "active"
 
 
 def test_model_weights_sum_against_account_cap(isolated_capacity, monkeypatch):
@@ -317,6 +351,119 @@ def _codex_probe_row(
     if weekly_used_percent is not None:
         row["weekly_used_percent"] = weekly_used_percent
     return row
+
+
+def _mock_codex_selection(
+    monkeypatch: pytest.MonkeyPatch,
+    accounts: list[str],
+    rows: list[dict],
+    *,
+    live_counts: dict[str, int] | None = None,
+) -> None:
+    monkeypatch.setattr(
+        dispatch, "_configured_account_names", lambda _engine: accounts
+    )
+    monkeypatch.setattr(
+        dispatch, "_codex_usage_probe_rows", lambda *_args, **_kwargs: rows
+    )
+    monkeypatch.setattr(dispatch, "_account_quota_blocked", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        dispatch.goalflight_capacity,
+        "launch_slot_budget",
+        lambda _engine, *, account, **_kwargs: {
+            "unreadable": False,
+            "account_remaining": 30,
+            "request_weight": 1.0,
+            "by_account": {f"codex/{account}": {"active_weight": 0, "cap": 30}},
+        },
+    )
+    active = live_counts or {}
+    monkeypatch.setattr(
+        dispatch,
+        "_account_live_counts",
+        lambda _engine: active,
+    )
+
+
+def _mock_grok_seat_state(monkeypatch, seats: dict[str, dict]) -> None:
+    import grok_seats
+
+    monkeypatch.setattr(
+        grok_seats,
+        "load_states",
+        lambda: {"version": 1, "updated_at": time.time(), "seats": seats},
+    )
+    monkeypatch.setattr(
+        grok_seats,
+        "select_seat",
+        lambda **kwargs: next(
+            (
+                account
+                for account in seats
+                if account not in (kwargs.get("exclude") or set())
+            ),
+            None,
+        ),
+    )
+    monkeypatch.setattr(dispatch, "_account_live_counts", lambda _engine: {})
+    monkeypatch.setattr(dispatch, "_account_quota_blocked", lambda *_a, **_k: False)
+
+
+def test_account_live_counts_reads_active_leases_without_pruning(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    capacity = dispatch.goalflight_capacity
+    state = {
+        "leases": {
+            "codex-a": {"state": "active", "agent": "codex", "account": "A"},
+            "codex-b": {
+                "state": "active",
+                "agent": "codex",
+                "effective_account": "B",
+            },
+            "grok-a": {"state": "active", "agent": "grok", "account": "A"},
+            "done": {"state": "released", "agent": "codex", "account": "A"},
+        }
+    }
+
+    monkeypatch.setattr(
+        capacity,
+        "StateLock",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("live counts must not lock")),
+    )
+    monkeypatch.setattr(capacity, "load_state", lambda: state)
+    monkeypatch.setattr(
+        capacity,
+        "_lease_account",
+        lambda lease: lease.get("account") or lease.get("effective_account") or "default",
+    )
+    monkeypatch.setattr(
+        capacity,
+        "account_capacity_status",
+        lambda: (_ for _ in ()).throw(AssertionError("status must not be used")),
+    )
+    monkeypatch.setattr(
+        capacity,
+        "prune_state",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("state must not be pruned")),
+    )
+
+    assert dispatch._account_live_counts("codex") == {"A": 1, "B": 1}
+
+
+def test_account_live_count_read_failure_falls_back_silently(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    def fail_load():
+        raise dispatch.goalflight_capacity.CapacityStateUnreadable(
+            "capacity state corrupt"
+        )
+
+    monkeypatch.setattr(dispatch.goalflight_capacity, "load_state", fail_load)
+
+    assert dispatch._account_live_counts("codex") == {}
+    assert capsys.readouterr().err == ""
 
 
 def test_pinned_codex_probe_uses_seat_reader_and_usage_timeout(
@@ -553,6 +700,7 @@ def test_walled_grok_account_does_not_block_healthy_account(monkeypatch):
         return "healthy" if exclude == {"walled"} else "walled"
 
     monkeypatch.setattr(grok_seats, "select_seat", select_seat)
+    monkeypatch.setattr(grok_seats, "load_states", lambda: None)
     monkeypatch.setattr(
         dispatch, "_account_quota_blocked", lambda *args, **kwargs: False
     )
@@ -678,6 +826,163 @@ def test_codex_snapshot_failure_fails_over_and_cools_failed_account(
     assert cap.parse_iso(cooldown["until"]) > cap.utc_now()
 
 
+def test_grok_auto_selection_prefers_the_account_needing_quota_soonest(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    now = time.time()
+    _mock_grok_seat_state(
+        monkeypatch,
+        {
+            "A": {
+                "ok": True,
+                "probe_state": "usable",
+                "auth_state": "valid",
+                "used_percent": 60.0,
+                "reset_at": now + 5 * 86400,
+            },
+            "B": {
+                "ok": True,
+                "probe_state": "usable",
+                "auth_state": "valid",
+                "used_percent": 85.0,
+                "reset_at": now + 0.3 * 86400,
+            },
+        },
+    )
+    monkeypatch.setattr(
+        dispatch, "_grok_account_admission_reason", lambda *_a, **_k: None
+    )
+
+    assert dispatch._select_healthy_grok_account() == "B"
+
+
+def test_grok_auto_selection_skips_refused_near_reset_account(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    now = time.time()
+    _mock_grok_seat_state(
+        monkeypatch,
+        {
+            "near": {
+                "ok": True,
+                "probe_state": "usable",
+                "auth_state": "valid",
+                "used_percent": 95.0,
+                "reset_at": now + 0.01 * 86400,
+            },
+            "next": {
+                "ok": True,
+                "probe_state": "usable",
+                "auth_state": "valid",
+                "used_percent": 85.0,
+                "reset_at": now + 0.3 * 86400,
+            },
+            "headroom": {
+                "ok": True,
+                "probe_state": "usable",
+                "auth_state": "valid",
+                "used_percent": 60.0,
+                "reset_at": now + 5 * 86400,
+            },
+        },
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "_grok_account_admission_reason",
+        lambda account, **_kwargs: "capacity 0/0 weight" if account == "near" else None,
+    )
+
+    assert dispatch._select_healthy_grok_account() == "next"
+
+
+def test_grok_auto_selection_skips_zero_cap_account(
+    isolated_capacity, monkeypatch: pytest.MonkeyPatch
+):
+    import grok_seats
+
+    loaded_caps = {}
+    dispatch.goalflight_agent_limits._merge_account_caps(
+        loaded_caps, {"grok": {"disabled": 0, "healthy": 3}}
+    )
+    monkeypatch.setattr(cap, "ACCOUNT_CAPS", loaded_caps)
+    monkeypatch.setattr(dispatch, "_account_quota_blocked", lambda *a, **k: False)
+
+    def select_seat(*, exclude=None, **_kwargs):
+        excluded = exclude or set()
+        return "healthy" if "disabled" in excluded else "disabled"
+
+    monkeypatch.setattr(grok_seats, "select_seat", select_seat)
+    monkeypatch.setattr(grok_seats, "load_states", lambda: None)
+    assert dispatch._select_healthy_grok_account() == "healthy"
+
+
+def test_codex_auto_selection_skips_zero_cap_account(
+    isolated_capacity, monkeypatch: pytest.MonkeyPatch
+):
+    loaded_caps = {}
+    dispatch.goalflight_agent_limits._merge_account_caps(
+        loaded_caps, {"codex": {"disabled": 0, "healthy": 3}}
+    )
+    monkeypatch.setattr(cap, "ACCOUNT_CAPS", loaded_caps)
+    monkeypatch.setattr(
+        dispatch, "_configured_account_names", lambda _engine: ["disabled", "healthy"]
+    )
+    monkeypatch.setattr(dispatch, "_codex_usage_probe_rows", lambda **_kwargs: [])
+    monkeypatch.setattr(
+        dispatch, "_codex_usage_probe_says_usable", lambda *_a, **_k: True
+    )
+    monkeypatch.setattr(dispatch, "_codex_account_headroom", lambda *_a, **_k: 50)
+    monkeypatch.setattr(
+        dispatch, "_codex_weekly_resume_reserve_reason", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(dispatch, "_account_quota_blocked", lambda *a, **k: False)
+
+    selected, rejected = dispatch.select_codex_account()
+    assert selected == "healthy"
+    assert rejected == [{"account": "disabled", "reason": "capacity 0.0/0 weight"}]
+
+
+def test_explicit_dispatch_refuses_zero_cap_with_local_conf_reason(
+    isolated_capacity, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    conf = tmp_path / "capacity.local.json"
+    conf.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("GOALFLIGHT_CAPACITY_CONF", str(conf))
+    cap.ACCOUNT_CAPS["grok"] = {"disabled": 0}
+
+    with pytest.raises(dispatch.DispatchUsageError) as exc:
+        dispatch._resolve_account_env(
+            SimpleNamespace(agent="grok-code", account="disabled", model=None)
+        )
+    assert "disabled" in str(exc.value)
+    assert "cap=0" in str(exc.value)
+    assert str(conf) in str(exc.value)
+
+
+def test_codex_resume_refuses_zero_cap_before_home_resolution(
+    isolated_capacity, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    conf = tmp_path / "capacity.local.json"
+    conf.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("GOALFLIGHT_CAPACITY_CONF", str(conf))
+    cap.ACCOUNT_CAPS["codex"] = {"disabled": 0}
+    monkeypatch.setattr(
+        dispatch,
+        "resolve_codex_home",
+        lambda *_a, **_k: pytest.fail("out-of-rotation resume must refuse first"),
+    )
+
+    with pytest.raises(dispatch.DispatchUsageError) as exc:
+        dispatch._preflight_codex_resume_account(
+            SimpleNamespace(account="disabled"),
+            project_root=tmp_path,
+            dispatch_id="resume-disabled",
+        )
+    assert "resume refused" in str(exc.value)
+    assert "cap=0" in str(exc.value)
+    assert str(conf) in str(exc.value)
+
+
 def test_selection_and_usage_report_seatd_refusal(
     isolated_capacity, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
@@ -781,6 +1086,215 @@ def test_codex_selection_uses_most_measured_headroom(monkeypatch: pytest.MonkeyP
 
     assert selected == "beta"
     assert rejected == [{"account": "unknown", "reason": "health probe unknown"}]
+
+
+def test_codex_selection_prefers_the_binding_window_that_resets_soonest(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    now = time.time()
+    account_a = _codex_probe_row("A", "40%", weekly_used_percent=60)
+    account_b = _codex_probe_row("B", "15%", weekly_used_percent=85)
+    account_a["reset_at"] = now + 5 * 86400
+    account_b["reset_at"] = now + 0.3 * 86400
+    _mock_codex_selection(monkeypatch, ["A", "B"], [account_a, account_b])
+
+    selected, rejected = dispatch.select_codex_account()
+
+    assert selected == "B"
+    assert rejected == []
+
+
+def test_codex_selection_skips_refused_near_reset_account_then_uses_need(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    now = time.time()
+    near = _codex_probe_row("near", "5%", weekly_used_percent=95)
+    next_by_need = _codex_probe_row("next", "15%", weekly_used_percent=85)
+    most_headroom = _codex_probe_row("headroom", "40%", weekly_used_percent=60)
+    near["reset_at"] = now + 0.01 * 86400
+    next_by_need["reset_at"] = now + 0.3 * 86400
+    most_headroom["reset_at"] = now + 5 * 86400
+    _mock_codex_selection(
+        monkeypatch,
+        ["near", "next", "headroom"],
+        [near, next_by_need, most_headroom],
+    )
+
+    selected, rejected = dispatch.select_codex_account()
+
+    assert selected == "next"
+    assert rejected == [{"account": "near", "reason": "weekly resume reserve"}]
+
+
+def test_codex_selection_never_uses_an_exhausted_secondary_window(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    now = time.time()
+    exhausted = usage.normalize_payload(
+        usage.ReaderSpec("codex", "codex", "codex_usage.py"),
+        [
+            {
+                "seat": "secondary-exhausted",
+                "used_percent": 26,
+                "primary_used_percent": 26,
+                "secondary_used_percent": 100,
+                "reset_at": now + 0.01 * 86400,
+                "secondary_reset_at": now + 6 * 86400,
+                "ok": True,
+            }
+        ],
+        now=now,
+    )[0]
+    exhausted["evidence"] = {
+        "probe": {"state": "walled", "observed_at": now}
+    }
+    healthy = _codex_probe_row("healthy", "40%")
+    healthy["reset_at"] = now + 5 * 86400
+    _mock_codex_selection(
+        monkeypatch,
+        ["secondary-exhausted", "healthy"],
+        [exhausted, healthy],
+    )
+
+    selected, rejected = dispatch.select_codex_account()
+
+    assert selected == "healthy"
+    assert rejected == [
+        {
+            "account": "secondary-exhausted",
+            "reason": "walled or quota-blocked",
+        }
+    ]
+
+
+def test_primary_window_reserve_does_not_refuse_codex_account(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    primary_tight = _codex_probe_row(
+        "primary-tight", "8%", weekly_used_percent=40
+    )
+    primary_tight.update(
+        used="92%",
+        primary_used_percent=92,
+        primary_reset_at=time.time() + 5 * 3600,
+    )
+    _mock_codex_selection(monkeypatch, ["primary-tight"], [primary_tight])
+
+    selected, rejected = dispatch.select_codex_account()
+
+    assert selected == "primary-tight"
+    assert rejected == []
+
+    monkeypatch.setattr(
+        dispatch, "_codex_usage_probe_rows", lambda *_args, **_kwargs: [primary_tight]
+    )
+    args = SimpleNamespace(agent="codex", account="primary-tight", model=None)
+    assert (
+        dispatch.revalidate_codex_account_after_capacity(
+            args,
+            project_root=tmp_path,
+            dispatch_id="primary-tight-pinned",
+        )
+        == "primary-tight"
+    )
+
+
+def test_pinned_codex_account_warns_when_another_account_ranks_first(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+):
+    now = time.time()
+    monkeypatch.setattr(
+        dispatch, "_configured_account_names", lambda _engine: ["A", "B"]
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "_codex_seat_state_payload",
+        lambda: {
+            "version": 1,
+            "updated_at": now,
+            "seats": {
+                "A": {
+                    "healthy": True,
+                    "used_percent": 60,
+                    "reset_at": now + 5 * 86400,
+                },
+                "B": {
+                    "healthy": True,
+                    "used_percent": 85,
+                    "reset_at": now + 0.3 * 86400,
+                },
+            },
+        },
+    )
+    monkeypatch.setattr(dispatch, "_account_live_counts", lambda _engine: {})
+
+    def unexpected_capacity_check(*_args, **_kwargs):
+        raise AssertionError("pin advisory must not repeat capacity admission")
+
+    monkeypatch.setattr(
+        dispatch.goalflight_capacity,
+        "launch_slot_budget",
+        unexpected_capacity_check,
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "resolve_codex_home",
+        lambda *_args, **_kwargs: (str(tmp_path), "A"),
+    )
+    args = SimpleNamespace(agent="codex", account="A", model=None)
+
+    dispatch._pre_resolve_pinned_codex_account(
+        args, project_root=tmp_path, dispatch_id="pinned-order"
+    )
+
+    assert args._codex_pre_resolved_account == "A"
+    assert "account A ranks 2/2 by reset urgency; B needs it most" in capsys.readouterr().err
+
+    resume_args = SimpleNamespace(
+        agent="codex",
+        account="A",
+        model=None,
+        _codex_resume_pre_resolved={"account": "A", "home": str(tmp_path)},
+    )
+    dispatch._pre_resolve_pinned_codex_account(
+        resume_args, project_root=tmp_path, dispatch_id="pinned-resume-order"
+    )
+    assert resume_args._codex_pre_resolved_account == "A"
+    assert "account A ranks 2/2 by reset urgency; B needs it most" in capsys.readouterr().err
+
+
+def test_pinned_codex_without_cached_usage_skips_warning_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+):
+    monkeypatch.setattr(dispatch, "_codex_seat_state_payload", lambda: None)
+    monkeypatch.setattr(
+        dispatch,
+        "_codex_usage_probe_rows",
+        lambda *_args, **_kwargs: pytest.fail("pin warning must not probe usage"),
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "_codex_seat_admission_reason",
+        lambda *_args, **_kwargs: pytest.fail("pin warning must not wait on seatd"),
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "resolve_codex_home",
+        lambda *_args, **_kwargs: (str(tmp_path), "A"),
+    )
+    args = SimpleNamespace(agent="codex", account="A", model=None)
+
+    dispatch._pre_resolve_pinned_codex_account(
+        args, project_root=tmp_path, dispatch_id="pinned-no-cache"
+    )
+
+    assert args._codex_pre_resolved_account == "A"
+    assert capsys.readouterr().err == ""
 
 
 def test_codex_selection_preserves_weekly_resume_reserve(
@@ -910,3 +1424,381 @@ def test_status_and_usage_render_grok_account_active_cap(isolated_capacity):
     )
     assert "grok/alpha: active=1" in rendered
     assert "cap=50" in rendered
+
+
+def test_status_and_usage_mark_zero_cap_account_out_of_rotation(isolated_capacity):
+    cap.ACCOUNT_CAPS["grok"] = {"disabled": 0}
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        assert cap.main(["status", "--ram-mb", "65536"]) == 0
+    assert "grok/disabled active=0 weight=0.0 cap=0 (out of rotation)" in output.getvalue()
+
+    rendered = usage.render_table(
+        [{
+            "provider": "grok",
+            "account": "disabled",
+            "used": "?",
+            "remaining": "?",
+            "reset_at": None,
+            "flags": [],
+            "evidence": {},
+        }],
+        now=0,
+        capacity_rows=cap.account_capacity_status(),
+    )
+    assert "grok/disabled: active=0 weight=0.0 cap=0 (out of rotation)" in rendered
+
+
+def _set_project_allowlist(monkeypatch, value, *, load_error=None) -> None:
+    monkeypatch.setattr(
+        dispatch.goalflight_agent_limits,
+        "LOCAL_OVERRIDES",
+        {"account_project_allowlist": value},
+    )
+    monkeypatch.setattr(
+        dispatch.goalflight_agent_limits,
+        "LOCAL_OVERRIDES_LOAD_ERROR",
+        load_error,
+    )
+    monkeypatch.setattr(
+        dispatch.goalflight_agent_limits,
+        "ACCOUNT_PROJECT_ALLOWLIST_LOAD_ERROR",
+        None,
+        raising=False,
+    )
+
+
+def _grok_account_args(monkeypatch, tmp_path: Path, root: Path, *, account="seat"):
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    account_home = home / ".goal-flight" / "accounts" / account / "grok"
+    auth = account_home / ".grok" / "auth.json"
+    auth.parent.mkdir(parents=True, exist_ok=True)
+    auth.write_text("{}", encoding="utf-8")
+    if root.is_dir():
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+    return SimpleNamespace(
+        agent="grok-code",
+        account=account,
+        project_root=str(root),
+        cwd=str(root),
+    )
+
+
+def test_restricted_account_admits_exact_allowlisted_project(
+    isolated_capacity, monkeypatch, tmp_path
+):
+    root = tmp_path / "public-project"
+    root.mkdir()
+    _set_project_allowlist(monkeypatch, {"grok": {"seat": [str(root)]}})
+    args = _grok_account_args(monkeypatch, tmp_path, root)
+
+    assert dispatch._account_project_allowlist_reason("grok", "seat", root) is None
+    assert dispatch._resolve_account_env(args)["HOME"].endswith("/accounts/seat/grok")
+
+
+def test_restricted_account_refuses_non_allowlisted_project_on_fresh_admission(
+    isolated_capacity, monkeypatch, tmp_path
+):
+    root = tmp_path / "private-project"
+    approved = tmp_path / "public-project"
+    root.mkdir()
+    approved.mkdir()
+    _set_project_allowlist(monkeypatch, {"grok": {"seat": [str(approved)]}})
+    args = _grok_account_args(monkeypatch, tmp_path, root)
+
+    with pytest.raises(dispatch.DispatchUsageError) as exc:
+        dispatch._resolve_account_env(args)
+
+    text = str(exc.value)
+    assert "grok" in text and "seat" in text
+    assert str(root.resolve()) in text
+    assert "restricted to an allowlist" in text
+
+
+def test_malformed_allowlist_refuses_all_grok_accounts(
+    isolated_capacity, monkeypatch, tmp_path
+):
+    root = tmp_path / "project"
+    root.mkdir()
+    _set_project_allowlist(
+        monkeypatch,
+        {"grok": {"restricted": "not-a-root-list"}},
+    )
+    args = _grok_account_args(monkeypatch, tmp_path, root, account="unrestricted")
+
+    with pytest.raises(dispatch.DispatchUsageError, match="restricted to an allowlist"):
+        dispatch._resolve_account_env(args)
+
+
+def test_restricted_account_refuses_unresolvable_project_root(
+    isolated_capacity, monkeypatch, tmp_path
+):
+    missing = tmp_path / "missing-project"
+    approved = tmp_path / "public-project"
+    approved.mkdir()
+    _set_project_allowlist(monkeypatch, {"grok": {"seat": [str(approved)]}})
+    args = _grok_account_args(monkeypatch, tmp_path, missing)
+
+    reason = dispatch._account_project_allowlist_reason("grok", "seat", missing)
+
+    assert reason is not None
+    assert "grok" in reason and "seat" in reason
+    assert "unresolvable" in reason
+    assert "restricted to an allowlist" in reason
+
+
+def test_restricted_account_refuses_malformed_and_unreadable_allowlist(
+    isolated_capacity, monkeypatch, tmp_path
+):
+    root = tmp_path / "project"
+    root.mkdir()
+    args = _grok_account_args(monkeypatch, tmp_path, root)
+    _set_project_allowlist(monkeypatch, {"grok": {"seat": "not-a-list"}})
+
+    with pytest.raises(dispatch.DispatchUsageError, match="restricted to an allowlist"):
+        dispatch._resolve_account_env(args)
+
+    limits = dispatch.goalflight_agent_limits
+    unreadable_path = tmp_path / "capacity-conf-directory"
+    unreadable_path.mkdir()
+    monkeypatch.setattr(limits, "LOCAL_OVERRIDES_LOAD_ERROR", None)
+    loaded = limits.load_local_overrides(unreadable_path)
+    load_error = limits.local_overrides_load_error()
+    monkeypatch.setattr(limits, "LOCAL_OVERRIDES", loaded)
+    monkeypatch.setattr(limits, "LOCAL_OVERRIDES_LOAD_ERROR", load_error)
+    reason = dispatch._account_project_allowlist_reason("grok", "seat", root)
+    assert reason is not None and "could not be read" in reason
+
+
+def test_prefix_collision_does_not_admit_sibling_project(
+    isolated_capacity, monkeypatch, tmp_path
+):
+    allowed = tmp_path / "pm"
+    collision = tmp_path / "pm2"
+    allowed.mkdir()
+    collision.mkdir()
+    subprocess.run(["git", "init", "-q", str(allowed)], check=True)
+    subprocess.run(["git", "init", "-q", str(collision)], check=True)
+    _set_project_allowlist(monkeypatch, {"grok": {"seat": [str(allowed)]}})
+
+    reason = dispatch._account_project_allowlist_reason(
+        "grok", "seat", collision
+    )
+
+    assert reason is not None
+    assert str(collision.resolve()) in reason
+
+
+def test_independent_private_repo_under_claude_worktrees_is_not_collapsed(
+    isolated_capacity, monkeypatch, tmp_path
+):
+    approved = tmp_path / "approved"
+    private = approved / ".claude" / "worktrees" / "private"
+    private.mkdir(parents=True)
+    approved.mkdir(exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(private)], check=True)
+    _set_project_allowlist(monkeypatch, {"grok": {"seat": [str(approved)]}})
+
+    assert dispatch.goalflight_task.resolve_project_root(str(private)) == private.resolve()
+    reason = dispatch._account_project_allowlist_reason("grok", "seat", private)
+    assert reason is not None
+    assert str(private.resolve()) in reason
+
+
+def test_git_verified_claude_managed_worktree_still_maps_to_parent(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(root), "config", "user.email", "test@example.com"],
+        check=True,
+    )
+    (root / "tracked.txt").write_text("project\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", "tracked.txt"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "initial"], check=True)
+    managed = root / ".claude" / "worktrees" / "managed"
+    managed.parent.mkdir(parents=True)
+    subprocess.run(
+        ["git", "-C", str(root), "worktree", "add", "-q", "-b", "managed", str(managed)],
+        check=True,
+    )
+
+    assert dispatch.goalflight_task.resolve_project_root(str(managed)) == root.resolve()
+
+
+def test_unknown_allowlist_engine_key_fails_closed(
+    isolated_capacity, monkeypatch, tmp_path
+):
+    root = tmp_path / "private-project"
+    approved = tmp_path / "public-project"
+    root.mkdir()
+    approved.mkdir()
+    _set_project_allowlist(monkeypatch, {"Grok": {"restricted": [str(approved)]}})
+    args = _grok_account_args(monkeypatch, tmp_path, root, account="restricted")
+
+    with pytest.raises(dispatch.DispatchUsageError, match="allowlist"):
+        dispatch._resolve_account_env(args)
+
+
+@pytest.mark.parametrize("account", ["gmail", "./gmail", "gmail/", "GMAIL"])
+def test_account_alias_uses_the_configured_filesystem_cap(
+    isolated_capacity, monkeypatch, tmp_path, account
+):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    accounts = home / ".goal-flight" / "accounts"
+    seat = accounts / "gmail" / "grok"
+    (seat / ".grok").mkdir(parents=True)
+    (seat / ".grok" / "auth.json").write_text("{}", encoding="utf-8")
+    if account == "GMAIL" and not (accounts / "GMAIL").exists():
+        (accounts / "GMAIL").symlink_to(accounts / "gmail", target_is_directory=True)
+    cap.ACCOUNT_CAPS = {"grok": {"gmail": 0, "default": 50}}
+
+    budget = cap.launch_slot_budget("grok", account=account)
+    assert budget["account_remaining"] == 0
+
+
+@pytest.mark.parametrize("account", ["gmail", "./gmail", "gmail/", "GMAIL"])
+def test_account_alias_cannot_bypass_project_allowlist(
+    isolated_capacity, monkeypatch, tmp_path, account
+):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    accounts = home / ".goal-flight" / "accounts"
+    seat = accounts / "gmail" / "grok"
+    (seat / ".grok").mkdir(parents=True)
+    (seat / ".grok" / "auth.json").write_text("{}", encoding="utf-8")
+    if account == "GMAIL" and not (accounts / "GMAIL").exists():
+        (accounts / "GMAIL").symlink_to(accounts / "gmail", target_is_directory=True)
+    root = tmp_path / "private-project"
+    approved = tmp_path / "public-project"
+    root.mkdir()
+    approved.mkdir()
+    _set_project_allowlist(monkeypatch, {"grok": {"gmail": [str(approved)]}})
+    args = SimpleNamespace(
+        agent="grok-code",
+        account=account,
+        project_root=str(root),
+        cwd=str(root),
+    )
+
+    with pytest.raises(dispatch.DispatchUsageError, match="restricted to an allowlist"):
+        dispatch._resolve_account_env(args)
+
+
+@pytest.mark.parametrize("alias_kind", ["symlink", "unicode"])
+def test_symlink_and_unicode_account_spellings_share_grok_policy_identity(
+    isolated_capacity, monkeypatch, tmp_path, alias_kind
+):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    accounts = home / ".goal-flight" / "accounts"
+    configured_name = "restricted"
+    if alias_kind == "unicode":
+        configured_name = unicodedata.normalize("NFD", "réstricted")
+        alias = unicodedata.normalize("NFC", configured_name)
+    else:
+        alias = "alias"
+    configured = accounts / configured_name
+    seat = configured / "grok"
+    (seat / ".grok").mkdir(parents=True)
+    (seat / ".grok" / "auth.json").write_text("{}", encoding="utf-8")
+    alias_path = accounts / alias
+    if not alias_path.exists():
+        alias_path.symlink_to(configured, target_is_directory=True)
+    root = tmp_path / "private-project"
+    root.mkdir()
+    approved = tmp_path / "public-project"
+    approved.mkdir()
+    cap.ACCOUNT_CAPS = {"grok": {configured_name: 0, "default": 50}}
+    _set_project_allowlist(
+        monkeypatch,
+        {"grok": {configured_name: [str(approved)]}},
+    )
+
+    budget = cap.launch_slot_budget("grok", account=alias)
+    assert budget["account_remaining"] == 0
+    cap.ACCOUNT_CAPS = {"grok": {configured_name: 10, "default": 50}}
+    args = SimpleNamespace(
+        agent="grok-code",
+        account=alias,
+        project_root=str(root),
+        cwd=str(root),
+    )
+    with pytest.raises(dispatch.DispatchUsageError, match="restricted to an allowlist"):
+        dispatch._resolve_account_env(args)
+
+
+def test_seat_and_read_only_worktrees_match_their_parent_allowlist(
+    isolated_capacity, monkeypatch, tmp_path
+):
+    root = tmp_path / "project"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(root), "config", "user.email", "test@example.com"],
+        check=True,
+    )
+    (root / "tracked.txt").write_text("project\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", "tracked.txt"], check=True)
+    subprocess.run(
+        ["git", "-C", str(root), "commit", "-qm", "initial"], check=True
+    )
+    seat = root / "worktrees" / "s-1"
+    read_only = root / "worktrees" / ".goalflight-readonly" / "checkout-1"
+    seat.parent.mkdir()
+    read_only.parent.mkdir(parents=True)
+    subprocess.run(
+        ["git", "-C", str(root), "worktree", "add", "-q", "-b", "seat-1", str(seat)],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "worktree", "add", "-q", "--detach", str(read_only)],
+        check=True,
+    )
+    _grok_account_args(monkeypatch, tmp_path, root)
+    _set_project_allowlist(monkeypatch, {"grok": {"seat": [str(root)]}})
+
+    assert dispatch._account_project_allowlist_reason("grok", "seat", seat) is None
+    assert dispatch._account_project_allowlist_reason("grok", "seat", read_only) is None
+
+
+def test_grok_account_suggestion_skips_project_restricted_seat(
+    isolated_capacity, monkeypatch, tmp_path
+):
+    import grok_seats
+
+    root = tmp_path / "private-project"
+    approved = tmp_path / "public-project"
+    root.mkdir()
+    approved.mkdir()
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "init", "-q", str(approved)], check=True)
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    for account in ("restricted", "open"):
+        credential_dir = (
+            home / ".goal-flight" / "accounts" / account / "grok" / ".grok"
+        )
+        credential_dir.mkdir(parents=True)
+    _set_project_allowlist(monkeypatch, {"grok": {"restricted": [str(approved)]}})
+    monkeypatch.setattr(dispatch, "_account_quota_blocked", lambda *args, **kwargs: False)
+    monkeypatch.setattr(dispatch, "_grok_account_admission_reason", lambda *args, **kwargs: None)
+
+    def choose(*, exclude=None, **_kwargs):
+        for candidate in ("restricted", "open"):
+            if candidate not in (exclude or set()):
+                return candidate
+        raise grok_seats.NoUsableSeat("no usable account")
+
+    monkeypatch.setattr(grok_seats, "select_seat", choose)
+    monkeypatch.setattr(grok_seats, "load_states", lambda: None)
+
+    assert dispatch._select_healthy_grok_account(project_root=root) == "open"

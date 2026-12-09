@@ -5,6 +5,7 @@ import contextlib
 import datetime as dt
 import io
 import json
+import os
 import shlex
 import sqlite3
 from pathlib import Path
@@ -53,6 +54,39 @@ def withdraw(*args, dispatch_id="withdraw-test"):
     with contextlib.redirect_stdout(output):
         code = dispatch.main(["withdraw", dispatch_id, "--reason", "obsolete", "--json", *args])
     return code, json.loads(output.getvalue())
+
+
+def mark_preboot_running_attempt(prepared, monkeypatch, *, resume_fields=None):
+    _project, authority, attempt, carrier = prepared
+    if resume_fields:
+        record = ledger.read_record("withdraw-test")
+        record.update(resume_fields)
+        ledger.write_record(record)
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "utc_now", lambda: "2000-01-01T00:00:00Z")
+        started = authority.start_attempt(attempt.attempt_id, attempt.launch_token)
+        assert started.committed and started.value is not None
+        assert authority.mark_attempt_running(
+            attempt.attempt_id,
+            attempt.launch_token,
+            launch_epoch=started.value.launch_epoch,
+            worker_instance={"pid": 2147483647, "start_token": "preboot-worker"},
+        ).committed
+    ledger.record_path("withdraw-test").unlink()
+    carrier.unlink()
+    monkeypatch.setattr(
+        journal.goalflight_compat, "_current_boot_time", lambda: 1_700_000_000.0
+    )
+    monkeypatch.setattr(
+        journal.goalflight_compat,
+        "process_identity_matches",
+        lambda _pid, _token: False,
+    )
+    monkeypatch.setattr(
+        dispatch.goalflight_worktree_pool,
+        "boot_orphaned_lock_identities",
+        lambda _root: {},
+    )
 
 
 def write_legacy_malformed_record(record: dict) -> None:
@@ -1233,7 +1267,8 @@ def test_queued_rows_never_own_worktree_and_withdraw_releases_task(prepared, rep
 
 def _stub_main_admission(monkeypatch):
     monkeypatch.setattr(dispatch, "_validate_before_side_effects", lambda *_args: None)
-    monkeypatch.setattr(dispatch, "_stamp_controller_session", lambda *_args: {})
+    monkeypatch.setattr(dispatch, "_stamp_controller_session", lambda *_args, allow_claim=True: {})
+    monkeypatch.setattr(dispatch, "_prepare_attempt_controller_registration", lambda *_args: None)
     monkeypatch.setattr(dispatch, "_ensure_assigned_engine_session", lambda *_args: None)
     monkeypatch.setattr(dispatch, "_dispatch_warnings", lambda *_args: [])
     monkeypatch.setattr(dispatch, "_resolve_launch_account_env", lambda *_args: {})
@@ -1887,6 +1922,45 @@ def test_withdraw_refuses_unknown_worker_pid_without_status(prepared, monkeypatc
     assert attempt_row(authority)["lifecycle_state"] == journal.ATTEMPT_PREPARED
 
 
+def test_withdraw_accepts_absent_worker_pid_without_start_identity(prepared, monkeypatch):
+    _project, authority, _attempt, _carrier = prepared
+    pid = 2**30
+    record = write_never_launched_record(prepared, worker_pid=pid)
+    record.pop("status_path")
+    write_legacy_malformed_record(record)
+
+    original_process_identity = ledger.process_identity
+
+    def process_identity_with_absent_pid(current_pid):
+        if int(current_pid) == pid:
+            return None
+        return original_process_identity(current_pid)
+
+    monkeypatch.setattr(
+        ledger, "process_identity", process_identity_with_absent_pid,
+    )
+
+    code, result = withdraw("--controller-label", "owner")
+
+    assert code == 0, result
+    assert result["status"] == "withdrawn"
+    assert attempt_row(authority)["terminal_state"] == "withdrawn"
+
+
+def test_withdraw_refuses_present_worker_pid_without_start_identity(prepared):
+    _project, authority, _attempt, _carrier = prepared
+    record = write_never_launched_record(prepared, worker_pid=os.getpid())
+    record.pop("status_path")
+    write_legacy_malformed_record(record)
+
+    code, result = withdraw("--dry-run", "--controller-label", "owner")
+
+    assert code == 1, result
+    assert "has no start identity" in result["reason"]
+    assert "liveness is indeterminate" in result["reason"]
+    assert attempt_row(authority)["lifecycle_state"] == journal.ATTEMPT_PREPARED
+
+
 def test_withdraw_refuses_fresh_nonterminal_never_launched_record(
     prepared, monkeypatch
 ):
@@ -2137,3 +2211,240 @@ def test_withdraw_defaults_to_unique_active_ancestor(prepared, monkeypatch, tmp_
     else:
         assert code == 1 and "--controller-label" in result["reason"], result
         assert snapshot(tmp_path) == before
+
+
+def test_withdraw_terminalizes_and_settles_boot_orphaned_attempt(
+    prepared, monkeypatch
+):
+    project, authority, attempt, carrier = prepared
+    assert authority.prepare_attempt(
+        "withdraw-test", engine="codex", effective_account="account-a"
+    ).committed
+    record = ledger.read_record("withdraw-test")
+    record.update(
+        agent="codex",
+        engine="codex",
+        account="account-a",
+        effective_account="account-a",
+        engine_session_id="withdraw-resume-session",
+        worktree_path=str(project / "seat"),
+        worker_cwd=str(project / "seat"),
+        worktree_branch="goalflight/worktree/withdraw-test",
+    )
+    ledger.write_record(record)
+    identity = {"pid": 2147483647, "start_token": "preboot-worker"}
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "utc_now", lambda: "2000-01-01T00:00:00Z")
+        started = authority.start_attempt(attempt.attempt_id, attempt.launch_token)
+        assert started.committed and started.value is not None
+        assert authority.mark_attempt_running(
+            attempt.attempt_id,
+            attempt.launch_token,
+            launch_epoch=started.value.launch_epoch,
+            worker_instance=identity,
+        ).committed
+    ledger.record_path("withdraw-test").unlink()
+    carrier.unlink()
+    monkeypatch.setattr(
+        journal.goalflight_compat, "_current_boot_time", lambda: 1_700_000_000.0
+    )
+    monkeypatch.setattr(
+        journal.goalflight_compat,
+        "process_identity_matches",
+        lambda _pid, _token: False,
+    )
+    monkeypatch.setattr(
+        dispatch.goalflight_worktree_pool,
+        "boot_orphaned_lock_identities",
+        lambda _root: {},
+    )
+
+    code, result = withdraw("--operator")
+
+    assert code == 0, result
+    assert result["status"] == "settled"
+    assert result["terminal_state"] == "boot_orphaned"
+    row = authority.read_all(
+        "SELECT lifecycle_state, terminal_state, engine, effective_account "
+        "FROM dispatch_attempts WHERE dispatch_id = ?",
+        ("withdraw-test",),
+    )[0]
+    assert row["lifecycle_state"] == journal.ATTEMPT_TERMINAL
+    assert row["terminal_state"] == "boot_orphaned"
+    assert row["engine"] == "codex"
+    assert row["effective_account"] == "account-a"
+    projected = ledger.read_record("withdraw-test")
+    assert projected["agent"] == "codex"
+    assert projected["effective_account"] == "account-a"
+    assert projected["engine_session_id"] == "withdraw-resume-session"
+    assert projected["worktree_path"] == str(project / "seat")
+    assert projected["worktree_branch"] == "goalflight/worktree/withdraw-test"
+
+
+def test_withdraw_projects_journal_resume_fields_without_boot_orphan(prepared):
+    project, authority, attempt, carrier = prepared
+    resume_fields = {
+        "agent": "codex",
+        "engine": "codex",
+        "account": "account-a",
+        "effective_account": "account-a",
+        "engine_session_id": "withdraw-terminal-session",
+        "worktree_path": str(project / "seat"),
+        "worker_cwd": str(project / "seat"),
+        "worktree_branch": "worktree/withdraw-test",
+        "read_only": True,
+        "os_sandbox": {"requested_profile": "read-only"},
+        "dispatch_argv": ["--agent", "codex", "--read-only"],
+    }
+    record = ledger.read_record("withdraw-test")
+    record.update(resume_fields)
+    ledger.write_record(record)
+    assert authority.commit_terminal(
+        attempt.attempt_id,
+        terminal_state="complete",
+        observation={"state": "complete"},
+    ).committed
+    ledger.record_path("withdraw-test").unlink()
+    carrier.unlink()
+
+    code, result = withdraw("--controller-label", "owner")
+
+    assert code == 0 and result["status"] == "settled", result
+    projected = ledger.read_record("withdraw-test")
+    assert projected is not None
+    assert projected["terminal_state"] == "complete"
+    assert {key: projected[key] for key in resume_fields} == resume_fields
+    journal_row = authority.read_all(
+        "SELECT terminal_state, worker_instance_json FROM dispatch_attempts "
+        "WHERE dispatch_id = ?",
+        ("withdraw-test",),
+    )[0]
+    assert journal_row["terminal_state"] == "complete"
+    assert json.loads(journal_row["worker_instance_json"])["resume_metadata"][
+        "dispatch_argv"
+    ] == resume_fields["dispatch_argv"]
+
+
+@pytest.mark.parametrize("dry_run", (False, True))
+def test_withdraw_checks_owner_before_boot_orphan_transition(
+    prepared, monkeypatch, dry_run
+):
+    _project, authority, _attempt, _carrier = prepared
+    mark_preboot_running_attempt(prepared, monkeypatch)
+
+    args = ["--controller-label", "different-owner"]
+    if dry_run:
+        args.append("--dry-run")
+    code, result = withdraw(*args)
+
+    assert code != 0, result
+    row = authority.read_all(
+        "SELECT lifecycle_state, terminal_state FROM dispatch_attempts WHERE dispatch_id = ?",
+        ("withdraw-test",),
+    )[0]
+    assert row["lifecycle_state"] == journal.ATTEMPT_RUNNING
+    assert row["terminal_state"] is None
+    assert authority.read_all(
+        "SELECT * FROM terminal_outbox WHERE attempt_id = ?",
+        (_attempt.attempt_id,),
+    ) == []
+
+
+def test_withdraw_dry_run_previews_boot_orphan_without_writing(prepared, monkeypatch):
+    _project, authority, attempt, _carrier = prepared
+    mark_preboot_running_attempt(prepared, monkeypatch)
+    before_attempt = authority.read_all(
+        "SELECT lifecycle_state, terminal_state, terminal_transition_id, "
+        "terminal_outcome_json FROM dispatch_attempts WHERE dispatch_id = ?",
+        ("withdraw-test",),
+    )
+    before_transitions = authority.read_all(
+        "SELECT * FROM dispatch_transitions WHERE attempt_id = ?",
+        (attempt.attempt_id,),
+    )
+    before_outbox = authority.read_all(
+        "SELECT * FROM terminal_outbox WHERE attempt_id = ?",
+        (attempt.attempt_id,),
+    )
+
+    code, result = withdraw("--dry-run", "--operator")
+
+    assert code == 0, result
+    assert result["status"] == "dry-run"
+    assert result["terminal_state"] == "boot_orphaned"
+    assert authority.read_all(
+        "SELECT lifecycle_state, terminal_state, terminal_transition_id, "
+        "terminal_outcome_json FROM dispatch_attempts WHERE dispatch_id = ?",
+        ("withdraw-test",),
+    ) == before_attempt
+    assert authority.read_all(
+        "SELECT * FROM dispatch_transitions WHERE attempt_id = ?",
+        (attempt.attempt_id,),
+    ) == before_transitions
+    assert authority.read_all(
+        "SELECT * FROM terminal_outbox WHERE attempt_id = ?",
+        (attempt.attempt_id,),
+    ) == before_outbox
+    assert ledger.read_record("withdraw-test") is None
+
+
+def test_resume_lazily_terminalizes_boot_orphaned_attempt_without_ledger(
+    prepared, monkeypatch
+):
+    project, authority, _attempt, _carrier = prepared
+    worker_cwd = str(project / "seat")
+    resume_fields = {
+        "agent": "grok",
+        "engine": "grok",
+        "account": "account-a",
+        "effective_account": "account-a",
+        "engine_session_id": "12345678-1234-4234-8234-123456789abc",
+        "worktree_path": worker_cwd,
+        "worker_cwd": worker_cwd,
+        "worktree_branch": "worktree/withdraw-test",
+        "read_only": True,
+        "os_sandbox": {"requested_profile": "read-only"},
+        "dispatch_argv": ["--agent", "grok-code", "--read-only"],
+    }
+    mark_preboot_running_attempt(
+        prepared, monkeypatch, resume_fields=resume_fields
+    )
+    monkeypatch.setattr(
+        dispatch.goalflight_engine_sessions,
+        "resume_engine",
+        lambda _engine: "grok",
+    )
+
+    source = dispatch._validate_resume_source(
+        "withdraw-test",
+        _resume_context={
+            "records_by_id": {},
+            "resume_children_by_session": {},
+            "identity_probe": None,
+        },
+    )
+
+    row = authority.read_all(
+        "SELECT lifecycle_state, terminal_state, worker_instance_json "
+        "FROM dispatch_attempts WHERE dispatch_id = ?",
+        ("withdraw-test",),
+    )[0]
+    assert row["lifecycle_state"] == journal.ATTEMPT_TERMINAL
+    assert row["terminal_state"] == "boot_orphaned"
+    assert source["session_id"] == "12345678-1234-4234-8234-123456789abc"
+    assert source["record"]["worktree_path"] == worker_cwd
+    assert source["record"]["worktree_branch"] == resume_fields["worktree_branch"]
+    assert source["record"]["agent"] == "grok"
+    assert source["record"]["effective_account"] == "account-a"
+    assert source["record"]["read_only"] is True
+    assert source["record"]["os_sandbox"] == resume_fields["os_sandbox"]
+    assert source["record"]["dispatch_argv"] == resume_fields["dispatch_argv"]
+    launch_entry = dispatch._launch_authority_entry(
+        SimpleNamespace(
+            dispatch_id="resume-child",
+            task_ids=[],
+            project_root=str(project),
+            parent_dispatch_id="withdraw-test",
+        )
+    )
+    assert launch_entry["resume_lineage_exempt_ids"] == ["withdraw-test"]

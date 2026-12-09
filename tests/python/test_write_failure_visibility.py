@@ -1308,7 +1308,8 @@ def test_nested_shutdown_handlers_remain_visible_and_mutation_sensitive() -> Non
     acp_finalize_source = inspect.getsource(acp_run._finalize_capacity_after_cleanup)
     acp_attach_source = inspect.getsource(acp_run._attach_worker_state_before_running)
     acp_detach_source = inspect.getsource(acp_run._detach_live_worker_state)
-    watch_source = inspect.getsource(watch.main)
+    watch_source = inspect.getsource(watch._main_impl)
+    watch_wrapper_source = inspect.getsource(watch.main)
     messages_source = inspect.getsource(messages.cmd_follow)
     listen_source = inspect.getsource(messages.cmd_listen)
     monitor_fault_source = inspect.getsource(
@@ -1324,6 +1325,8 @@ def test_nested_shutdown_handlers_remain_visible_and_mutation_sensitive() -> Non
     assert "attach(worker_pid" in acp_attach_source
     assert "lease_detach_error" in acp_detach_source
     assert "final state write failed" in watch_source
+    assert "previous_handlers" in watch_wrapper_source
+    assert "finally:" in watch_wrapper_source
     assert "_record_monitor_fault_before_final_event" in messages_source
     assert "monitor fault state write failed" in monitor_fault_source
     assert "contextlib.suppress(OSError, ValueError)" in monitor_fault_source

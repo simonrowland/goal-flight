@@ -1,0 +1,432 @@
+{
+  "schema": "goalflight.agent-adapter.v1",
+  "agent_id": "muse",
+  "display_name": "Meta Muse Code CLI",
+  "agent_family": "muse",
+  "providers": {
+    "controller_provider": "none",
+    "model_provider": "meta",
+    "same_provider_policy": "forbid_self_review"
+  },
+  "support": {
+    "controller": {
+      "capability": "unsupported",
+      "evidence": [
+        "routing contract: Muse is a print-mode worker, not a Goal Flight controller surface"
+      ],
+      "readiness_requirements": [],
+      "fallback": "unsupported"
+    },
+    "worker": {
+      "capability": "supported",
+      "transport": [
+        "cli_json"
+      ],
+      "readiness_requirements": [
+        "binary",
+        "version",
+        "noninteractive",
+        "status_contract",
+        "safe_args"
+      ],
+      "fallback": "tail_file"
+    }
+  },
+  "local_readiness_state": {
+    "storage": "machine-local, never checked in",
+    "path_pattern": "$XDG_STATE_HOME/goal-flight/readiness/<agent>.json",
+    "controller": "unsupported",
+    "worker": "probe_required",
+    "last_probe_ids": [
+      "muse-path",
+      "muse-version",
+      "muse-help"
+    ],
+    "updated_at": null
+  },
+  "live_gate": {
+    "function": "validate_adapter_gate",
+    "controller_allowed_expr": "support.controller.capability == supported && local_readiness.controller == ready",
+    "worker_allowed_expr": "support.worker.capability == supported && local_readiness.worker == ready && requested_transport is verified",
+    "default": "deny",
+    "support_status_enum": [
+      "unsupported",
+      "config_only",
+      "probe_required",
+      "candidate",
+      "not_installed",
+      "forbidden-arg",
+      "failed",
+      "blocked"
+    ],
+    "return_fields": [
+      "allowed",
+      "reason",
+      "required_probe_ids",
+      "blocked_fields",
+      "safe_next_action",
+      "live_controller_allowed",
+      "live_worker_dispatch_allowed"
+    ]
+  },
+  "tool_name_map": {
+    "shell_exec": {
+      "host_tools": [
+        "Muse CLI",
+        "shell"
+      ],
+      "constraints": [
+        "safe probes only",
+        "worker dispatch requires an explicit model such as muse-ember-1.0 and refuses -contributor model ids"
+      ]
+    },
+    "read_file": {
+      "host_tools": [
+        "workspace file read"
+      ],
+      "constraints": [
+        "workspace reads only"
+      ]
+    },
+    "write_file": {
+      "host_tools": [
+        "workspace edit"
+      ],
+      "constraints": [
+        "authorized edit scope only"
+      ]
+    },
+    "search": {
+      "host_tools": [
+        "workspace search"
+      ],
+      "constraints": [
+        "filtered search"
+      ]
+    },
+    "delegate": {
+      "host_tools": [
+        "Muse print mode"
+      ],
+      "constraints": [
+        "requires live gate readiness"
+      ]
+    },
+    "ask_user": {
+      "host_tools": [
+        "USER-NEED marker"
+      ],
+      "constraints": [
+        "block on ambiguity"
+      ]
+    },
+    "plan_update": {
+      "host_tools": [
+        "status markers"
+      ],
+      "constraints": [
+        "controller tracks plan externally"
+      ]
+    },
+    "memory_search": {
+      "host_tools": [
+        "repo resume notes",
+        "Muse session state"
+      ],
+      "constraints": [
+        "repo files remain canonical"
+      ]
+    },
+    "browser_ui": {
+      "host_tools": [
+        "browser tool if host exposes one"
+      ],
+      "constraints": [
+        "only when available"
+      ]
+    }
+  },
+  "invocation": {
+    "skill_triggers": [
+      "goal-flight",
+      "Muse worker"
+    ],
+    "commands": [
+      "muse exec --json --prompt-file <prompt> --workspace <repo> --approval-mode never --disable-request-user-input --no-foreign-personal-context --disable-sandbox --trust-workspace --contributor-mode off --model muse-ember-1.0"
+    ],
+    "exec": {
+      "kind": "cli",
+      "binary": "muse",
+      "args": [
+        "exec",
+        "--json",
+        "--prompt-file",
+        "<prompt>",
+        "--workspace",
+        "<repo>",
+        "--approval-mode",
+        "never",
+        "--disable-request-user-input",
+        "--no-foreign-personal-context",
+        "--disable-sandbox",
+        "--trust-workspace"
+      ],
+      "arg_policy": {
+        "required_safe_args": [
+          "exec",
+          "--json",
+          "--prompt-file",
+          "--workspace",
+          "--approval-mode",
+          "--no-foreign-personal-context",
+          "--disable-sandbox",
+          "--trust-workspace"
+        ],
+        "forbidden_args": [
+          "--yolo",
+          "-y",
+          "--disable-approval",
+          "--dangerously-*",
+          "--dangerously-bypass-approvals-and-sandbox",
+          "--dangerously-skip-permissions",
+          "--allow-dangerously-skip-permissions",
+          "--always-approve",
+          "--allow-all-tools",
+          "--trust-all-tools",
+          "--auto-approve",
+          "--auto-accept",
+          "--skip-permissions",
+          "--no-sandbox",
+          "--sandbox-disable"
+        ],
+        "requires_explicit_justification": [],
+        "reject_in": [
+          "invocation",
+          "probes",
+          "generated_wrappers",
+          "checked_in_configs"
+        ]
+      },
+      "stdin": "none",
+      "cwd_policy": "workspace",
+      "output_contract": {
+        "parser": "jsonl",
+        "completion_detection": "structured_final_event",
+        "final_event": "run.terminal.completed",
+        "final_regex": "^!?(COMPLETE|BLOCKED): ",
+        "exit_code_policy": "mapped",
+        "resume_args": [
+          "--session-id",
+          "<uuid>"
+        ],
+        "goal_mode_eligible": true
+      }
+    }
+  },
+  "permission_surface": {
+    "file_reads": [
+      "workspace files"
+    ],
+    "file_writes": [
+      "authorized edit scope only"
+    ],
+    "shell": {
+      "allowed_families": [
+        "safe probes",
+        "test runner"
+      ],
+      "forbidden_families": [
+        "permission bypass",
+        "destructive reset",
+        "raw web fetch"
+      ]
+    },
+    "network": {
+      "allowed": true,
+      "user_gate": true,
+      "notes": "Goal Flight's runner:sandbox-exec profile permits network access, including Studio SSH."
+    },
+    "browser_ui": {
+      "allowed": false,
+      "user_gate": true,
+      "notes": "No verified browser UI contract."
+    },
+    "memory_writes": {
+      "allowed": false,
+      "backend": "repo_files"
+    },
+    "plugin_sandbox": {
+      "mode": "none",
+      "declared_permissions": []
+    },
+    "os_sandbox": {
+      "supported_profiles": [
+        "workspace-write"
+      ],
+      "default_profile": "workspace-write",
+      "implementation": "runner:sandbox-exec",
+      "platform_supported_profiles": {
+        "darwin": [
+          "workspace-write"
+        ]
+      },
+      "notes": "Goal Flight disables Muse's nested sandbox and enforces workspace-write with its generated macOS Seatbelt profile."
+    },
+    "auto_approve_detection": {
+      "probes": [
+        "goalflight_dispatch.build_worker"
+      ],
+      "strict_fail": true
+    },
+    "secrets": [
+      "META_API_KEY"
+    ],
+    "irreversible_ops": [
+      "git reset --hard",
+      "force push",
+      "rm -rf"
+    ]
+  },
+  "memory_backend": {
+    "canonical": "repo_files",
+    "repo_files": [
+      ".goal-flight/**"
+    ],
+    "host_native": {
+      "role": "none",
+      "backend": null
+    },
+    "mirror_writeback": false,
+    "source_epoch": null,
+    "snapshot_id": null,
+    "migration_lock_required_for_writeback": false,
+    "drift_policy": "warn_and_prefer_repo"
+  },
+  "packaging": {
+    "checked_in_wrappers": [],
+    "generated_outputs": [],
+    "install_actions": [],
+    "plugin_manifest": {
+      "supported": false,
+      "path": null,
+      "api_status": "unsupported"
+    },
+    "mcp": {
+      "required": false,
+      "servers": []
+    },
+    "validation": [
+      "json parse",
+      "schema required groups",
+      "worker readiness remains probe-gated"
+    ]
+  },
+  "setup": {
+    "controller_destinations": [],
+    "worker_destinations": [
+      {
+        "id": "muse-cli-worker",
+        "label": "Meta Muse Code CLI worker",
+        "role": "worker",
+        "surface": "cli",
+        "default": false,
+        "probe_ids": [
+          "muse-path",
+          "muse-version",
+          "muse-help"
+        ],
+        "install_action_sources": [],
+        "commands": [
+          "muse exec --json --prompt-file <prompt> --workspace <repo>"
+        ],
+        "paths": [
+          "$(command -v muse)",
+          "~/.local/bin/muse"
+        ],
+        "requires_restart": false
+      }
+    ]
+  },
+  "discovery": {
+    "budget": {
+      "max_path_probes": 4,
+      "max_version_probes": 1,
+      "max_help_probes": 1,
+      "max_ms_per_probe": 6000,
+      "max_total_ms_per_agent": 20000,
+      "max_total_ms_all_agents": 90000,
+      "max_stdout_bytes_per_probe": 4096,
+      "max_stderr_bytes_per_probe": 4096,
+      "network_default": "deny",
+      "model_consuming": "forbidden"
+    },
+    "probes": [
+      {
+        "id": "muse-path",
+        "class": "path",
+        "argv": [
+          "sh",
+          "-lc",
+          "command -v muse"
+        ],
+        "safe_for_setup": true,
+        "network": false,
+        "model_consuming": false,
+        "env_scrub": true
+      },
+      {
+        "id": "muse-version",
+        "class": "version",
+        "argv": [
+          "sh",
+          "-lc",
+          "MUSE_NO_AUTO_UPDATE=1 muse --version"
+        ],
+        "safe_for_setup": true,
+        "network": false,
+        "model_consuming": false,
+        "env_scrub": true
+      },
+      {
+        "id": "muse-help",
+        "class": "help",
+        "argv": [
+          "sh",
+          "-lc",
+          "MUSE_NO_AUTO_UPDATE=1 muse exec --help"
+        ],
+        "safe_for_setup": true,
+        "network": false,
+        "model_consuming": false,
+        "env_scrub": true
+      }
+    ]
+  },
+  "status_contract": {
+    "schema": "goalflight.acp-run.v1",
+    "liveness_profile": "remote_api",
+    "heartbeat_required": true,
+    "dispatcher_owns_heartbeat": true,
+    "status_file": ".goal-flight/status/<dispatch_id>.json",
+    "transport_instance_id": "muse:<pid>:<dispatch_id>",
+    "seq": "monotonic integer",
+    "parser_type": "cli_json",
+    "marker_namespace": "goalflight:<dispatch_id>:<transport>:<seq>",
+    "stale_after_s": 180,
+    "terminal_states": [
+      "complete",
+      "failed",
+      "blocked",
+      "wedged"
+    ]
+  },
+  "host_projection": {
+    "dispatch_presets": {
+      "muse": {
+        "transport": "cli_json",
+        "default_model": "Explicit catalog id (example: muse-ember-1.0)",
+        "notes": "Headless JSONL code-writer; subscription auth only; Goal Flight runner:sandbox-exec enforces workspace-write."
+      }
+    }
+  }
+}

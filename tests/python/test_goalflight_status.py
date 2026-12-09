@@ -272,8 +272,8 @@ def test_done_code() -> None:
         check(
             "ledger status requests recent window",
             read_record_kwargs == [
-                {"recent_window_days": S.goalflight_ledger.STATUS_RECENT_WINDOW_DAYS},
-                {"recent_window_days": S.goalflight_ledger.STATUS_RECENT_WINDOW_DAYS},
+                {"recent_window_days": S.goalflight_ledger.STATUS_RECENT_WINDOW_DAYS, "vanished": "absent"},
+                {"recent_window_days": S.goalflight_ledger.STATUS_RECENT_WINDOW_DAYS, "vanished": "absent"},
             ],
         )
     finally:
@@ -442,6 +442,173 @@ def test_archived_id_status_and_wait_use_read_record_fallback() -> None:
         S.goalflight_ledger.read_records = original_read_records
 
 
+def test_dispatch_read_falls_back_when_archival_moves_canonical_row() -> None:
+    import goalflight_messages
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        state_dir = Path(temp_dir) / "state"
+        dispatch_id = "move-during-read"
+        record = {
+            "dispatch_id": dispatch_id, "state": "complete",
+            "terminal_state": "complete", "project_root": "/repo",
+        }
+        with mock.patch.dict(os.environ, {"GOALFLIGHT_STATE_DIR": str(state_dir)}):
+            source = S.goalflight_ledger.write_record(record)
+            archived = S.goalflight_ledger.runs_archive_dir() / "2026-11" / source.name
+            archived.parent.mkdir(parents=True)
+            read = Path.read_text
+
+            def move_before_read(path, *args, **kwargs):
+                if path == source:
+                    source.replace(archived)
+                return read(path, *args, **kwargs)
+
+            with (
+                mock.patch.object(Path, "read_text", move_before_read),
+                mock.patch.object(S, "reconcile_fast_plane_record", side_effect=lambda row: row),
+                mock.patch.object(goalflight_messages, "emit_wake_entry_notice", return_value=None),
+            ):
+                assert S.goalflight_ledger.read_record(dispatch_id) == record
+                source.write_text(json.dumps(record))
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    rc = S.main(["--all-projects", "--dispatch", dispatch_id])
+                assert rc == 0
+                assert dispatch_id in output.getvalue()
+
+
+def test_dispatch_lookup_reads_only_named_ledger_row() -> None:
+    import goalflight_messages
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        state_dir = Path(temp_dir) / "state"
+        runs_dir = state_dir / "runs.d"
+        runs_dir.mkdir(parents=True)
+        for index in range(2048):
+            (runs_dir / f"noise-{index:04d}.json").write_text(
+                json.dumps({"dispatch_id": f"noise-{index:04d}", "state": "complete"}),
+                encoding="utf-8",
+            )
+        dispatch_id = "target-row"
+        target_path = runs_dir / (
+            S.goalflight_compat.safe_dispatch_filename(dispatch_id) + ".json"
+        )
+        target_path.write_text(
+            json.dumps(
+                {
+                    "dispatch_id": dispatch_id,
+                    "state": "complete",
+                    "terminal_state": "complete",
+                    "project_root": "/repo",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        reads: list[str] = []
+        parses: list[str] = []
+        walks: list[str] = []
+        original_read_text = Path.read_text
+        original_loads = S.goalflight_ledger.json.loads
+        original_listdir = os.listdir
+        original_scandir = os.scandir
+
+        def count_read_text(path: Path, *args, **kwargs):
+            if path.parent == runs_dir:
+                reads.append(path.name)
+            return original_read_text(path, *args, **kwargs)
+
+        def count_loads(value, *args, **kwargs):
+            parses.append(value)
+            return original_loads(value, *args, **kwargs)
+
+        def is_runs_dir(path):
+            try:
+                return Path(path) == runs_dir
+            except TypeError:
+                return False
+
+        def count_listdir(path="."):
+            if is_runs_dir(path):
+                walks.append("listdir")
+            return original_listdir(path)
+
+        def count_scandir(path="."):
+            if is_runs_dir(path):
+                walks.append("scandir")
+            return original_scandir(path)
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "GOALFLIGHT_STATE_DIR": str(state_dir),
+                    "GOALFLIGHT_MESSAGES_DIR": str(state_dir / "messages"),
+                },
+            ),
+            mock.patch.object(
+                S,
+                "status_payload",
+                side_effect=AssertionError("--dispatch must not build aggregate status"),
+            ),
+            mock.patch.object(
+                S.goalflight_ledger,
+                "read_records",
+                side_effect=AssertionError("--dispatch must not scan the ledger"),
+            ),
+            mock.patch.object(S, "reconcile_fast_plane_record", side_effect=lambda row: row),
+            mock.patch.object(goalflight_messages, "emit_wake_entry_notice", return_value=None),
+            mock.patch.object(Path, "read_text", count_read_text),
+            mock.patch.object(S.goalflight_ledger.json, "loads", side_effect=count_loads),
+            mock.patch.object(os, "listdir", count_listdir),
+            mock.patch.object(os, "scandir", count_scandir),
+        ):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                rc = S.main(["--all-projects", "--dispatch", dispatch_id])
+            check("large-ledger --dispatch returns 0", rc == 0)
+            check("large-ledger --dispatch renders target", dispatch_id in output.getvalue())
+            check("large-ledger --dispatch reads one ledger file", reads == [target_path.name])
+            check("large-ledger --dispatch parses one record", len(parses) == 1)
+            check("large-ledger --dispatch does not walk the directory", walks == [])
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                unknown_rc = S.main(["--all-projects", "--dispatch", "unknown-row"])
+            check("unknown --dispatch returns nonzero", unknown_rc == 2)
+            check("unknown --dispatch reports unknown", "unknown" in output.getvalue())
+            check("unknown --dispatch does not parse other records", len(parses) == 1)
+            check("unknown --dispatch does not walk the directory", walks == [])
+
+
+def test_dispatch_lookup_preserves_dead_session_and_worktree_hints() -> None:
+    import goalflight_messages
+
+    for session_field in ("codex_session_id", "engine_session_id"):
+        record = {
+            "dispatch_id": "dead-with-work",
+            "state": "worker_dead",
+            "terminal_state": "worker_dead",
+            "agent": "codex",
+            session_field: "session-123",
+            "worktree_path": "/repo/worktree",
+            "reason": "unharvested_work:committed",
+        }
+        with (
+            mock.patch.object(S.goalflight_ledger, "read_record", return_value=record),
+            mock.patch.object(S.goalflight_ledger, "classify", return_value="worker_dead"),
+            mock.patch.object(S, "reconcile_fast_plane_record", side_effect=lambda row: row),
+            mock.patch.object(goalflight_messages, "emit_wake_entry_notice", return_value=None),
+        ):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                rc = S.main(["--all-projects", "--dispatch", "dead-with-work"])
+
+        assert rc == 0
+        assert "resumable (session session-123)" in output.getvalue()
+        assert "UNHARVESTED WORK (a commit) in /repo/worktree" in output.getvalue()
+
+
 def test_dashboard_status_requests_recent_window() -> None:
     calls = []
     original_read_records = S.goalflight_ledger.read_records
@@ -453,7 +620,10 @@ def test_dashboard_status_requests_recent_window() -> None:
         check("dashboard retained test row", [row["dispatch_id"] for row in rows] == ["dashboard-recent"])
         check(
             "dashboard status requests recent window",
-            calls == [{"recent_window_days": S.goalflight_ledger.STATUS_RECENT_WINDOW_DAYS}],
+            calls == [{
+                "recent_window_days": S.goalflight_ledger.STATUS_RECENT_WINDOW_DAYS,
+                "vanished": "absent",
+            }],
         )
     finally:
         S.goalflight_ledger.read_records = original_read_records
@@ -1012,8 +1182,25 @@ def test_drain_process_running_matches_only_real_invocation() -> None:
 
 def test_cli() -> None:
     orig_payload, orig_root = S.status_payload, S.this_project_root
+    orig_read_record = S.goalflight_ledger.read_record
+    orig_classify = S.goalflight_ledger.classify
+    orig_reconcile = S.reconcile_fast_plane_record
     S.status_payload = sample_payload
     S.this_project_root = lambda: "/repo/A"
+    S.goalflight_ledger.read_record = lambda dispatch_id: (
+        {
+            "dispatch_id": dispatch_id,
+            "project_root": "/repo/A",
+            "classification": "expected_live",
+            "agent": "codex",
+            "worker_pid": 111,
+            "status_path": "/tmp/live1.json",
+        }
+        if dispatch_id == "live1"
+        else None
+    )
+    S.goalflight_ledger.classify = lambda record: record.get("classification", "unknown")
+    S.reconcile_fast_plane_record = lambda record: record
     try:
         check("--done live1 -> 1 (live)", S.main(["--done", "live1"]) == 1)
         check("--done done1 -> 0 (terminal)", S.main(["--done", "done1"]) == 0)
@@ -1039,6 +1226,9 @@ def test_cli() -> None:
         check("digest stays small (<1KB)", len(digest) < 1024)
     finally:
         S.status_payload, S.this_project_root = orig_payload, orig_root
+        S.goalflight_ledger.read_record = orig_read_record
+        S.goalflight_ledger.classify = orig_classify
+        S.reconcile_fast_plane_record = orig_reconcile
 
 
 def test_wait_cli() -> None:
@@ -1537,7 +1727,7 @@ def test_wait_explicit_id_uses_drain_status_identity_across_scope() -> None:
         times = iter([0.0, 0.2])
         try:
             S._wait_cycle_payload = lambda *_args, **_kwargs: machine_payload
-            S.goalflight_ledger.read_records = lambda: []
+            S.goalflight_ledger.read_records = lambda **_kwargs: []
             S.goalflight_compat.pid_alive = lambda _pid: False
             S.goalflight_ledger.identity_matches = lambda record: seen.append(record) or (True, "live")
             S._wait_progress_detail = lambda *_args, **kwargs: {
@@ -1714,6 +1904,9 @@ def main() -> int:
     test_done_reconciles_complete_after_frozen_blocked_attention()
     test_live_complete_tail_clears_superseded_blocked_attention()
     test_archived_id_status_and_wait_use_read_record_fallback()
+    test_dispatch_read_falls_back_when_archival_moves_canonical_row()
+    test_dispatch_lookup_reads_only_named_ledger_row()
+    test_dispatch_lookup_preserves_dead_session_and_worktree_hints()
     test_dashboard_status_requests_recent_window()
     test_idle_timeout_live_hint_rendered()
     test_effective_account_status_line_regression_pair()

@@ -79,6 +79,15 @@ def _env(tmp: Path, *, capacity_max_total: int | None = None) -> dict[str, str]:
     env["GOALFLIGHT_PIDFILE_DIR"] = str(tmp / "pids")
     env["GOAL_FLIGHT_PIDFILE_DIR"] = str(tmp / "pids")
     env["GOALFLIGHT_FLEET_DIR"] = str(tmp / "fleet")
+    gitconfig = tmp / "gitconfig"
+    gitconfig.write_text(
+        "[user]\n"
+        "\tname = Goal Flight Test\n"
+        "\temail = goalflight-test@example.invalid\n",
+        encoding="utf-8",
+    )
+    env["GIT_CONFIG_GLOBAL"] = str(gitconfig)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     if capacity_max_total is None:
         env["GOALFLIGHT_CAPACITY_CONF"] = "/dev/null"
         env["GOALFLIGHT_CAPACITY_MAX_TOTAL"] = "1"
@@ -208,6 +217,353 @@ def _blocking_worker(release: Path, dispatch_id: str) -> str:
 
 def _quick_writer(dispatch_id: str) -> str:
     return f"print('COMPLETE: {dispatch_id} — done', flush=True)\n"
+
+
+def test_bash_worker_git_identity_survives_grok_account_home_override() -> None:
+    with _temp_dir() as td:
+        tmp = Path(td)
+        repo = make_test_git_repo(tmp)
+        env = _env(tmp)
+        _configure_test_accounts(tmp, env)
+        operator_home = Path(env["HOME"])
+        (operator_home / ".gitconfig").write_text(
+            "[user]\n"
+            "\tname = Operator Test\n"
+            "\temail = operator-test@example.invalid\n",
+            encoding="utf-8",
+        )
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env.pop("GIT_CONFIG_GLOBAL", None)
+        env.pop("GIT_CONFIG_COUNT", None)
+        subprocess.run(
+            ["git", "config", "--local", "--unset-all", "user.name"],
+            cwd=repo,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            ["git", "config", "--local", "--unset-all", "user.email"],
+            cwd=repo,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+        dispatch_id = "grok-git-identity-home-override"
+        snapshot = tmp / "worker-git-identity.json"
+        worker_code = (
+            "import json, subprocess\n"
+            "from pathlib import Path\n"
+            "values = {name: subprocess.check_output(['git', 'var', name], "
+            "text=True).strip() for name in "
+            "('GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT')}\n"
+            f"Path({str(snapshot)!r}).write_text(json.dumps(values), encoding='utf-8')\n"
+            f"print('COMPLETE: {dispatch_id} — done', flush=True)\n"
+        )
+        result = _run(
+            [
+                sys.executable,
+                str(DISPATCH),
+                "--unregistered-forced",
+                "--cwd",
+                str(repo),
+                "--agent",
+                "grok-code",
+                "--account",
+                "occupancy-test",
+                "--dispatch-id",
+                dispatch_id,
+                "--tail",
+                str(tmp / f"{dispatch_id}.tail"),
+                "--status-json",
+                str(tmp / f"{dispatch_id}.status.json"),
+                "--poll-secs",
+                "0.1",
+                "--max-idle-secs",
+                "20",
+                "--capacity-wait-s",
+                "0",
+                "--ignore-git-warn",
+                "--in-place",
+                "--foreground",
+                "--",
+                sys.executable,
+                "-c",
+                worker_code,
+            ],
+            env,
+            cwd=repo,
+        )
+        status_path = tmp / f"{dispatch_id}.status.json"
+        assert result.returncode == 0, (
+            result.stdout,
+            result.stderr,
+            status_path.read_text(encoding="utf-8") if status_path.exists() else None,
+        )
+        status = json.loads(status_path.read_text(encoding="utf-8"))
+        assert status["state"] == "complete", status
+        identities = json.loads(snapshot.read_text(encoding="utf-8"))
+        for identity in identities.values():
+            assert identity.startswith("Operator Test <operator-test@example.invalid> ")
+        assert "operator-test@example.invalid" not in status_path.read_text(
+            encoding="utf-8"
+        )
+        assert "operator-test@example.invalid" not in (
+            tmp / f"{dispatch_id}.tail"
+        ).read_text(encoding="utf-8")
+
+
+def test_bash_missing_git_identity_refuses_before_pooled_seat_reset() -> None:
+    with _temp_dir() as td:
+        tmp = Path(td)
+        repo = make_test_git_repo(tmp)
+        env = _env(tmp)
+        env["GOALFLIGHT_WORKTREES_PER_REPO"] = "1"
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+            env.pop(key, None)
+
+        def pooled_cmd(dispatch_id: str, worker_code: str) -> list[str]:
+            return [
+                sys.executable,
+                str(DISPATCH),
+                "--unregistered-forced",
+                "--agent",
+                "test",
+                "--dispatch-id",
+                dispatch_id,
+                "--tail",
+                str(tmp / f"{dispatch_id}.tail"),
+                "--status-json",
+                str(tmp / f"{dispatch_id}.status.json"),
+                "--poll-secs",
+                "0.1",
+                "--max-idle-secs",
+                "20",
+                "--capacity-wait-s",
+                "0",
+                "--foreground",
+                "--",
+                sys.executable,
+                "-c",
+                worker_code,
+            ]
+
+        seed_id = "git-identity-seat-seed"
+        seed = _run(
+            pooled_cmd(
+                seed_id,
+                "from pathlib import Path\n"
+                "Path('git-identity-seat-marker').write_text('preserve')\n"
+                f"print('COMPLETE: {seed_id} — seeded', flush=True)\n",
+            ),
+            env,
+            cwd=repo,
+        )
+        assert seed.returncode == 0, (seed.stdout, seed.stderr)
+        seed_record = _ledger_record(tmp, seed_id)
+        seat = Path(seed_record["worktree_path"])
+        marker = seat / "git-identity-seat-marker"
+        assert marker.read_text(encoding="utf-8") == "preserve"
+
+        for key in ("user.name", "user.email"):
+            subprocess.run(
+                ["git", "config", "--local", "--unset-all", key],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        missing_identity_env = dict(env)
+        empty_gitconfig = tmp / "empty.gitconfig"
+        empty_gitconfig.write_text("", encoding="utf-8")
+        missing_identity_env["GIT_CONFIG_GLOBAL"] = str(empty_gitconfig)
+        missing_identity_env["GIT_CONFIG_NOSYSTEM"] = "1"
+        for key in (
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+        ):
+            missing_identity_env.pop(key, None)
+        for key in list(missing_identity_env):
+            if key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+                missing_identity_env.pop(key, None)
+
+        refused_id = "missing-git-identity-seat-refusal"
+        refused = _run(
+            pooled_cmd(refused_id, "raise SystemExit(0)\n"),
+            missing_identity_env,
+            cwd=repo,
+        )
+        assert refused.returncode == 64, (refused.stdout, refused.stderr)
+        assert "Git user.name and user.email must both resolve" in refused.stderr
+        assert marker.read_text(encoding="utf-8") == "preserve"
+        assert not _ledger_record(tmp, refused_id)
+        assert not (tmp / f"{refused_id}.status.json").exists()
+        capacity_path = tmp / "state" / "capacity.json"
+        capacity_state = (
+            json.loads(capacity_path.read_text(encoding="utf-8"))
+            if capacity_path.exists()
+            else {"leases": {}}
+        )
+        assert not any(
+            lease_id == refused_id
+            or (
+                isinstance(lease, dict)
+                and lease.get("dispatch_id") == refused_id
+            )
+            for lease_id, lease in capacity_state.get("leases", {}).items()
+        )
+
+
+def test_bash_missing_git_identity_resume_cleans_preflight_codex_home(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with _temp_dir() as td:
+        tmp = Path(td)
+        repo = make_test_git_repo(tmp)
+        env = _env(tmp)
+        env["GOALFLIGHT_CODEX_STATE_DIR"] = str(tmp / "state")
+        env["HOME"] = str(tmp / "home")
+        Path(env["HOME"]).mkdir()
+        empty_gitconfig = tmp / "empty.gitconfig"
+        empty_gitconfig.write_text("", encoding="utf-8")
+        env["GIT_CONFIG_GLOBAL"] = str(empty_gitconfig)
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        for key in (
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+        ):
+            env.pop(key, None)
+        for key in list(env):
+            if key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+                env.pop(key, None)
+        for key in ("user.name", "user.email"):
+            subprocess.run(
+                ["git", "config", "--local", "--unset-all", key],
+                cwd=repo,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+
+        parent_id = "resume-missing-git-identity-parent"
+        child_id = "resume-missing-git-identity-child"
+        session_id = "12345678-1234-4abc-8def-1234567890ab"
+        prompt = tmp / "resume-prompt.md"
+        prompt.write_text("Continue the recorded session.\n", encoding="utf-8")
+        parent_home = tmp / "state" / "dispatch-homes" / parent_id
+        record = {
+            "dispatch_id": parent_id,
+            "agent": "codex",
+            "engine": "codex",
+            "shape": "bash",
+            "project_root": str(repo),
+            "worker_cwd": str(repo),
+            "state": "blocked",
+            "terminal_state": "blocked",
+            "account": "source-seat",
+            "effective_account": "source-seat",
+            "dispatch_argv": ["--agent", "codex", "--shape", "bash"],
+            "codex_session_id": session_id,
+            "codex_home": str(parent_home),
+            "codex_home_owner_dispatch_id": parent_id,
+        }
+        source = {
+            "engine": "codex",
+            "agent": "codex",
+            "record": record,
+            "session_id": session_id,
+            "codex_home": str(parent_home),
+            "codex_home_owner_dispatch_id": parent_id,
+        }
+        candidate_argv = [
+            "--agent",
+            "codex",
+            "--shape",
+            "bash",
+            "--unregistered-forced",
+            "--account",
+            "pinned-seat",
+            "--dispatch-id",
+            child_id,
+            "--parent-dispatch-id",
+            parent_id,
+            "--cwd",
+            str(repo),
+            "--prompt-file",
+            str(prompt),
+            "--codex-session-id",
+            session_id,
+            "--codex-resume-home",
+            str(parent_home),
+            "--codex-home-owner-dispatch-id",
+            parent_id,
+        ]
+        preflight_home = Path(env["GOALFLIGHT_CODEX_STATE_DIR"]) / "dispatch-homes" / child_id
+        cleaned: list[str] = []
+
+        monkeypatch.setattr(dispatch, "_find_dispatch_record", lambda _dispatch_id: record)
+        monkeypatch.setattr(dispatch, "_validate_resume_source", lambda *_a, **_k: source)
+        monkeypatch.setattr(dispatch, "_validate_resume_worktree_source", lambda *_a, **_k: None)
+        monkeypatch.setattr(dispatch, "_default_dispatch_id", lambda _agent: child_id)
+        monkeypatch.setattr(dispatch, "_refuse_existing_dispatch_id_for_resume", lambda *_a, **_k: None)
+        monkeypatch.setattr(dispatch, "_resume_launch_argv", lambda *_a, **_k: candidate_argv)
+
+        def preflight(_source, *, candidate_argv, dispatch_id):
+            assert dispatch_id == child_id
+            args = dispatch._build_launch_parser().parse_args(candidate_argv)
+            assert args.account == "pinned-seat"
+            preflight_home.mkdir(parents=True)
+            return {
+                "args": args,
+                "account_env": {},
+                "capacity_account": "pinned-seat",
+                "dispatch_id": dispatch_id,
+                "source": source,
+            }
+
+        def cleanup(dispatch_id: str) -> None:
+            cleaned.append(dispatch_id)
+            shutil.rmtree(preflight_home)
+
+        monkeypatch.setattr(dispatch, "_preflight_resume_dispatch", preflight)
+        monkeypatch.setattr(
+            dispatch, "_codex_seat_api", lambda: SimpleNamespace(cleanup_dispatch_home=cleanup)
+        )
+
+        with patch.dict(os.environ, env, clear=True):
+            result = dispatch._cmd_resume(
+                [parent_id, "--prompt-file", str(prompt), "--unregistered-forced"]
+            )
+
+        assert result == 64
+        assert "Git user.name and user.email must both resolve" in capsys.readouterr().err
+        assert cleaned == [child_id]
+        assert not preflight_home.exists()
+        assert not _ledger_record(tmp, child_id)
+        capacity_path = tmp / "state" / "capacity.json"
+        capacity_state = (
+            json.loads(capacity_path.read_text(encoding="utf-8"))
+            if capacity_path.exists()
+            else {"leases": {}}
+        )
+        assert not any(
+            lease_id == child_id
+            or (
+                isinstance(lease, dict)
+                and lease.get("dispatch_id") == child_id
+            )
+            for lease_id, lease in capacity_state.get("leases", {}).items()
+        )
 
 
 def _managed_acp_python() -> Path | None:
@@ -2040,6 +2396,45 @@ def test_unrelated_inherited_fd_does_not_claim_running_worktree() -> None:
                 live_lock.release()
 
 
+def test_terminal_finalizer_releases_canonical_registration_after_spawn(monkeypatch) -> None:
+    dispatch_id = "terminal-in-place-finalizer"
+    record = {
+        "dispatch_id": dispatch_id,
+        "project_root": "/repo",
+        "worker_cwd": "/repo",
+        "state": "complete",
+        "worker_still_alive": False,
+    }
+    lock_releases = []
+    canonical_releases = []
+    args = SimpleNamespace(dispatch_id=dispatch_id)
+    monkeypatch.setattr(
+        dispatch.goalflight_ledger, "read_record", lambda _dispatch_id: record
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "_release_worktree_occupancy_lock",
+        lambda _args, *, discard_registration=False: lock_releases.append(
+            discard_registration
+        ),
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "_release_terminal_canonical_occupancy_registration",
+        lambda *call_args, **kwargs: canonical_releases.append((call_args, kwargs)),
+    )
+
+    dispatch._release_worktree_occupancy_after_attempt(
+        args, worker_spawn_attempted=True
+    )
+
+    assert lock_releases == [True]
+    assert canonical_releases == [(
+        (dispatch_id,),
+        {"worker_still_alive": False, "dispatch_record": record},
+    )]
+
+
 def test_concurrent_different_trees_reach_capacity_independently() -> None:
     with _temp_dir() as td:
         tmp = Path(td)
@@ -2270,9 +2665,17 @@ def _n_way_occupancy_trials(n: int, trials: int) -> None:
     for i in range(trials):
         with _temp_dir(prefix=f"gf-occ-{n}way-{i}-") as td:
             tmp = Path(td)
-            tree = tmp / "tree"
-            tree.mkdir()
-            env = _env(tmp, capacity_max_total=n)
+            tree = make_test_git_repo(tmp)
+            writer_envs = []
+            journal_paths = []
+            for j in range(n):
+                writer_state = tmp / f"writer-{j}"
+                writer_state.mkdir()
+                writer_env = _env(writer_state, capacity_max_total=n)
+                with patch.dict(os.environ, writer_env, clear=True):
+                    journal_paths.append(goalflight_journal.Journal.create(tree).path)
+                writer_envs.append(writer_env)
+            assert len(set(journal_paths)) == n, journal_paths
             markers = [tree / f"wrote-{j}" for j in range(n)]
             procs = []
             for j, marker in enumerate(markers):
@@ -2286,7 +2689,7 @@ def _n_way_occupancy_trials(n: int, trials: int) -> None:
                         _dispatch_cmd(
                             tmp, tree, f"{n}way-{j}-{i}", writer, foreground=True
                         ),
-                        env,
+                        writer_envs[j],
                     )
                 )
             try:

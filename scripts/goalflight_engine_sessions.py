@@ -35,7 +35,9 @@ If an engine could only fork, refuse rather than silently forking.
 from __future__ import annotations
 
 import json
+import os
 import re
+import sqlite3
 import uuid
 from pathlib import Path
 
@@ -74,10 +76,11 @@ ENGINE_LABELS = {
     "cursor": frozenset({"cursor", "cursor-agent"}),
     "claude": frozenset({"claude", "claude-acp", "claude-code", "claude-code-cli-acp"}),
     "moonshot": frozenset({"moonshot", "kimi"}),
+    "muse": frozenset({"muse"}),
 }
 
 # Engines whose CLI can name a new session before the first turn.
-ASSIGN_AT_LAUNCH = frozenset({"grok", "claude"})
+ASSIGN_AT_LAUNCH = frozenset({"grok", "claude", "muse"})
 
 # Engines that expose a fork flag. Resume still reuses; see RESUME_FORK_POLICY.
 FORK_CAPABLE = frozenset({"grok", "claude"})
@@ -112,7 +115,7 @@ def valid_session_id(engine: object, value: object) -> str | None:
     )
     if resolved == "codex":
         return goalflight_codex_sessions.valid_session_id(handle)
-    if resolved in {"grok", "claude"}:
+    if resolved in {"grok", "claude", "muse"}:
         if _UUID_RE.fullmatch(handle):
             return handle.lower()
         return None
@@ -164,6 +167,8 @@ def session_argv(
         if resume:
             return ["--resume", handle]
         return ["--session-id", handle]
+    if resolved == "muse":
+        return ["--session-id", handle]
     if resolved == "cursor":
         # cursor-agent has no "name a new chat" flag; --resume is the only
         # handle-bearing option. Callers must not pass a handle for a fresh
@@ -176,6 +181,77 @@ def session_argv(
             return ["-S", handle]
         return []
     return []
+
+
+def muse_session_record(
+    session_id: str,
+    *,
+    home: Path,
+    data_home: str | Path | None = None,
+) -> dict[str, str | None] | None:
+    """Read Muse's indexed session directory, log, and workspace binding."""
+    handle = valid_session_id("muse", session_id)
+    if handle is None:
+        return None
+    raw_data_home = str(data_home or os.environ.get("XDG_DATA_HOME") or "").strip()
+    root = (
+        Path(raw_data_home).expanduser()
+        if raw_data_home
+        else Path(home).expanduser() / ".local" / "share"
+    )
+    index = root / "muse" / "session-index.db"
+    try:
+        with sqlite3.connect(index.as_uri() + "?mode=ro", uri=True) as db:
+            row = db.execute(
+                "SELECT session_dir, session_log_path, workspace_root "
+                "FROM sessions WHERE session_id = ?",
+                (handle,),
+            ).fetchone()
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    if row is None:
+        return None
+    return {
+        "session_dir": row[0] if isinstance(row[0], str) and row[0] else None,
+        "session_log_path": row[1] if isinstance(row[1], str) and row[1] else None,
+        "workspace_root": row[2] if isinstance(row[2], str) and row[2] else None,
+    }
+
+
+def muse_resume_refusal(
+    session_id: str,
+    *,
+    workspace: str | Path,
+    home: Path,
+    data_home: str | Path | None = None,
+) -> str | None:
+    """Refuse to resume a missing Muse session or attach it to another seat."""
+    record = muse_session_record(session_id, home=home, data_home=data_home)
+    if record is None:
+        return f"resume refused: Muse session {session_id!r} is missing from its session store"
+    session_dir = record.get("session_dir")
+    session_log = record.get("session_log_path")
+    if (
+        not session_dir
+        or not session_log
+        or not Path(session_dir).expanduser().is_dir()
+        or not Path(session_log).expanduser().is_file()
+    ):
+        return f"resume refused: Muse session {session_id!r} has no recorded session log"
+    recorded_workspace = record.get("workspace_root")
+    if not recorded_workspace:
+        return f"resume refused: Muse session {session_id!r} has no recorded workspace"
+    try:
+        recorded = Path(recorded_workspace).expanduser().resolve(strict=False)
+        requested = Path(workspace).expanduser().resolve(strict=False)
+    except (OSError, TypeError):
+        return f"resume refused: could not resolve Muse session {session_id!r} workspace"
+    if recorded != requested:
+        return (
+            f"resume refused: Muse session {session_id!r} belongs to workspace "
+            f"{str(recorded)!r}, not resume seat {str(requested)!r}"
+        )
+    return None
 
 
 def parse_resume_footer_handle(line: object) -> str | None:
@@ -284,6 +360,12 @@ def session_trace_dirs(
             return [Path(codex_home).expanduser() / "sessions"]
         except (OSError, TypeError):
             return []
+    if resolved == "muse":
+        if not engine_session_id:
+            return []
+        record = muse_session_record(engine_session_id, home=home_path)
+        session_dir = record.get("session_dir") if record else None
+        return [Path(session_dir).expanduser()] if session_dir else []
     if not worker_cwd:
         return []
     try:

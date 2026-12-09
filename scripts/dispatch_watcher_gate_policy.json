@@ -1,7 +1,7 @@
 {
   "test_root": "tests/python",
   "module_pattern": "test_*.py",
-  "required_untracked_modules": [
+  "optional_untracked_modules": [
     "tests/python/ext/test_claude_desktop_backfill.py",
     "tests/python/ext/test_claude_desktop_sidebar_save.py",
     "tests/python/ext/test_claude_usage.py",

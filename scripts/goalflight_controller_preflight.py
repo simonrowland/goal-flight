@@ -15,6 +15,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import goalflight_compat  # noqa: E402
+import goalflight_checkout_guard  # noqa: E402
 
 DEFAULT_CONTEXT_ORDER = ("AGENTS.md", "SKILL.md")
 DEFAULT_STEERING_OPS = ("show", "propose", "apply", "explain")
@@ -214,6 +215,7 @@ def write_probe_artifact(fleet_dir: Path, adapter: str, payload: dict) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
+    goalflight_checkout_guard.warn_if_dev_checkout(checkout_root=REPO_ROOT)
     parser = argparse.ArgumentParser(description="Orchestrator host preflight matrix")
     parser.add_argument("--adapter", required=True, choices=sorted(CONTROLLER_STATUS))
     parser.add_argument("--project-root", type=Path, default=REPO_ROOT)

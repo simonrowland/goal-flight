@@ -579,7 +579,9 @@ def build_pulse_record(
                 except (goalflight_task.TaskError, OSError):
                     items = None
                 try:
-                    all_records: list[dict[str, Any]] | None = goalflight_ledger.read_records()
+                    all_records: list[dict[str, Any]] | None = goalflight_ledger.read_records(
+                        vanished="absent"
+                    )
                 except Exception:
                     all_records = None
 

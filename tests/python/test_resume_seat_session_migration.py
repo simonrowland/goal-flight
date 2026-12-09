@@ -6,8 +6,8 @@ on a different seat without those files makes the CLI fall back to its
 per-account REMOTE registry, which 404s, and the worker's whole accumulated
 context is lost -- so the operator pays for a fresh redispatch anyway.
 
-Observed 2026-09-06 in battery-tool-v2: parent on seat ``gmail`` with session
-``c751a12b...`` was resumed with ``--account rpp`` and died
+Observed 2026-09-06 in sample-tool-v2: parent on seat ``gmail`` with session
+``c751a12b...`` was resumed with ``--account sample-seat`` and died
 ``Failed to restore session from remote: ... 404 Not Found``. The quota wall is
 precisely the case that needs a different seat, so "resume on the same seat" is
 not an answer.
@@ -80,10 +80,10 @@ def test_migration_moves_the_session_to_the_healthy_seat(gfd, monkeypatch, tmp_p
     src = _seed(gfd, monkeypatch, tmp_path, "gmail")
     ok, detail = gfd.migrate_seat_session(
         engine="grok", session_id=SID, worker_cwd=CWD,
-        from_account="gmail", to_account="rpp",
+        from_account="gmail", to_account="sample-seat",
     )
     assert ok, detail
-    dst = gfd._seat_session_dir("rpp", "grok", CWD, SID)
+    dst = gfd._seat_session_dir("sample-seat", "grok", CWD, SID)
     assert dst.is_dir()
     assert (dst / "chat_history.jsonl").read_text() == '{"role":"user"}\n'
     assert (dst / "terminal" / "0.json").is_file(), "nested dirs must travel"
@@ -94,9 +94,9 @@ def test_migration_does_not_carry_the_dead_process_locks(gfd, monkeypatch, tmp_p
     _seed(gfd, monkeypatch, tmp_path, "gmail")
     gfd.migrate_seat_session(
         engine="grok", session_id=SID, worker_cwd=CWD,
-        from_account="gmail", to_account="rpp",
+        from_account="gmail", to_account="sample-seat",
     )
-    dst = gfd._seat_session_dir("rpp", "grok", CWD, SID)
+    dst = gfd._seat_session_dir("sample-seat", "grok", CWD, SID)
     locks = sorted(p.name for p in dst.iterdir() if p.name.endswith(".lock"))
     assert locks == [], f"stale locks belong to the dead pid: {locks}"
 
@@ -105,11 +105,11 @@ def test_migration_is_idempotent(gfd, monkeypatch, tmp_path):
     _seed(gfd, monkeypatch, tmp_path, "gmail")
     first = gfd.migrate_seat_session(
         engine="grok", session_id=SID, worker_cwd=CWD,
-        from_account="gmail", to_account="rpp",
+        from_account="gmail", to_account="sample-seat",
     )
     second = gfd.migrate_seat_session(
         engine="grok", session_id=SID, worker_cwd=CWD,
-        from_account="gmail", to_account="rpp",
+        from_account="gmail", to_account="sample-seat",
     )
     assert first[0] and second[0], (first, second)
     assert "already present" in second[1]
@@ -117,13 +117,13 @@ def test_migration_is_idempotent(gfd, monkeypatch, tmp_path):
 
 def test_incomplete_destination_is_replaced(gfd, monkeypatch, tmp_path):
     _seed(gfd, monkeypatch, tmp_path, "gmail")
-    dst = gfd._seat_session_dir("rpp", "grok", CWD, SID)
+    dst = gfd._seat_session_dir("sample-seat", "grok", CWD, SID)
     dst.mkdir(parents=True)
     (dst / "session.lock").write_text("")
 
     ok, detail = gfd.migrate_seat_session(
         engine="grok", session_id=SID, worker_cwd=CWD,
-        from_account="gmail", to_account="rpp",
+        from_account="gmail", to_account="sample-seat",
     )
 
     assert ok, detail
@@ -145,18 +145,18 @@ def test_absent_source_reports_failure_rather_than_pretending(gfd, monkeypatch, 
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
     ok, detail = gfd.migrate_seat_session(
         engine="grok", session_id=SID, worker_cwd=CWD,
-        from_account="gmail", to_account="rpp",
+        from_account="gmail", to_account="sample-seat",
     )
     assert ok is False
     assert "not present on the owning seat" in detail
-    assert not gfd._seat_session_dir("rpp", "grok", CWD, SID).exists()
+    assert not gfd._seat_session_dir("sample-seat", "grok", CWD, SID).exists()
 
 
 def test_unknown_engine_is_reported_not_guessed(gfd, monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
     ok, detail = gfd.migrate_seat_session(
         engine="codex", session_id=SID, worker_cwd=CWD,
-        from_account="gmail", to_account="rpp",
+        from_account="gmail", to_account="sample-seat",
     )
     assert ok is False
     assert "no known seat-scoped session layout" in detail
@@ -170,9 +170,9 @@ def test_refusal_when_no_seat_has_tokens_names_the_real_options(gfd):
     402 and re-terminalizes the parent. Observed 2026-09-06 with all four
     configured grok seats walled at once.
     """
-    msg = gfd.no_healthy_seat_message("grok", "gmail", ["gmail", "info", "rpp", "simon"])
+    msg = gfd.no_healthy_seat_message("grok", "gmail", ["gmail", "info", "sample-seat", "simon"])
     assert "'gmail'" in msg, "must name the owning seat"
-    for seat in ("info", "rpp", "simon"):
+    for seat in ("info", "sample-seat", "simon"):
         assert seat in msg, f"must name the alternatives it checked ({seat})"
     assert "goalflight_usage.py" in msg, "must point at the reset time"
     assert "redispatch" in msg, "must offer the other way out"

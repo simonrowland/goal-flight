@@ -16,7 +16,7 @@ budget without a backoff stamp, so the same dead letter was retried every
 pass and the healthy tail never started. Tests below lock that hole.
 
 Tests isolate state under pytest's tmp_path. They never touch the live shared
-queue at /tmp/goal-flight-501/dispatch-queue.
+queue under the test temporary directory.
 """
 
 from __future__ import annotations
@@ -534,6 +534,7 @@ def test_child_receives_remaining_queue_launch_deadline(
                 kwargs["env"][D.DRAIN_LAUNCH_DEADLINE_ENV]
             )
             captured["timeout"] = float(kwargs["timeout"])
+            assert kwargs["env"]["GOALFLIGHT_DISPATCH_DISK_FLOOR_WAIT_SECONDS"] == "0"
         return launch(argv, *args, **kwargs)
 
     monkeypatch.setattr(D.subprocess, "run", capture_deadline)
@@ -616,6 +617,72 @@ def test_real_pre_spawn_refusal_terminalizes_after_bounded_attempts(
         if item.get("dispatch_id") == dispatch_id
     ]
     assert attention and attention[-1]["attention"] == "launch_attempt_limit_exceeded", attention
+
+
+def test_read_only_preflight_refusals_spend_bounded_drain_strikes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = _queue_dir(tmp_path)
+    project = tmp_path / "proj"
+    project.mkdir()
+    dispatch_id = "read-only-preflight-bounded"
+    path = _write_entry(
+        queue,
+        dispatch_id,
+        project_root=project,
+        created_at="2026-01-01T00:00:00+00:00",
+    )
+    attempts = []
+
+    def refuse(argv, *args, **kwargs):
+        argv_list = list(argv)
+        if not _is_drain_child(argv_list):
+            return _REAL_SUBPROCESS_RUN(argv, *args, **kwargs)
+        attempts.append(argv_list)
+        refusal = {
+            "dispatch_id": dispatch_id,
+            "permanent": False,
+            "reason": (
+                "read-only review checkout unavailable: git rev-parse --git-path "
+                "info/exclude failed: git command timed out"
+            ),
+            "state": "refused",
+        }
+        return subprocess.CompletedProcess(
+            argv_list,
+            1,
+            stdout=f"{D.DISPATCH_REFUSED_PREFIX}{json.dumps(refusal)}\n",
+            stderr="git command timed out\n",
+        )
+
+    monkeypatch.setattr(D.subprocess, "run", refuse)
+    bound = D.MAX_DRAIN_PRE_WORKER_FAILURES + 1
+    payloads = []
+    for _ in range(bound):
+        payload = D._drain_queue_once(_drain_args(queue))
+        payloads.append(payload)
+        if not path.exists():
+            break
+        queued = json.loads(path.read_text(encoding="utf-8"))
+        assert queued["state"] == "queued", (queued, payload)
+        assert queued.get("launch_attempt_class") == (
+            D.LAUNCH_ATTEMPT_CLASS_PROVEN_TRANSIENT
+        ), queued
+        assert int(queued.get("launch_pre_worker_failure_count") or 0) == len(attempts), queued
+        _clear_launch_backoff(path)
+    else:
+        raise AssertionError(f"transient read-only refusals were not bounded: {payloads}")
+
+    assert len(attempts) == D.MAX_DRAIN_PRE_WORKER_FAILURES, attempts
+    assert not path.exists(), payloads
+    failed_paths = list(queue.glob(f"{dispatch_id}.json.claimed-*.failed"))
+    assert len(failed_paths) == 1, (failed_paths, payloads)
+    failed = json.loads(failed_paths[0].read_text(encoding="utf-8"))
+    assert failed["state"] == "failed", failed
+    assert failed["launch_pre_worker_failure_count"] == D.MAX_DRAIN_PRE_WORKER_FAILURES
+    assert str(failed.get("reason") or "").startswith(
+        "launch_attempt_limit_exceeded:"
+    ), failed
 
 
 @pytest.mark.parametrize(
@@ -1001,8 +1068,9 @@ def test_legacy_launch_timeout_count_does_not_spend_new_failure_budget(
         (2, "refusing to git worktree add; wait for a worktree"),
         (73, "controller label in use"),
         (64, "queue claim launch marker failed: OSError"),
+        (75, "refusing worker launch before seat allocation: free space home=9.0 GB is below the 10 GB floor"),
     ],
-    ids=("worktree-seat", "controller", "filesystem"),
+    ids=("worktree-seat", "controller", "filesystem", "disk-space"),
 )
 def test_transient_local_pre_spawn_gate_does_not_spend_failure_budget(
     tmp_path: Path,
@@ -2263,3 +2331,78 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def test_low_disk_keeps_queue_without_strikes_until_hysteresis_recovers(tmp_path, monkeypatch):
+    queue = _queue_dir(tmp_path)
+    project = tmp_path / 'proj'
+    project.mkdir()
+    path = _write_entry(queue, 'disk-paused', project_root=project,
+                        created_at='2026-01-01T00:00:00+00:00')
+    args = _drain_args(queue)
+    floor = D.DISK_FREE_SPACE_FLOOR_BYTES
+    free = [floor - 1]
+    monkeypatch.setattr(D.shutil, 'disk_usage', lambda _path: argparse.Namespace(free=free[0]))
+    launch = _launched_run_factory(tmp_path)
+    calls = []
+
+    def run(argv, *a, **kw):
+        if _is_drain_child(list(argv)):
+            calls.append(True)
+        return launch(argv, *a, **kw)
+
+    monkeypatch.setattr(D.subprocess, 'run', run)
+    for sample in [floor - 1] * 4 + [floor + 1_000_000_000]:
+        free[0] = sample
+        payload = D._drain_queue_once(args)
+        assert _reason_for(payload, 'disk-paused') == 'disk_floor'
+        assert not calls
+        queued = json.loads(path.read_text())
+        assert queued['state'] == 'queued'
+        assert not queued.get('launch_pre_worker_failure_count')
+        assert not list(queue.glob('*.failed'))
+    free[0] = floor + 2_000_000_000
+    assert D._drain_queue_once(args)['launched'] == 1
+    assert len(calls) == 1
+
+
+def test_disk_child_race_refusals_never_spend_strikes(tmp_path, monkeypatch):
+    queue = _queue_dir(tmp_path)
+    project = tmp_path / 'proj'
+    project.mkdir()
+    path = _write_entry(queue, 'disk-race', project_root=project,
+                        created_at='2026-01-01T00:00:00+00:00')
+    args = _drain_args(queue)
+    monkeypatch.setattr(D, '_check_dispatch_disk_floor', lambda **_kw: (True, 'free space recovered'))
+
+    def refuse(argv, *a, **kw):
+        if not _is_drain_child(list(argv)):
+            return _REAL_SUBPROCESS_RUN(argv, *a, **kw)
+        assert kw['env']['GOALFLIGHT_DISPATCH_DISK_FLOOR_WAIT_SECONDS'] == '0'
+        return subprocess.CompletedProcess(argv, 75, stdout='NOT LAUNCHED: launch refused',
+            stderr='goalflight_dispatch: refusing worker launch before seat allocation: free space home=9.0 GB is below the 10 GB floor')
+
+    monkeypatch.setattr(D.subprocess, 'run', refuse)
+    for _ in range(D.MAX_DRAIN_PRE_WORKER_FAILURES + 1):
+        D._drain_queue_once(args)
+        queued = json.loads(path.read_text())
+        assert not queued.get('launch_pre_worker_failure_count')
+        assert queued['launch_attempt_class'] == D.LAUNCH_ATTEMPT_CLASS_PROVEN_TRANSIENT
+        assert not list(queue.glob('*.failed'))
+
+
+def test_drain_timeout_logs_child_stderr(tmp_path, monkeypatch, capsys):
+    queue = _queue_dir(tmp_path)
+    project = tmp_path / 'proj'
+    project.mkdir()
+    _write_entry(queue, 'timeout-diagnostic', project_root=project,
+                 created_at='2026-01-01T00:00:00+00:00')
+
+    def timeout(argv, *a, **kw):
+        if not _is_drain_child(list(argv)):
+            return _REAL_SUBPROCESS_RUN(argv, *a, **kw)
+        raise subprocess.TimeoutExpired(argv, kw['timeout'], stderr=b'child waiting diagnostic\n')
+
+    monkeypatch.setattr(D.subprocess, 'run', timeout)
+    D._drain_queue_once(_drain_args(queue))
+    assert 'drain launch timed out for timeout-diagnostic: child waiting diagnostic' in capsys.readouterr().err

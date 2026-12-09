@@ -97,7 +97,13 @@ def run_capacity_status(state_dir: Path) -> dict[str, Any]:
 def ledger_records(state_dir: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for path in sorted((state_dir / "runs.d").glob("*.json")):
-        data = read_json(path)
+        try:
+            payload = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        except (OSError, json.JSONDecodeError):
+            payload = None
+        data = payload if isinstance(payload, dict) else None
         if data is None:
             data = goalflight_ledger._unreadable_record(path)
         data["_record_path"] = str(path)

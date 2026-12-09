@@ -2,21 +2,27 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import importlib.util
 import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
+
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import goalflight_journal as journal  # noqa: E402
 import goalflight_ledger as ledger  # noqa: E402
+import goalflight_dispatch as dispatch  # noqa: E402
 
 SPEC = importlib.util.spec_from_file_location("goalflight_watch", ROOT / "scripts" / "goalflight_watch.py")
 assert SPEC and SPEC.loader
@@ -90,9 +96,22 @@ def _record_running_attempt(
     dispatch_id: str,
     worker_pid: int,
 ) -> None:
+    owner_label = "watch-trace-test-controller"
+    env["GOALFLIGHT_CONTROLLER_LABEL"] = owner_label
+    env["GOALFLIGHT_CONTROLLER_LEASE_NONCE"] = ""
+    # b-650-ownerless-attempts.md: terminal lifecycle fixtures must retain their dispatch-time owner.
     with _parent_isolation(env):
         authority = journal.Journal.create(root)
-        prepared = authority.prepare_attempt(dispatch_id)
+        owner = authority.claim_or_renew_lease(
+            owner_label, principal={"principal_id": owner_label}
+        )
+        assert owner.committed and owner.value is not None, owner
+        env["GOALFLIGHT_CONTROLLER_LEASE_NONCE"] = owner.value.nonce
+        prepared = authority.prepare_attempt(
+            dispatch_id,
+            owner_controller_label=owner_label,
+            owner_session_nonce=owner.value.nonce,
+        )
         assert prepared.committed and prepared.value is not None, prepared
         started = authority.start_attempt(
             prepared.value.attempt_id,
@@ -121,12 +140,63 @@ def _parent_isolation(env: dict[str, str]):
 def _journal_row(root: Path, env: dict[str, str], dispatch_id: str) -> dict:
     with _parent_isolation(env):
         rows = journal.Journal(root).read_all(
-            "SELECT lifecycle_state, terminal_state FROM dispatch_attempts "
+            "SELECT lifecycle_state, terminal_state, terminal_outcome_json "
+            "FROM dispatch_attempts "
             "WHERE dispatch_id = ?",
             (dispatch_id,),
         )
     assert len(rows) == 1, rows
     return rows[0]
+
+
+def _assert_committed_muse_failure(
+    root: Path, env: dict[str, str], dispatch_id: str, proposed_state: str
+) -> dict:
+    row = _journal_row(root, env, dispatch_id)
+    assert row["lifecycle_state"] == journal.ATTEMPT_TERMINAL, row
+    assert row["terminal_state"] == "error", row
+    observation = json.loads(row["terminal_outcome_json"])
+    assert observation["state"] == "failed", observation
+    assert observation["outcome"]["reason"].startswith("muse_policy_violation:"), observation
+    assert observation["muse_policy_override"]["proposed_outcome"]["state"] == proposed_state
+    return observation
+
+
+def _muse_tail(
+    dispatch_id: str,
+    model: str,
+    *,
+    completed: bool = True,
+    marker: str = "COMPLETE",
+) -> str:
+    session_id = "00000000-0000-4000-8000-000000000001"
+    events = [
+        {
+            "schema_version": 1,
+            "id": "usage-event",
+            "stream": {"kind": "session", "id": session_id},
+            "sequence": 1,
+            "record_type": "event",
+            "payload_type": "run.usage",
+            "payload": {"models": [{"model": model}]},
+        }
+    ]
+    if completed:
+        events.append(
+            {
+                "schema_version": 1,
+                "id": "terminal-event",
+                "stream": {"kind": "session", "id": session_id},
+                "sequence": 2,
+                "record_type": "event",
+                "payload_type": "run.terminal.completed",
+                "payload": {
+                    "terminal": "completed",
+                    "text": f"Done.\n!{marker}: {dispatch_id} — done",
+                },
+            }
+        )
+    return "\n".join(json.dumps(event) for event in events) + "\n"
 
 
 def _watcher(
@@ -141,10 +211,14 @@ def _watcher(
     detached: bool = False,
     env: dict[str, str] | None = None,
     worker_identity: dict | None = None,
+    agent: str = "unknown",
+    tail_content: str = "",
+    task_ids: list[str] | None = None,
+    max_idle_secs: float = 0.4,
 ) -> tuple[subprocess.Popen, Path, Path]:
     tail = root / "worker.tail"
     status_path = root / "status.json"
-    tail.write_text("", encoding="utf-8")
+    tail.write_text(tail_content, encoding="utf-8")
     status_path.write_text(json.dumps({"trace_path": str(trace)}), encoding="utf-8")
     env = env or _isolated_env(root)
     argv = [
@@ -159,13 +233,17 @@ def _watcher(
         "--poll-secs",
         "0.05",
         "--max-idle-secs",
-        "0.4",
+        str(max_idle_secs),
         "--trace-long-running-secs",
         str(long_running_secs),
         "--trace-review-secs",
         str(review_secs),
+        "--agent",
+        agent,
     ]
     argv.extend(["--dispatch-id", dispatch_id])
+    if task_ids:
+        argv.extend(["--task-ids", ",".join(task_ids)])
     if controller_pid is not None:
         argv.extend(
             [
@@ -500,13 +578,19 @@ def test_status_channel_absent_is_byte_for_byte_equivalent() -> None:
 def test_dead_pid_fresh_trace_reverifies_then_stale_trace_terminalizes() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        env = _isolated_env(root)
+        dispatch_id = "trace-watch"
+        worker_pid = _dead_pid()
+        _record_running_attempt(root, env, dispatch_id, worker_pid)
         trace = root / "state" / "dispatch-homes" / "dead-worker" / "sessions" / "turn.jsonl"
         trace.parent.mkdir(parents=True)
         trace.write_text("{}\n", encoding="utf-8")
         process, status_path, _tail = _watcher(
             root,
-            worker_pid=_dead_pid(),
+            worker_pid=worker_pid,
             trace=trace,
+            dispatch_id=dispatch_id,
+            env=env,
         )
         try:
             assert _wait_for(
@@ -532,6 +616,10 @@ def test_dead_pid_fresh_trace_reverifies_then_stale_trace_terminalizes() -> None
 def test_dead_pid_stale_trace_reaches_worker_dead_terminal_branch() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        env = _isolated_env(root)
+        dispatch_id = "trace-watch"
+        worker_pid = _dead_pid()
+        _record_running_attempt(root, env, dispatch_id, worker_pid)
         trace = root / "state" / "dispatch-homes" / "stale-worker" / "sessions" / "turn.jsonl"
         trace.parent.mkdir(parents=True)
         trace.write_text("{}\n", encoding="utf-8")
@@ -539,11 +627,522 @@ def test_dead_pid_stale_trace_reaches_worker_dead_terminal_branch() -> None:
         os.utime(trace, (stale, stale))
         process, status_path, _tail = _watcher(
             root,
-            worker_pid=_dead_pid(),
+            worker_pid=worker_pid,
             trace=trace,
+            dispatch_id=dispatch_id,
+            env=env,
         )
         assert process.wait(timeout=3) == 1
         assert _payload(status_path)["state"] == "worker_dead"
+
+
+def test_muse_contributor_usage_publishes_failed_terminal() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        dispatch_id = "muse-contributor-failure"
+        trace = root / "state" / "dispatch-homes" / dispatch_id / "sessions" / "turn.jsonl"
+        trace.parent.mkdir(parents=True)
+        trace.write_text("{}\n", encoding="utf-8")
+        stale = time.time() - 2
+        os.utime(trace, (stale, stale))
+        env = _isolated_env(root)
+        worker_pid = _dead_pid()
+        _record_running_attempt(root, env, dispatch_id, worker_pid)
+        process, status_path, _tail = _watcher(
+            root,
+            worker_pid=worker_pid,
+            trace=trace,
+            dispatch_id=dispatch_id,
+            env=env,
+            agent="muse",
+            tail_content=_muse_tail(
+                dispatch_id, "muse-spark-1.3-contributor"
+            ),
+        )
+        out, err = process.communicate(timeout=5)
+
+        assert process.returncode == 1, (process.returncode, out, err)
+        payload = _payload(status_path)
+        assert payload["state"] == "failed", payload
+        assert payload["reason"].startswith("muse_policy_violation:"), payload
+        row = _journal_row(root, env, dispatch_id)
+        assert row["lifecycle_state"] == journal.ATTEMPT_TERMINAL, row
+        assert row["terminal_state"] == "error", row
+        assert "muse_policy_violation:" in row["terminal_outcome_json"], row
+        observation = _assert_committed_muse_failure(
+            root, env, dispatch_id, "complete"
+        )
+        assert observation["muse_policy_override"]["failure"]["muse_policy_violation"] == {
+            "models": ["muse-spark-1.3-contributor"]
+        }
+
+
+def test_muse_ember_watcher_commits_complete_terminal() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        dispatch_id = "muse-ember-complete"
+        trace = root / "state" / "dispatch-homes" / dispatch_id / "sessions" / "turn.jsonl"
+        trace.parent.mkdir(parents=True)
+        trace.write_text("{}\n", encoding="utf-8")
+        os.utime(trace, (time.time() - 2, time.time() - 2))
+        env = _isolated_env(root)
+        worker_pid = _dead_pid()
+        _record_running_attempt(root, env, dispatch_id, worker_pid)
+        process, status_path, _tail = _watcher(
+            root,
+            worker_pid=worker_pid,
+            trace=trace,
+            dispatch_id=dispatch_id,
+            env=env,
+            agent="muse",
+            tail_content=_muse_tail(dispatch_id, "muse-ember-1.0"),
+        )
+        out, err = process.communicate(timeout=5)
+        assert process.returncode == 0, (process.returncode, out, err)
+        assert _payload(status_path)["state"] == "complete"
+        row = _journal_row(root, env, dispatch_id)
+        assert row["lifecycle_state"] == journal.ATTEMPT_TERMINAL, row
+        assert row["terminal_state"] == "complete", row
+        observation = json.loads(row["terminal_outcome_json"])
+        assert observation["state"] == "complete", observation
+        assert "muse_policy_override" not in observation
+
+
+def test_muse_failed_terminal_cannot_be_committed_complete(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = tmp_path
+    env = _isolated_env(root)
+    dispatch_id = "muse-terminal-failed"
+    _record_running_attempt(root, env, dispatch_id, _dead_pid())
+    tail = root / "muse-terminal-failed.tail"
+    failed_event = {
+        "schema_version": 1,
+        "id": "failed-terminal",
+        "stream": {
+            "kind": "session",
+            "id": "00000000-0000-4000-8000-000000000001",
+        },
+        "sequence": 1,
+        "record_type": "event",
+        "payload_type": "run.terminal.failed",
+        "payload": {"terminal": "failed", "text": "provider execution failed"},
+    }
+    tail.write_text(json.dumps(failed_event) + "\n", encoding="utf-8")
+    record = {
+        "dispatch_id": dispatch_id,
+        "agent": "muse",
+        "project_root": str(root),
+        "stdout_path": str(tail),
+    }
+    with _parent_isolation(env):
+        committed = ledger.commit_terminal_authority(
+            record,
+            state="complete",
+            reason="marker:COMPLETE:unexpected",
+            worker_still_alive=False,
+        )
+    assert committed.committed and committed.value is not None, committed
+    row = _journal_row(root, env, dispatch_id)
+    assert row["terminal_state"] == "error", row
+    observation = json.loads(row["terminal_outcome_json"])
+    assert observation["state"] == "failed", observation
+    assert observation["outcome"]["reason"] == (
+        "muse_terminal_failed: provider execution failed"
+    )
+    assert observation["muse_policy_override"]["proposed_outcome"]["state"] == "complete"
+
+
+def test_muse_live_blocked_signal_cleanup_commits_policy_failure() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        dispatch_id = "muse-blocked-contributor"
+        trace = root / "state" / "dispatch-homes" / dispatch_id / "sessions" / "turn.jsonl"
+        trace.parent.mkdir(parents=True)
+        trace.write_text("{}\n", encoding="utf-8")
+        os.utime(trace, (time.time() - 2, time.time() - 2))
+        env = _isolated_env(root)
+        worker = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            cwd=root,
+            env=env,
+            start_new_session=True,
+        )
+        worker_identity = ledger.process_identity(worker.pid)
+        assert worker_identity is not None
+        _record_running_attempt(root, env, dispatch_id, worker.pid)
+        process, status_path, _tail = _watcher(
+            root,
+            worker_pid=worker.pid,
+            worker_identity=worker_identity,
+            trace=trace,
+            dispatch_id=dispatch_id,
+            env=env,
+            agent="muse",
+            tail_content=_muse_tail(
+                dispatch_id,
+                "muse-spark-1.3-contributor",
+                marker="BLOCKED",
+            ),
+            max_idle_secs=30,
+        )
+        try:
+            assert _wait_for(
+                lambda: isinstance(_payload(status_path).get("attention_marker"), dict)
+                and _payload(status_path)["attention_marker"].get("kind") == "BLOCKED"
+            ), _payload(status_path)
+            process.send_signal(signal.SIGTERM)
+            out, err = process.communicate(timeout=5)
+            assert process.returncode == 128 + signal.SIGTERM, (process.returncode, out, err)
+            assert _payload(status_path)["state"] == "failed"
+            _assert_committed_muse_failure(
+                root, env, dispatch_id, "watcher_stopped"
+            )
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=2)
+            if worker.poll() is None:
+                os.killpg(worker.pid, signal.SIGTERM)
+                worker.wait(timeout=2)
+
+def test_muse_task_breadcrumb_error_cannot_replace_policy_failure() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        dispatch_id = "muse-breadcrumb-contributor"
+        trace = root / "state" / "dispatch-homes" / dispatch_id / "sessions" / "turn.jsonl"
+        trace.parent.mkdir(parents=True)
+        trace.write_text("{}\n", encoding="utf-8")
+        os.utime(trace, (time.time() - 2, time.time() - 2))
+        env = _isolated_env(root)
+        broken_store_root = root / "task-store-is-a-file"
+        broken_store_root.write_text("not a directory", encoding="utf-8")
+        env["GOALFLIGHT_TASK_STORE_DIR"] = str(broken_store_root)
+        worker_pid = _dead_pid()
+        _record_running_attempt(root, env, dispatch_id, worker_pid)
+        process, status_path, _tail = _watcher(
+            root,
+            worker_pid=worker_pid,
+            trace=trace,
+            dispatch_id=dispatch_id,
+            env=env,
+            agent="muse",
+            task_ids=["t-482"],
+            tail_content=_muse_tail(
+                dispatch_id, "muse-spark-1.3-contributor"
+            ),
+        )
+        out, err = process.communicate(timeout=5)
+        assert process.returncode == 1, (process.returncode, out, err)
+        payload = _payload(status_path)
+        assert payload["state"] == "failed", (payload, out, err)
+        _assert_committed_muse_failure(
+            root, env, dispatch_id, "blocked_task_breadcrumb"
+        )
+
+
+def test_muse_ledger_dead_reconcile_commits_policy_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = tmp_path
+    env = _isolated_env(root)
+    dispatch_id = "muse-ledger-dead-reconcile"
+    worker_pid = _dead_pid()
+    _record_running_attempt(root, env, dispatch_id, worker_pid)
+    tail = root / "ledger-dead-reconcile.tail"
+    tail.write_text(
+        _muse_tail(dispatch_id, "muse-spark-1.3-contributor"), encoding="utf-8"
+    )
+    record = {
+        "dispatch_id": dispatch_id,
+        "agent": "muse",
+        "state": "running",
+        "project_root": str(root),
+        "transport": "dispatch",
+        "hostname": socket.gethostname(),
+        "stdout_path": str(tail),
+        "worker_pid": worker_pid,
+        "worker_identity": {"pid": worker_pid, "start_token": "test-dead-worker"},
+        "updated_at": ledger.utc_now(),
+    }
+    with _parent_isolation(env):
+        ledger.write_record(record)
+    monkeypatch.setattr(ledger, "eligible_proven_exited_record", lambda *_a, **_k: True)
+    monkeypatch.setattr(ledger, "_reread_same_worker_instance", lambda current: current)
+
+    with _parent_isolation(env):
+        result = ledger.reconcile_terminal_outbox(
+            root, stale_s=0, messages_dir=root / "messages"
+        )
+
+    assert result["committed"] == 1, result
+    _assert_committed_muse_failure(root, env, dispatch_id, "worker_dead")
+
+
+def test_muse_expired_launch_sidecar_commits_policy_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = tmp_path
+    env = _isolated_env(root)
+    dispatch_id = "muse-expired-sidecar"
+    with _parent_isolation(env):
+        authority = journal.Journal.create(root)
+        prepared = authority.prepare_attempt(
+            dispatch_id,
+            start_deadline_at="2000-01-01T00:00:00+00:00",
+        )
+    assert prepared.committed and prepared.value is not None, prepared
+    tail = root / "expired-sidecar.tail"
+    tail.write_text(
+        _muse_tail(dispatch_id, "muse-spark-1.3-contributor"), encoding="utf-8"
+    )
+    status_path = root / "expired-sidecar.status.json"
+    status_path.write_text(
+        json.dumps(
+            {
+                "dispatch_id": dispatch_id,
+                "agent": "muse",
+                "state": "complete",
+                "terminal_marker": {"kind": "COMPLETE", "dispatch_id": dispatch_id},
+                "worker_alive": False,
+                "tail_path": str(tail),
+            }
+        ),
+        encoding="utf-8",
+    )
+    record = {
+        "dispatch_id": dispatch_id,
+        "agent": "muse",
+        "state": "starting",
+        "project_root": str(root),
+        "transport": "dispatch",
+        "hostname": socket.gethostname(),
+        "stdout_path": str(tail),
+        "status_path": str(status_path),
+        "attempt_id": prepared.value.attempt_id,
+        "launch_token": prepared.value.launch_token,
+        "launch_epoch": prepared.value.launch_epoch,
+    }
+    with _parent_isolation(env):
+        ledger.write_record(record)
+    monkeypatch.setattr(
+        ledger,
+        "worker_identity_liveness",
+        lambda _record: ("dead", "expired launch has no worker"),
+    )
+
+    with _parent_isolation(env):
+        result = ledger.reconcile_terminal_outbox(
+            root, stale_s=0, messages_dir=root / "messages"
+        )
+
+    assert result["committed"] == 1, result
+    _assert_committed_muse_failure(root, env, dispatch_id, "complete")
+
+
+@pytest.mark.parametrize("broken", ["truncated", "corrupt"])
+def test_muse_unreadable_compressed_policy_tail_defers_terminal(
+    tmp_path: Path, broken: str
+) -> None:
+    root = tmp_path
+    env = _isolated_env(root)
+    dispatch_id = f"muse-{broken}-gzip"
+    worker_pid = _dead_pid()
+    _record_running_attempt(root, env, dispatch_id, worker_pid)
+    compressed = gzip.compress(
+        _muse_tail(dispatch_id, "muse-ember-1.0").encode("utf-8")
+    )
+    if broken == "truncated":
+        contents = compressed[:-5]
+    else:
+        contents = compressed[:10] + b"\xff" * (len(compressed) - 18) + compressed[-8:]
+    tail = root / f"{broken}.tail.gz"
+    tail.write_bytes(contents)
+    with _parent_isolation(env):
+        result = ledger.commit_terminal_authority(
+            {
+                "dispatch_id": dispatch_id,
+                "agent": "muse",
+                "project_root": str(root),
+                "stdout_path": str(tail),
+            },
+            state="complete",
+            reason="marker:COMPLETE:reconciliation",
+            worker_still_alive=False,
+        )
+    assert result.committed is False, result
+    assert result.disposition is journal.WriteDisposition.RETRYABLE, result
+    assert "muse_policy_evidence_unknown:" in result.reason
+    row = _journal_row(root, env, dispatch_id)
+    assert row["lifecycle_state"] == journal.ATTEMPT_RUNNING, row
+    assert row["terminal_state"] is None, row
+
+
+def test_muse_dispatcher_recovery_commits_policy_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = tmp_path
+    env = _isolated_env(root)
+    dispatch_id = "muse-dispatcher-recovery"
+    _record_running_attempt(root, env, dispatch_id, _dead_pid())
+    tail = root / "dispatcher-recovery.tail"
+    tail.write_text(
+        _muse_tail(dispatch_id, "muse-spark-1.3-contributor"), encoding="utf-8"
+    )
+    entry = {
+        "dispatch_id": dispatch_id,
+        "agent": "muse",
+        "project_root": str(root),
+        "queue_launch_token": "launch-token",
+        "queue_worker_pid": _dead_pid(),
+        "request": {
+            "agent": "muse",
+            "cwd": str(root),
+            "tail": str(tail),
+            "status_json": str(root / "status.json"),
+        },
+    }
+    txn = SimpleNamespace(
+        ledger_locked=True,
+        task_store_locked=False,
+        entry=entry,
+    )
+    monkeypatch.setattr(dispatch, "_is_task_linked", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        dispatch, "_reconcile_transaction_still_valid", lambda *_a, **_k: True
+    )
+    monkeypatch.setattr(
+        dispatch, "_entry_completion_authority", lambda *_a, **_k: None
+    )
+
+    with _parent_isolation(env):
+        result = dispatch.commit_reconciled_terminal(
+            txn,
+            entry,
+            {"state": "complete", "reason": "marker:COMPLETE:final_reconciliation"},
+        )
+
+    assert result.committed is True, result
+    _assert_committed_muse_failure(root, env, dispatch_id, "complete")
+
+
+def test_muse_status_recovery_commits_contributor_failure(tmp_path, monkeypatch) -> None:
+    root = Path(tmp_path)
+    env = _isolated_env(root)
+    dispatch_id = "muse-status-recovery"
+    _record_running_attempt(root, env, dispatch_id, _dead_pid())
+    tail = root / "muse-status.tail"
+    tail.write_text(
+        _muse_tail(dispatch_id, "muse-spark-1.3-contributor"), encoding="utf-8"
+    )
+    prompt = root / "prompt.md"
+    prompt.write_text("Do the requested work.\n", encoding="utf-8")
+    monkeypatch.setattr(status, "_tail_mtime_plausible", lambda _tail, _record: (True, 100.0))
+    monkeypatch.setattr(
+        status,
+        "_output_tail_reconcile_gate",
+        lambda _record, *, tail_mtime: (True, "worker_not_live:dead"),
+    )
+    record = {
+        "agent": "muse",
+        "dispatch_id": dispatch_id,
+        "project_root": str(root),
+        "classification": "worker_dead",
+        "state": "worker_dead",
+        "terminal_state": "worker_dead",
+        "reason": "worker_dead_no_terminal_marker",
+        "stdout_path": str(tail),
+        "prompt_path": str(prompt),
+    }
+
+    with _parent_isolation(env):
+        recovered = status._reconcile_output_tail_record(record)
+
+    assert recovered["state"] == "failed", recovered
+    assert recovered["terminal_state"] == "error", recovered
+    assert recovered["reason"].startswith("muse_policy_violation:"), recovered
+    row = _journal_row(root, env, dispatch_id)
+    assert row["lifecycle_state"] == journal.ATTEMPT_TERMINAL, row
+    assert row["terminal_state"] == "error", row
+    assert "muse_policy_violation:" in row["terminal_outcome_json"], row
+    _assert_committed_muse_failure(root, env, dispatch_id, "complete")
+
+    ember_id = "muse-status-ember"
+    ember_root = root / "ember-project"
+    ember_root.mkdir()
+    ember_env = _isolated_env(ember_root)
+    _record_running_attempt(ember_root, ember_env, ember_id, _dead_pid())
+    ember_tail = ember_root / "muse-ember-status.tail"
+    ember_tail.write_text(
+        _muse_tail(ember_id, "muse-ember-1.0"), encoding="utf-8"
+    )
+    ember_record = {
+        **record,
+        "dispatch_id": ember_id,
+        "project_root": str(ember_root),
+        "stdout_path": str(ember_tail),
+    }
+    with _parent_isolation(ember_env):
+        completed = status._reconcile_output_tail_record(ember_record)
+    assert completed["state"] == completed["terminal_state"] == "complete", completed
+    ember_row = _journal_row(ember_root, ember_env, ember_id)
+    assert ember_row["lifecycle_state"] == journal.ATTEMPT_TERMINAL, ember_row
+    assert ember_row["terminal_state"] == "complete", ember_row
+
+
+def test_muse_signal_cleanup_commits_contributor_failure() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        env = _isolated_env(root)
+        dispatch_id = "muse-signal-cleanup"
+        trace = root / "state" / "dispatch-homes" / dispatch_id / "sessions" / "turn.jsonl"
+        trace.parent.mkdir(parents=True)
+        trace.write_text("{}\n", encoding="utf-8")
+        stale = time.time() - 2
+        os.utime(trace, (stale, stale))
+        worker = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            cwd=root,
+            env=env,
+            start_new_session=True,
+        )
+        worker_identity = ledger.process_identity(worker.pid)
+        assert worker_identity is not None
+        _record_running_attempt(root, env, dispatch_id, worker.pid)
+        process, status_path, _tail = _watcher(
+            root,
+            worker_pid=worker.pid,
+            worker_identity=worker_identity,
+            trace=trace,
+            dispatch_id=dispatch_id,
+            env=env,
+            agent="muse",
+            tail_content=_muse_tail(
+                dispatch_id, "muse-spark-1.3-contributor", completed=False
+            ),
+            max_idle_secs=30,
+        )
+        try:
+            assert _wait_for(
+                lambda: status_path.exists()
+                and _payload(status_path).get("state") == "running"
+            ), _payload(status_path)
+            process.send_signal(signal.SIGTERM)
+            out, err = process.communicate(timeout=5)
+            payload = _payload(status_path)
+            assert payload["state"] == "failed", (payload, out, err)
+            assert payload["reason"].startswith("muse_policy_violation:"), payload
+            row = _journal_row(root, env, dispatch_id)
+            assert row["lifecycle_state"] == journal.ATTEMPT_TERMINAL, row
+            assert row["terminal_state"] == "error", row
+            assert "muse_policy_violation:" in row["terminal_outcome_json"], row
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=2)
+            if worker.poll() is None:
+                os.killpg(worker.pid, signal.SIGTERM)
+                worker.wait(timeout=2)
 
 
 @contextlib.contextmanager
@@ -755,11 +1354,16 @@ def test_live_growing_trace_survives_caps_and_dead_controller_branch() -> None:
             [sys.executable, "-c", "import time; time.sleep(10)"],
             start_new_session=True,
         )
+        env = _isolated_env(root)
+        dispatch_id = "trace-watch"
+        _record_running_attempt(root, env, dispatch_id, worker.pid)
         process, status_path, tail = _watcher(
             root,
             worker_pid=worker.pid,
             trace=trace,
             controller_pid=_dead_pid(),
+            dispatch_id=dispatch_id,
+            env=env,
             long_running_secs=0.01,
             review_secs=0.2,
         )

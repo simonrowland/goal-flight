@@ -15,9 +15,9 @@ Both went wrong at once on 2026-09-06. codex-seatd had been refusing every
 300s tick for 31.7h ("codex-version-drift-refusing expected=0.144.5" against an
 installed codex-cli 0.153.3), freezing the snapshot on its 2026-09-04 probe:
 `worst_used` 100.0 and a 2026-09-07 cooldown on all four seats. A probe taken
-that same minute measured cf9f50 at 1% used and 25ca6b at 47%. Every codex seat
+that same minute measured 000002 at 1% used and 000001 at 47%. Every codex seat
 read blocked and `_first_unblocked_account("codex")` returned None. The grok
-side had the same shape from the other reader: the live probe read rpp usable
+side had the same shape from the other reader: the live probe read sample-seat usable
 at 38% while the ledger scan still returned True from that morning's 402s.
 
 Note the daemon's refusal was CORRECT -- it would not touch seats under a
@@ -49,7 +49,7 @@ import goalflight_ledger as L  # noqa: E402
 import grok_seats  # noqa: E402
 
 
-SEAT = "cf9f50"
+SEAT = "000002"
 FUTURE_RESET = "2099-01-01T00:00:00+00:00"
 
 
@@ -307,15 +307,15 @@ def _seed_blocking_grok_record(seat: str) -> None:
 
 
 def _probe_document(*, age_s: float, **record: object) -> dict:
-    return {"updated_at": time.time() - age_s, "seats": {"rpp": dict(record)}}
+    return {"updated_at": time.time() - age_s, "seats": {"sample-seat": dict(record)}}
 
 
 def test_a_fresh_usable_probe_clears_the_ledger_inference(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _seed_blocking_grok_record("rpp")
-    assert D._seat_probe_says_usable("rpp", "grok") is None, "no probe yet"
-    assert D._account_quota_blocked("rpp", engine="grok") is True, (
+    _seed_blocking_grok_record("sample-seat")
+    assert D._seat_probe_says_usable("sample-seat", "grok") is None, "no probe yet"
+    assert D._account_quota_blocked("sample-seat", engine="grok") is True, (
         "precondition: the ledger record must block, or this proves nothing"
     )
     monkeypatch.setattr(
@@ -325,8 +325,8 @@ def test_a_fresh_usable_probe_clears_the_ledger_inference(
             age_s=30.0, auth_state="valid", probe_state="usable", used_percent=38.0
         ),
     )
-    assert D._seat_probe_says_usable("rpp", "grok") is True
-    assert D._account_quota_blocked("rpp", engine="grok") is False
+    assert D._seat_probe_says_usable("sample-seat", "grok") is True
+    assert D._account_quota_blocked("sample-seat", engine="grok") is False
 
 
 @pytest.mark.parametrize(
@@ -342,12 +342,12 @@ def test_only_a_definite_fresh_usable_probe_overrides(
     monkeypatch: pytest.MonkeyPatch, label: str, age_s: float, record: dict
 ) -> None:
     """Anything short of a measured `usable` leaves the conservative path alone."""
-    _seed_blocking_grok_record("rpp")
+    _seed_blocking_grok_record("sample-seat")
     monkeypatch.setattr(
         grok_seats, "load_states", lambda: _probe_document(age_s=age_s, **record)
     )
-    assert D._seat_probe_says_usable("rpp", "grok") is not True, label
-    assert D._account_quota_blocked("rpp", engine="grok") is True, label
+    assert D._seat_probe_says_usable("sample-seat", "grok") is not True, label
+    assert D._account_quota_blocked("sample-seat", engine="grok") is True, label
 
 
 def test_an_unreadable_probe_is_unknown_not_usable(
@@ -357,7 +357,7 @@ def test_an_unreadable_probe_is_unknown_not_usable(
         raise OSError("permission denied")
 
     monkeypatch.setattr(grok_seats, "load_states", _boom)
-    assert D._seat_probe_says_usable("rpp", "grok") is None
+    assert D._seat_probe_says_usable("sample-seat", "grok") is None
 
 
 def test_an_engine_with_no_probe_at_all_stays_unknown() -> None:

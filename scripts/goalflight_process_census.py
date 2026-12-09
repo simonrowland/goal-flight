@@ -89,6 +89,8 @@ def _positive_pid(value: object) -> int | None:
 def _read_mapping(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         return None, f"{path}: {type(exc).__name__}"
     if not isinstance(payload, dict):
@@ -111,7 +113,10 @@ def _local_state_dirs() -> tuple[list[Path], list[str]]:
     except OSError as exc:
         errors.append(f"{fleet_path}: {type(exc).__name__}")
     else:
-        fleet, error = _read_mapping(fleet_path)
+        try:
+            fleet, error = _read_mapping(fleet_path)
+        except FileNotFoundError:
+            fleet, error = {"nodes": {}}, None
         nodes = fleet.get("nodes") if fleet else None
         if error:
             errors.append(error)
@@ -179,7 +184,10 @@ def _read_fleet_statuses(directory: Path) -> tuple[list[dict[str, Any]], list[st
         except OSError as exc:
             errors.append(f"{status_path}: {type(exc).__name__}")
             continue
-        payload, error = _read_mapping(status_path)
+        try:
+            payload, error = _read_mapping(status_path)
+        except FileNotFoundError:
+            continue
         if error:
             errors.append(error)
         else:
@@ -229,7 +237,10 @@ def worker_pid_sources(
         for record_path in records:
             if record_path.suffix != ".json":
                 continue
-            payload, error = _read_mapping(record_path)
+            try:
+                payload, error = _read_mapping(record_path)
+            except FileNotFoundError:
+                continue
             if error:
                 errors.append(error)
             elif pid := _positive_pid(payload.get("worker_pid")):

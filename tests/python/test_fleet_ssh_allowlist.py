@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import base64
 import json
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -19,6 +21,10 @@ BASE_SHA = "0000000000000000000000000000000201234567"
 def assert_true(name: str, condition: bool) -> None:
     if not condition:
         raise AssertionError(name)
+
+
+def remote_command_argv(ssh_command: list[str]) -> list[str]:
+    return shlex.split(ssh_command[-1])
 
 
 def test_allowed_command_classes_build() -> None:
@@ -81,12 +87,91 @@ def test_build_ssh_uses_separator() -> None:
     cmd = ssh.build_ssh_command(host, remote, command_class="probe_echo")
     assert_true("ssh prefix", cmd[0] == "ssh")
     assert_true("double dash", "--" in cmd)
-    zsh_idx = cmd.index("/bin/zsh")
-    assert_true("zsh wrapper", cmd[zsh_idx + 1] == "-c")
-    assert_true("remote echo in script", "goal-flight-probe-ok" in cmd[zsh_idx + 2])
-    assert_true("homebrew path in script", "/opt/homebrew/bin" in cmd[zsh_idx + 2])
-    assert_true("local bin path in script", "$HOME/.local/bin" in cmd[zsh_idx + 2])
-    assert_true("home bootstrap", "HOME=${HOME:-" in cmd[zsh_idx + 2])
+    remote_argv = remote_command_argv(cmd)
+    assert_true(
+        "remote argv boundaries survive SSH",
+        remote_argv == ssh.wrap_remote_argv(remote),
+    )
+    assert_true("zsh wrapper", remote_argv[:2] == ["/bin/zsh", "-c"])
+    assert_true("remote echo in script", "goal-flight-probe-ok" in remote_argv[2])
+    assert_true("homebrew path in script", "/opt/homebrew/bin" in remote_argv[2])
+    assert_true("local bin path in script", "$HOME/.local/bin" in remote_argv[2])
+    assert_true("home bootstrap", "HOME=${HOME:-" in remote_argv[2])
+
+
+def test_fleet_commands_preflight_node_version() -> None:
+    host = ssh.SshHostSpec(alias="studio", hostname="studio.local")
+    remote = ssh.build_remote_command("doctor", repo_root="/srv/goal-flight")
+    cmd = ssh.build_ssh_command(
+        host, remote, command_class="doctor", repo_root="/srv/goal-flight"
+    )
+    script = remote_command_argv(cmd)[2]
+    assert_true("reads node VERSION with stage timeout", "read -r -t 8 node_version" in script)
+    assert_true("preflight timeout is clear", "node unreachable: VERSION preflight timed out after 8s" in script)
+    assert_true("compares controller VERSION", ssh.LOCAL_GOALFLIGHT_VERSION in script)
+    assert_true("refuses old or mismatched node", "node code too old or wire-incompatible" in script)
+    assert_true(
+        "prints update command",
+        "git -C /srv/goal-flight pull --ff-only" in script,
+    )
+    assert_true("checks before command", script.index("node_version=") < script.index("exec "))
+    assert_true("finite connect timeout", "ConnectTimeout=8" in cmd)
+
+
+def test_long_command_after_preflight_has_no_eight_second_session_timeout() -> None:
+    host = ssh.SshHostSpec(alias="studio", hostname="studio.local")
+    remote = ssh.build_remote_command("git_fetch", repo_root="/srv/goal-flight")
+    cmd = ssh.build_ssh_command(
+        host, remote, command_class="git_fetch", repo_root="/srv/goal-flight"
+    )
+    original_run = ssh.subprocess.run
+    captured: dict[str, object] = {}
+
+    def complete_long_command(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured.update(kwargs)
+        if kwargs.get("timeout") is not None:
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+        return subprocess.CompletedProcess(argv, 0, "fetch completed", "")
+
+    ssh.subprocess.run = complete_long_command  # type: ignore[assignment]
+    try:
+        result = ssh.run_ssh(cmd)
+    finally:
+        ssh.subprocess.run = original_run
+
+    assert_true("command completes beyond preflight stage", result.get("ok") is True)
+    assert_true("no overall 8-second timeout", captured.get("timeout") is None)
+    assert_true("long session has no eight-second keepalive cutoff", "ServerAliveInterval=8" not in cmd)
+    script = remote_command_argv(cmd)[2]
+    assert_true("preflight stage remains independently bounded", "read -r -t 8 node_version" in script)
+
+
+def test_hung_version_preflight_refuses_as_node_unreachable() -> None:
+    host = ssh.SshHostSpec(alias="studio", hostname="studio.local")
+    remote = ssh.build_remote_command("doctor", repo_root="/srv/goal-flight")
+    cmd = ssh.build_ssh_command(
+        host, remote, command_class="doctor", repo_root="/srv/goal-flight"
+    )
+
+    def hung_preflight(_argv: list[str]) -> tuple[int, str, str]:
+        return 124, "", "node unreachable: VERSION preflight timed out after 8s"
+
+    result = ssh.run_ssh(cmd, runner=hung_preflight)
+    script = remote_command_argv(cmd)[2]
+    assert_true("preflight has eight-second timeout", "read -r -t 8 node_version" in script)
+    assert_true("preflight refuses", result.get("ok") is False)
+    assert_true("timeout names unreachable node", "node unreachable" in str(result.get("stderr")))
+    assert_true("timeout is classified", result.get("timed_out") is True)
+
+
+def test_fleet_command_requires_version_preflight_root() -> None:
+    host = ssh.SshHostSpec(alias="studio", hostname="studio.local")
+    remote = ssh.build_remote_command("doctor", repo_root="/srv/goal-flight")
+    try:
+        ssh.build_ssh_command(host, remote, command_class="doctor")
+        assert_true("missing repo root rejected", False)
+    except ssh.SshAllowlistError as exc:
+        assert_true("preflight root error", "repo_root is required" in str(exc))
 
 
 def test_node_ssh_lock_path_and_context() -> None:
@@ -536,6 +621,10 @@ def main() -> None:
         test_unknown_class_blocked,
         test_non_allowlisted_launch_shape_blocked,
         test_build_ssh_uses_separator,
+        test_fleet_commands_preflight_node_version,
+        test_long_command_after_preflight_has_no_eight_second_session_timeout,
+        test_hung_version_preflight_refuses_as_node_unreachable,
+        test_fleet_command_requires_version_preflight_root,
         test_node_ssh_lock_path_and_context,
         test_parse_ssh_config,
         test_parse_ssh_config_loopback_without_stanza,

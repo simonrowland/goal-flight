@@ -30,7 +30,7 @@ before it arms; a watchdog tick does not.
 Claude Code `ListAgents` / `SendMessage` is allowed between Claude Code
 sessions. It does not need a controller lease. Limits:
 
-- it does not reach grokbot controllers (battery-control, regolith-empirical);
+- it does not reach grokbot controllers (battery-control, sample-project-empirical);
   use the goal-flight bus for those;
 - it addresses sessions by current title, which drifts, not by controller label;
 - it leaves no goal-flight bus record (no dispatch id, journal row, cursor, or

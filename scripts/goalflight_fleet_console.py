@@ -2393,6 +2393,10 @@ def _queue_summary(
             if not entry.is_file():
                 continue
             row = json.loads(entry.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            # Queue entries are atomically replaced/removed; a name that
+            # vanished after iterdir is absent from this snapshot.
+            continue
         except (OSError, ValueError) as exc:
             unreadable = True
             if errors is not None:

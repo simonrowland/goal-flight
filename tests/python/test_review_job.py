@@ -30,6 +30,7 @@ import goalflight_review_job
 import goalflight_rate_pressure
 import goalflight_capacity
 import goalflight_journal
+import goalflight_task
 
 
 def isolate_state_env(env: dict[str, str], state_dir: Path) -> dict[str, str]:
@@ -587,7 +588,12 @@ def test_review_job_capacity_wait_deadline_blocks() -> None:
         finally:
             release_capacity(state_dir, lease_id)
         status = json.loads((tmp / "out" / "deadline-capacity.status.json").read_text())
-        assert_true("deadline review blocks", proc.returncode == 2 and status["state"] == "blocked_capacity")
+        assert_true(
+            "deadline review blocks",
+            proc.returncode == 2
+            and status["state"] == "terminal_pending"
+            and status["terminal_pending_state"] == "blocked_capacity",
+        )
         assert_true("deadline review enriches post-wait reason", status["reason"]["decision"] == "wait" and status["reason"]["attempts"] >= 2)
         assert_true("deadline review records waited_s", status["reason"]["waited_s"] >= 0.0)
 
@@ -615,7 +621,12 @@ def test_review_job_capacity_wait_zero_single_shot() -> None:
         finally:
             release_capacity(state_dir, lease_id)
         status = json.loads((tmp / "out" / "zero-capacity.status.json").read_text())
-        assert_true("zero wait review blocks immediately", proc.returncode == 2 and status["state"] == "blocked_capacity")
+        assert_true(
+            "zero wait review blocks immediately",
+            proc.returncode == 2
+            and status["state"] == "terminal_pending"
+            and status["terminal_pending_state"] == "blocked_capacity",
+        )
         assert_true("zero wait preserves single-shot reason payload", "attempts" not in status["reason"] and "waited_s" not in status["reason"])
 
 
@@ -655,7 +666,11 @@ def test_review_job_capacity_wait_sigterm_terminalizes() -> None:
             release_capacity(state_dir, lease_id)
         status = json.loads((tmp / "out" / "sigterm-capacity.status.json").read_text())
         assert_true(f"sigterm review exited 143: stdout={stdout} stderr={stderr}", proc.returncode == 143)
-        assert_true("sigterm review terminalized capacity block", status["state"] == "blocked_capacity")
+        assert_true(
+            "sigterm review terminalized capacity block",
+            status["state"] == "terminal_pending"
+            and status["terminal_pending_state"] == "blocked_capacity",
+        )
         assert_true("sigterm reason is interrupted", status["reason"]["reason"] == "wait_interrupted")
         assert_true("sigterm reason records attempts", status["reason"]["attempts"] == 1)
         assert_true("sigterm reason records prompt wait", status["reason"]["waited_s"] < 6.0)
@@ -1014,12 +1029,14 @@ def test_complete_review_does_not_copy_stderr_to_error_fields() -> None:
 
 
 @skipif(os.name == "nt", reason="native Windows review-job dispatch is refused in Phase 1")
-def test_missing_prompt_after_capacity_commits_terminal_outbox() -> None:
+def test_missing_prompt_after_capacity_records_discoverable_outcome() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         state_dir = tmp / "state"
         repo = tmp / "sandbox"
         repo.mkdir()
+        canonical_repo = goalflight_task.resolve_project_root_for_read(str(repo))
+        assert_true("review repo root resolves", canonical_repo is not None)
         out_dir = tmp / "out"
         out_dir.mkdir()
         missing_prompt = tmp / "missing.prompt.md"
@@ -1051,7 +1068,11 @@ def test_missing_prompt_after_capacity_commits_terminal_outbox() -> None:
         status = json.loads(
             (out_dir / "missing-prompt-outbox.status.json").read_text(encoding="utf-8")
         )
-        assert_true("missing prompt remains failed", status["state"] == "failed")
+        assert_true(
+            "missing prompt remains failed",
+            status["state"] == "terminal_pending"
+            and status["terminal_pending_state"] == "failed",
+        )
         journals = list((tmp / "journal").rglob("state-journal.sqlite3"))
         assert_true("one review journal", len(journals) == 1)
         with sqlite3.connect(journals[0]) as connection:
@@ -1063,11 +1084,23 @@ def test_missing_prompt_after_capacity_commits_terminal_outbox() -> None:
                 (status["dispatch_id"],),
             ).fetchall()
         assert_true(
-            "review prelaunch failure has one terminal outbox row",
-            len(rows) == 1
-            and rows[0][0] == "TERMINAL"
-            and rows[0][1] == "blocked"
-            and bool(rows[0][2]),
+            "unowned review prelaunch failure does not mint an attempt",
+            rows == [],
+        )
+        with sqlite3.connect(journals[0]) as connection:
+            attention = connection.execute(
+                """SELECT payload_json FROM system_attention_items
+                   WHERE project_root = ? AND item_type = ?""",
+                (str(canonical_repo), "terminal_owner_unavailable"),
+            ).fetchall()
+        attention_payloads = [json.loads(str(row[0])) for row in attention]
+        assert_true(
+            "review prelaunch failure is discoverable",
+            len(attention_payloads) == 1
+            and attention_payloads[0].get("dispatch_id") == status["dispatch_id"]
+            and attention_payloads[0].get("state") == "failed"
+            and attention_payloads[0].get("terminal_state") == "error"
+            and attention_payloads[0].get("source") == "review_job",
         )
 
 
@@ -1106,6 +1139,76 @@ def test_early_terminal_routes_to_active_controller_owner() -> None:
             assert [str(row["recipient_label"]) for row in recipients] == ["controller-a"]
 
 
+def test_early_terminal_without_active_owner_is_discoverable() -> None:
+    with tempfile.TemporaryDirectory(prefix="review-owner-gap-") as raw:
+        tmp = Path(raw)
+        project = tmp / "project"
+        project.mkdir()
+        env = capacity_test_env(tmp / "state")
+        with patch.dict(os.environ, env, clear=False):
+            authority = goalflight_journal.open_or_create_journal(project)
+            owners = {}
+            for label in ("controller-a", "controller-b"):
+                claim = authority.claim_or_renew_lease(
+                    label, principal={"principal_id": label}
+                )
+                assert claim.committed and claim.value is not None
+                owners[label] = claim.value
+            retired = authority.release_lease(
+                "controller-a",
+                nonce=owners["controller-a"].nonce,
+                reason="test_takeover",
+            )
+            assert retired.committed
+            os.environ["GOALFLIGHT_CONTROLLER_LABEL"] = "controller-a"
+            os.environ["GOALFLIGHT_CONTROLLER_LEASE_NONCE"] = owners[
+                "controller-a"
+            ].nonce
+
+            dispatch_id = "review-early-terminal-owner-gap"
+            payload = {
+                "dispatch_id": dispatch_id,
+                "state": "blocked_windows_dispatch",
+                "error": "launcher unavailable",
+                "controller_label": "controller-a",
+            }
+            goalflight_review_job._commit_early_terminal(
+                payload, project_root=str(project)
+            )
+
+            assert payload["state"] == "terminal_pending"
+            assert payload["terminal_pending_state"] == "blocked_windows_dispatch"
+            assert authority.read_all(
+                "SELECT dispatch_id FROM dispatch_attempts WHERE dispatch_id = ?",
+                (dispatch_id,),
+            ) == []
+            assert authority.read_all(
+                "SELECT event_uuid FROM delivery_events WHERE stream_id = ?",
+                (dispatch_id,),
+            ) == []
+            attention = [
+                item
+                for item in authority.attention_items()
+                if item["item_type"] == "terminal_owner_unavailable"
+                and json.loads(str(item["payload_json"])).get("dispatch_id")
+                == dispatch_id
+            ]
+            assert len(attention) == 1
+            attention_payload = json.loads(str(attention[0]["payload_json"]))
+            assert attention_payload["terminal_state"] == "blocked"
+            assert attention_payload["source"] == "review_job"
+            assert "attention item" in payload["terminal_commit_error"]
+            attention_deliveries = authority.read_all(
+                """SELECT recipient_label FROM delivery_events
+                   WHERE stream_id = 'attention' AND event_uuid = ?
+                     AND withdrawn_at IS NULL""",
+                (str(attention_payload["item_id"]),),
+            )
+            assert [str(row["recipient_label"]) for row in attention_deliveries] == [
+                "controller-a"
+            ]
+
+
 def main() -> None:
     tests = [
         test_review_finalizer_only_surrenders_finished_worker,
@@ -1127,8 +1230,9 @@ def main() -> None:
         test_failed_stderr_excerpt_reaches_pressure_scanner,
         test_failed_stdout_rate_limit_is_classified_and_recorded,
         test_complete_review_does_not_copy_stderr_to_error_fields,
-        test_missing_prompt_after_capacity_commits_terminal_outbox,
+        test_missing_prompt_after_capacity_records_discoverable_outcome,
         test_early_terminal_routes_to_active_controller_owner,
+        test_early_terminal_without_active_owner_is_discoverable,
     ]
     for test in tests:
         test()

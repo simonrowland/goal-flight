@@ -413,7 +413,7 @@ def test_ci_audit_surfaces_repeated_codex_exec_wall_without_secrets(
     for _ in range(4):
         lines.extend([
             "exec",
-            '/bin/zsh -lc "TOKEN=private python3 --api-token SECRET_VALUE -m pytest tests/python/test_remote_ci.py --password hidden" in /Users/simonrowland/Repos/battery-to...',
+            '/bin/zsh -lc "TOKEN=private python3 --api-token SECRET_VALUE -m pytest tests/python/test_remote_ci.py --password hidden" in /Users/example-user/Repos/sample-project...',
             "hook: PostToolUse",
             "hook: PostToolUse Completed",
             "hook: PostToolUse Completed",
@@ -421,12 +421,12 @@ def test_ci_audit_surfaces_repeated_codex_exec_wall_without_secrets(
         ])
     lines.extend([
         "exec",
-        '/bin/zsh -lc "python3 -m compileall scripts" in /Users/simonrowland/Repos/battery-to...',
+        '/bin/zsh -lc "python3 -m compileall scripts" in /Users/example-user/Repos/sample-project...',
         "hook: PostToolUse",
         "hook: PostToolUse Completed",
         " exited -9 in 1250ms:",
         "exec",
-        '/bin/zsh -lc "python3 tools/unpaired-call.py" in /Users/simonrowland/Repos/battery-to...',
+        '/bin/zsh -lc "python3 tools/unpaired-call.py" in /Users/example-user/Repos/sample-project...',
     ])
     for command in (
         "curl --auth AUTH_VALUE",
