@@ -1222,11 +1222,11 @@ def test_config_repo_id_fits_node_namespace(tmp_path: Path, length: int, valid: 
 def test_wrapper_does_not_stamp_skill_project_for_another_git_repo(
     tmp_path: Path, monkeypatch, capsys,
 ) -> None:
-    caller = tmp_path / "project-a"
+    caller = tmp_path / "sample-pm"
     _init_repo(caller)
     (caller / ".goal-flight").mkdir()
     (caller / ".goal-flight" / "remote-ci.json").write_text(
-        '{"repo": "project-a"}\n', encoding="utf-8",
+        '{"repo": "sample-pm"}\n', encoding="utf-8",
     )
     (caller / "README").write_text("fixture\n", encoding="utf-8")
     _git(caller, "add", ".goal-flight/remote-ci.json", "README")
@@ -1298,7 +1298,7 @@ def test_wrapper_config_defaults_to_skill_repository_only(
 def test_wrapper_explicit_config_sources_are_preserved(
     tmp_path: Path, monkeypatch, via_environment: bool,
 ) -> None:
-    caller = tmp_path / "project-a"
+    caller = tmp_path / "sample-pm"
     _init_repo(caller)
     (caller / "README").write_text("fixture\n", encoding="utf-8")
     _git(caller, "add", "README")
@@ -1310,7 +1310,7 @@ def test_wrapper_explicit_config_sources_are_preserved(
     monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(tmp_path / "state"))
 
     raw = _raw_config(tmp_path / "explicit-config")
-    raw["repo"] = "project-a"
+    raw["repo"] = "sample-pm"
     config_path = tmp_path / "explicit-config" / "remote-ci.json"
     config_path.parent.mkdir()
     config_path.write_text(json.dumps(raw), encoding="utf-8")
@@ -1336,11 +1336,11 @@ def test_wrapper_explicit_config_sources_are_preserved(
 def test_wrapper_refuses_config_whose_repo_differs_from_caller(
     tmp_path: Path, monkeypatch, capsys,
 ) -> None:
-    caller = tmp_path / "project-a"
+    caller = tmp_path / "sample-pm"
     _init_repo(caller)
     (caller / ".goal-flight").mkdir()
     (caller / ".goal-flight" / "remote-ci.json").write_text(
-        '{"repo": "project-a"}\n', encoding="utf-8",
+        '{"repo": "sample-pm"}\n', encoding="utf-8",
     )
     (caller / "README").write_text("fixture\n", encoding="utf-8")
     _git(caller, "add", ".goal-flight/remote-ci.json", "README")
@@ -1366,7 +1366,7 @@ def test_wrapper_refuses_config_whose_repo_differs_from_caller(
     output = capsys.readouterr()
     assert result == 2
     assert output.out == ""
-    assert "config repo 'goal-flight' does not match caller repository 'project-a'" in output.err
+    assert "config repo 'goal-flight' does not match caller repository 'sample-pm'" in output.err
     assert "--config <path>" in output.err
     assert "GOALFLIGHT_REMOTE_CI_CONFIG" in output.err
 
@@ -1472,6 +1472,225 @@ def test_whole_suite_command_bypasses_selector_while_normal_pytest_requires_one(
         }, config)
 
 
+def test_configured_command_override_replaces_caller_command_and_exports_revisions(
+    tmp_path: Path,
+) -> None:
+    raw = _raw_config(tmp_path)
+    configured_command = ["./scripts/train-project", "--ci", "{sha}"]
+    raw["runner"]["command_overrides"] = {
+        "train": {
+            "command": configured_command,
+            "wall_timeout_seconds": 90,
+            "exclusive_per_box": True,
+        },
+    }
+    config = DaemonConfig.from_mapping(raw, path=tmp_path / "config.json")
+    override = config.runner.command_overrides["train"]
+    assert override.command == tuple(configured_command)
+
+    runner = RemoteRunner(config, executor=lambda *_args, **_kwargs: None)
+    run_sha = "a" * 40
+    candidate_sha = "b" * 40
+    base_sha = "c" * 40
+    default_branch_sha = "d" * 40
+    spec = ArmSpec(
+        arm="candidate", sha=run_sha, tip_sha=base_sha,
+        candidate_sha=candidate_sha, test_files=("tests/caller.py",),
+        selection=("tests/from-selection.py",), request_id="configured-command",
+        box="box-a", overlay=False,
+        command=(sys.executable, "-m", "pytest", "tests/from-command.py"),
+        command_id="train", head_sha=candidate_sha, default_branch_sha=default_branch_sha,
+        snapshot_sha=run_sha, base_sha=base_sha,
+    )
+    command_spec = runner._resident_command_spec(spec, runner.nodes["box-a"])
+    assert command_spec["argv"] == [*configured_command[:2], run_sha]
+    assert command_spec["wall_timeout"] == 90
+    assert command_spec["env"]["GOALFLIGHT_RUN_SHA"] == run_sha
+    assert command_spec["env"]["GOALFLIGHT_CANDIDATE_SHA"] == candidate_sha
+    assert command_spec["env"]["GOALFLIGHT_BASE_SHA"] == base_sha
+    assert command_spec["env"]["GOALFLIGHT_DEFAULT_BRANCH_SHA"] == default_branch_sha
+
+    request = {
+        "schema": ci.REQUEST_SCHEMA,
+        "request_id": "configured-command-request",
+        "project_id": config.repo,
+        "kind": "gate",
+        "command_id": "train",
+        "command": configured_command,
+        "repo_root": str(tmp_path / "repo"),
+        "cwd_relative": "",
+        "caller_env": {},
+        "receipt_metadata": {},
+    }
+    accepted = validate_request(request, config)
+    assert accepted["command"] == configured_command
+    with pytest.raises(ci.ProfileIneligible, match="never_route") as blocked:
+        validate_request(request, replace(config, never_route=("tests/private/",)))
+    assert blocked.value.fallback_reason == "never-route"
+    with pytest.raises(ci.RemoteCIError, match="caller test selection fields"):
+        validate_request({**request, "test_files": ["tests/caller.py"]}, config)
+
+    with pytest.raises(ci.RemoteCIError, match="without caller selectors"):
+        validate_request({**request, "command": [*configured_command, "tests/a.py"]}, config)
+    with pytest.raises(ci.RemoteCIError, match="caller test selection fields"):
+        validate_request({
+            **request, "command": None, "tip_sha": base_sha, "candidate_sha": candidate_sha,
+            "test_files": ["tests/a.py"], "selection": ["tests/a.py"],
+        }, config)
+
+
+@pytest.mark.parametrize("command", [
+    ["pytest"], ["py.test"], ["/bin/python3.12", "-m", "pytest", "-q"],
+    ["/tools/run-pytest-ci", "tests/a.py"],
+])
+def test_fixed_command_rejects_pytest_at_config_load(tmp_path, command):
+    raw = _raw_config(tmp_path)
+    raw["runner"]["command_overrides"] = {"train": {"command": command}}
+    with pytest.raises(ci.ConfigError, match="cannot run pytest"):
+        DaemonConfig.from_mapping(raw, path=tmp_path / "config.json")
+
+
+def test_fixed_command_pair_checkpoints_submit_revision_and_runs_fresh(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    override = ci.CommandOverride({}, (), command=("train",))
+    config.runner.command_overrides["train"] = override
+    repo = tmp_path / "repo"
+    resolved = []
+
+    def resolve(root):
+        resolved.append(root)
+        return "d" * 40
+
+    monkeypatch.setattr(ci, "_default_branch_sha", resolve)
+    source = tmp_path / "pair.json"
+    source.write_text(json.dumps({
+        "schema": ci.REQUEST_SCHEMA, "request_id": "fixed-pair", "project_id": config.repo,
+        "kind": "gate", "command_id": "train", "command": ["train"],
+        "base_sha": "a" * 40, "fresh_base": False, "repo_root": str(repo),
+        "head_sha": "b" * 40, "snapshot_sha": "b" * 40, "dirty": False,
+    }), encoding="utf-8")
+    queued = submit_request(source, config)
+    assert resolved == [repo.resolve()]
+    submitted = json.loads(queued.read_text())
+    assert submitted["fresh_base"] is True
+    assert submitted["_default_branch_sha"] == "d" * 40
+    ci._save_resident_arm(queued, "base", {"phase": "accepted"})
+
+    def recover(request, runner):
+        arms = ci.build_pair_specs({**request, "box": "box-a"}, runner.config)
+        for arm in arms:
+            revisions = ci._command_revision_environment(arm, override)
+            assert revisions["GOALFLIGHT_DEFAULT_BRANCH_SHA"] == "d" * 40
+        return {"schema": ci.RESULT_SCHEMA, "status": "GREEN"}
+
+    monkeypatch.setattr(ci, "run_matched_pair", recover)
+    result = GateDaemon(config)._process_request(queued)
+    assert result["status"] == "GREEN", result
+    assert resolved == [repo.resolve()]
+
+
+def test_fixed_command_rejects_cli_selectors(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "commit", "--allow-empty", "-m", "main")
+    main = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "branch", "-M", "main")
+    _git(repo, "checkout", "-b", "topic")
+    _git(repo, "commit", "--allow-empty", "-m", "topic")
+    assert ci._default_branch_sha(repo) == main
+    config = _config(tmp_path)
+    config.runner.command_overrides["train"] = ci.CommandOverride({}, (), command=("train",))
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(ci, "_resolve_wrapper_config", lambda *_args: (config.path, None))
+    monkeypatch.setattr(ci, "_load_local_config", lambda _path: config)
+    assert ci.wrapper_main(["--cmd-id", "train", "--", "train", "tests/a.py"]) == 2
+    assert "without caller selectors" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("field, value", [
+    ("env_set", {"GOALFLIGHT_REMOTE_CI_EXIT_ONLY": "0"}),
+    ("env_unset", ["GOALFLIGHT_REMOTE_CI_EXIT_ONLY"]),
+    ("env_set", {"GOALFLIGHT_REMOTE_CI_CUSTOM": "1"}),
+    ("env_unset", ["GOALFLIGHT_REMOTE_CI_CWD_RELATIVE"]),
+])
+def test_fixed_command_reserves_remote_ci_environment(tmp_path, field, value):
+    raw = _raw_config(tmp_path)
+    raw["runner"]["command_overrides"] = {"train": {"command": ["train"], field: value}}
+    with pytest.raises(ci.ConfigError, match="cannot override GOALFLIGHT_REMOTE_CI_"):
+        DaemonConfig.from_mapping(raw, path=tmp_path / "config.json")
+
+
+@pytest.mark.parametrize("code", [0, 7])
+def test_fixed_command_profile_exit_verdict_from_checkout_root(node_env, tmp_path, code):
+    config, executor, _, _ = node_env
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "nested").mkdir()
+    (repo / "nested/train.py").write_text("raise SystemExit(42)")
+    (repo / "train.py").write_text(
+        "import os, sys; assert 'PYTEST_ADDOPTS' not in os.environ; "
+        "assert os.environ['GOALFLIGHT_DEFAULT_BRANCH_SHA'] == 'd' * 40; "
+        f"sys.exit({code})",
+    )
+    _git(repo, "add", "train.py", "nested/train.py")
+    _git(repo, "commit", "-m", "two train scripts")
+    sha = _git(repo, "rev-parse", "HEAD")
+    command = (sys.executable, "./train.py")
+    raw = _raw_config(tmp_path)
+    raw["runner"]["command_overrides"] = {
+        "train": {
+            "command": list(command),
+            "env_set": {"GOALFLIGHT_REMOTE_CI_CWD_RELATIVE": "nested"},
+        },
+    }
+    with pytest.raises(ci.ConfigError, match="cannot override GOALFLIGHT_REMOTE_CI_CWD_RELATIVE"):
+        DaemonConfig.from_mapping(raw, path=tmp_path / "config.json")
+
+    override = ci.CommandOverride({}, (), command=command)
+    # The workload wrapper measures its own hostname outside the scripted node.
+    executor.hostname = socket.gethostname()
+    config = replace(
+        config, profile_enabled=True,
+        boxes={"box-a": replace(config.boxes["box-a"], expected_hostname=executor.hostname)},
+        environment={"interpreter": sys.executable, "version_probe": [sys.executable, "-V"]},
+        runner=replace(config.runner, command_overrides={"train": override}),
+    )
+    runner = RemoteRunner(config, executor=executor)
+    request = validate_request({
+        "schema": ci.REQUEST_SCHEMA, "request_id": "fixed-root", "project_id": config.repo,
+        "kind": "gate", "command_id": "train", "command": list(command),
+        "repo_root": str(repo), "cwd_relative": "nested", "base_sha": sha,
+        "head_sha": sha, "snapshot_sha": sha, "dirty": False,
+    }, config)
+    _, candidate = build_pair_specs({
+        **request, "box": "box-a", "_default_branch_sha": "d" * 40,
+        "snapshot_root": str(repo), "snapshot_ref": "HEAD",
+        "bundle_path": str(tmp_path / "train.bundle"),
+    }, config)
+    outcome = runner.run_arm(candidate)
+    assert outcome.receipt is not None, outcome.error
+    assert outcome.returncode == code
+    assert not ci._receipt_has_test_nodes(outcome.receipt)
+    verdict = ci.matched_pair_verdict(outcome, outcome)
+    assert verdict["status"] == ("GREEN" if code == 0 else "RED")
+    assert ci._remote_returncode(verdict, exit_only=True) == code
+    assert ci._remote_returncode(verdict) != 0
+
+
+def test_command_override_config_rejects_string_and_unknown_keys(tmp_path: Path) -> None:
+    raw = _raw_config(tmp_path)
+    raw["runner"]["command_overrides"] = {"train": {"command": "./scripts/train"}}
+    with pytest.raises(ci.ConfigError, match="runner.command_overrides.train.command must be a list of strings"):
+        DaemonConfig.from_mapping(raw, path=tmp_path / "string-command.json")
+
+    raw = _raw_config(tmp_path)
+    raw["runner"]["command_overrides"] = {
+        "train": {"command": ["./scripts/train"], "unknown": True},
+    }
+    with pytest.raises(ci.ConfigError, match="runner.command_overrides.train has unknown keys"):
+        DaemonConfig.from_mapping(raw, path=tmp_path / "unknown-command-key.json")
+
+
 def test_whole_suite_result_artifacts_are_fetched_and_published_locally(
     tmp_path: Path,
 ) -> None:
@@ -1544,8 +1763,18 @@ def test_whole_suite_result_artifacts_are_fetched_and_published_locally(
     assert (first_run.parent / "partial-6" / "candidate" / "pytest-results.xml").read_bytes() == bodies["junitxml"]
 
 
+@pytest.mark.parametrize(("host_env", "host_flags", "expected_boxes", "denied", "scenario"), [
+    ({}, [], ["box-a", "box-b"], None, "green"),
+    ({"GOALFLIGHT_REMOTE_HOSTS": "box-b"}, [], ["box-b"], None, "green"),
+    ({"GOALFLIGHT_REMOTE_HOSTS": "box-b"}, [], ["box-b"], None, "final-capacity"),
+    ({"GOALFLIGHT_REMOTE_HOSTS": "box-b"}, [], ["box-b"], None, "placement-deadline"),
+    ({"GOALFLIGHT_REMOTE_HOSTS": "box-b"}, [], ["box-b"], None, "drain-deadline"),
+    ({"GOALFLIGHT_DENY_HOSTS": "box-a"}, [], ["box-b"], ["box-a"], "green"),
+    ({"GOALFLIGHT_REMOTE_HOSTS": "box-a", "GOALFLIGHT_DENY_HOSTS": "box-b"},
+     ["--remote-hosts", "box-a, box-b", "--deny-hosts", "box-a"], ["box-b"], ["box-a"], "green"),
+])
 def test_pair_wrapper_submission_survives_daemon_revalidation(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path, monkeypatch, capsys, host_env, host_flags, expected_boxes, denied, scenario,
 ) -> None:
     repo = tmp_path / "caller"
     _init_repo(repo)
@@ -1562,15 +1791,25 @@ def test_pair_wrapper_submission_survives_daemon_revalidation(
     config_raw["paths"]["queue_dir"] = str(spool / "requests")
     config_raw["paths"]["result_dir"] = str(spool / "results")
     config_raw["boxes"]["box-a"]["managed_run_directory"] = str(tmp_path / "fake-node")
+    config_raw["boxes"]["box-b"] = {
+        **config_raw["boxes"]["box-a"],
+        "host": "worker-b.example.invalid",
+        "expected_hostname": "measured-b",
+        "managed_run_directory": str(tmp_path / "fake-node-b"),
+    }
     config_path = tmp_path / "remote-ci.json"
     config_path.write_text(json.dumps(config_raw), encoding="utf-8")
     config = _load_fake_node_config(config_path)
     monkeypatch.chdir(repo)
     monkeypatch.setenv("GOALFLIGHT_REMOTE_CI_SPOOL_DIR", str(spool))
+    for name in ("GOALFLIGHT_REMOTE_HOSTS", "GOALFLIGHT_DENY_HOSTS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in host_env.items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setattr(ci, "_resolve_wrapper_config", lambda *_args: (config_path, None))
     monkeypatch.setattr(ci, "_load_local_config", lambda _path: config)
     monkeypatch.setattr(ci, "daemon_is_running", lambda _config: True)
-    monkeypatch.setattr(ci, "_remote_returncode", lambda _result: 0)
+    monkeypatch.setattr(ci, "_remote_returncode", lambda _result, **_kwargs: 0)
     drain_flag = ci._drain_flag_path(config)
     drain_flag.write_text(json.dumps({
         "set_by_pid": 1, "start_token": "live", "nonce": "live",
@@ -1581,7 +1820,16 @@ def test_pair_wrapper_submission_survives_daemon_revalidation(
         assert not list(current_config.queue_dir.glob(".request.*.tmp"))
         drain_flag.unlink()
 
-    monkeypatch.setattr(ci, "_wait_for_client_drain", assert_wait_precedes_request_temp)
+    if scenario != "drain-deadline":
+        monkeypatch.setattr(ci, "_wait_for_client_drain", assert_wait_precedes_request_temp)
+    if scenario in {"placement-deadline", "drain-deadline"}:
+        now = [100.0]
+        monkeypatch.setattr(ci, "time", SimpleNamespace(
+            monotonic=lambda: now[0],
+            sleep=lambda delay: now.__setitem__(0, now[0] + delay),
+            time=time.time,
+        ))
+        monkeypatch.setattr(ci, "_command_queue_wait_seconds", lambda *_args: 0.5)
 
     submit = ci.submit_request
 
@@ -1592,19 +1840,49 @@ def test_pair_wrapper_submission_survives_daemon_revalidation(
         request = json.loads(queued_request.read_text(encoding="utf-8"))
         result_path = current_config.result_dir / f"{request['request_id']}.json"
         receipt = json.loads((FIXTURES / "receipt-pass.json").read_text(encoding="utf-8"))
-        result_path.write_text(json.dumps({
+        result = {
             "request_id": request["request_id"], "status": "GREEN",
             "base": {"status": "green", "returncode": 0, "receipt": receipt},
             "candidate": {"status": "green", "returncode": 0, "receipt": receipt},
-        }), encoding="utf-8")
+        }
+        if scenario == "final-capacity":
+            result = {
+                "request_id": request["request_id"], "status": "ERROR",
+                "returncode": 75, "fallback_reason": "pair-not-placed",
+                "error": "timed out waiting for Studio capacity; box-b: saturated",
+            }
+        elif scenario == "placement-deadline":
+            result = {
+                "request_id": request["request_id"], "attempt_id": request["attempt_id"],
+                "status": "SUBMITTED", "remote_ticket_accepted": True,
+                "base": {"lease": {"state": "running", "box": "box-b"}},
+            }
+
+            def publish_candidate_placement(_delay):
+                now[0] += 0.5
+                result_path.write_text(json.dumps({
+                    "request_id": request["request_id"], "attempt_id": request["attempt_id"],
+                    "status": "SUBMITTED", "box_id": "box-b",
+                    "remote_ticket_accepted": False, "error": "studios saturated",
+                }), encoding="utf-8")
+
+            monkeypatch.setattr(ci.time, "sleep", publish_candidate_placement)
+        result_path.write_text(json.dumps(result), encoding="utf-8")
         return queued_request
 
     monkeypatch.setattr(ci, "submit_request", submit_and_finish)
 
     assert ci.wrapper_main([
-        "--pair", "--base", base_sha, "--cmd-id", "full-gate", "--",
+        "--pair", "--base", base_sha, "--fresh-base", "--cmd-id", "full-gate", *host_flags, "--",
         sys.executable, "-m", "pytest", "tests/test_one.py", "-q",
-    ]) == 0
+    ]) == (0 if scenario == "green" else 75)
+    output = capsys.readouterr().err
+    if scenario == "placement-deadline":
+        assert "remote-admission-deadline: box-b: studios saturated" in output
+    if scenario == "drain-deadline":
+        assert "box-b: drain wait expired before request publication" in output
+        assert not list(config.queue_dir.glob("*.json"))
+        return
 
     queued = next(config.queue_dir.glob("*.json"))
     daemon = GateDaemon(config)
@@ -1620,7 +1898,10 @@ def test_pair_wrapper_submission_survives_daemon_revalidation(
 
     assert result["status"] == "GREEN"
     assert received["base_sha"] == base_sha
+    assert received["fresh_base"] is True
     assert received["test_files"] == ["tests/test_one.py"]
+    assert received["box_set"] == expected_boxes
+    assert received.get("deny_hosts") == denied
 
 
 def test_command_request_still_rejects_caller_test_selection(tmp_path: Path) -> None:
@@ -1999,6 +2280,184 @@ def test_receipt_parser_uses_measured_hostname_and_rejects_alias_only() -> None:
     with pytest.raises(ReceiptError, match="answering hostname"):
         parse_receipt({"status": "pass", "passed": 1})
     assert receipt_from_output("noise\n" + json.dumps(receipt.to_dict())).hostname == receipt.hostname
+
+
+def _output_secret_receipt() -> dict[str, object]:
+    return {
+        "schema": ci.RECEIPT_SCHEMA,
+        "hostname": "studio.example.invalid",
+        "status": "pass",
+        "token": "fixture-token-value",
+        "lease_token": "fixture-lease-value",
+        "run_token": "fixture-run-value",
+        "owner_start_token": "fixture-start-value",
+        "secret": "fixture-secret-value",
+        "credential": "fixture-credential-value",
+        "token_pool_size": 3,
+    }
+
+
+def _assert_output_redacts_fixture_secrets(output: str) -> None:
+    for value in (
+        "fixture-token-value", "fixture-lease-value", "fixture-run-value",
+        "fixture-start-value", "fixture-secret-value", "fixture-credential-value",
+    ):
+        assert value not in output
+
+
+def test_remote_result_printing_redacts_receipt_lease_and_stream_records(capsys) -> None:
+    receipt = _output_secret_receipt()
+    node_id = "tests/test_example.py::test_parse[lease_token=missing]"
+    escaped = json.dumps({"record": json.dumps({"lease_token": receipt["lease_token"]})})
+    line = f"FAILED {node_id} test_x[lease_token=fixture-lease-value]\nlog: {escaped}"
+    encoded = base64.b64encode(line.encode()).decode("ascii")
+    tail = {"text": line, "bytes_base64": encoded}
+    result = {
+        "status": "GREEN",
+        "candidate": {
+            "status": "green",
+            "receipt": receipt,
+            "lease": {"lease_token": "fixture-lease-value", "state": "running"},
+        },
+        "streams": {
+            "stdout": {"tail": {"text": '{"run_token": "fixture-run-value"}'}},
+            "stderr": {"tail": tail, "sha256": hashlib.sha256(line.encode()).hexdigest()},
+        },
+    }
+
+    ci._print_remote_result(result)
+
+    captured = capsys.readouterr()
+    _assert_output_redacts_fixture_secrets(captured.out + captured.err)
+    assert '"token_pool_size": 3' in captured.out
+    stream = json.loads(captured.out.splitlines()[-1])["streams"]["stderr"]
+    printed = stream["tail"]
+    decoded = base64.b64decode(printed["bytes_base64"], validate=True).decode()
+    assert decoded == printed["text"] == captured.err.rstrip("\n")
+    assert decoded == line.replace("fixture-lease-value", "<redacted>")
+    assert stream["sha256"] == hashlib.sha256(decoded.encode()).hexdigest()
+    assert tail == {"text": line, "bytes_base64": encoded}
+    assert receipt["lease_token"] == "fixture-lease-value"
+
+
+def test_redacted_output_digest_matches_printed_bytes_for_invalid_utf8(capsys) -> None:
+    raw = b"output\xff"
+    stream = {
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "tail": {"text": raw.decode(errors="replace"), "bytes_base64": base64.b64encode(raw).decode()},
+    }
+    ci._print_remote_result({"streams": {"stdout": stream}})
+    printed = json.loads(capsys.readouterr().out.splitlines()[-1])["streams"]["stdout"]
+    data = base64.b64decode(printed["tail"]["bytes_base64"], validate=True)
+    assert printed["sha256"] == hashlib.sha256(data).hexdigest()
+    assert stream["sha256"] == hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_matched_pair_printing_redacts_receipt_and_diagnostic_secrets(
+    tmp_path: Path, capsys, json_output: bool,
+) -> None:
+    node_id = "tests/test_example.py::test_parse[lease_token=missing]"
+    secret_id = "test_x[lease_token=fixture-pair-value]"
+    base_receipt = _output_secret_receipt()
+    result = {
+        "status": "GREEN",
+        "base": {"status": "green", "returncode": 0, "receipt": base_receipt},
+        "candidate": {
+            "status": "green", "returncode": 0,
+            "receipt": _output_secret_receipt(),
+            "lease": {"lease_token": "fixture-pair-value", "token": "missing"},
+        },
+        "error": """reason='lease_token=fixture-lease-value' detail={"run_token": "fixture-run-value"}""",
+        "new_failure_node_ids": [node_id, secret_id],
+        "rechecks": {node_id: {"receipt": _output_secret_receipt()}, secret_id: {}},
+    }
+
+    summary = ci._emit_matched_pair_result(
+        result, tmp_path / "pair-result.json", json_output=json_output,
+    )
+
+    captured = capsys.readouterr()
+    _assert_output_redacts_fixture_secrets(captured.out + captured.err)
+    assert "fixture-pair-value" not in captured.out
+    assert node_id in captured.out
+    assert "test_x[lease_token=<redacted>]" in captured.out
+    if json_output:
+        printed = json.loads(captured.out)
+        assert printed["new_failure_node_ids"] == list(printed["rechecks"])
+    assert summary["base"]["receipt"]["lease_token"] == "fixture-lease-value"
+
+
+@pytest.mark.parametrize("command", ["list", "run-once", "cordon-status", "in-flight"])
+def test_cli_record_printing_redacts_secret_fields(
+    monkeypatch, capsys, command: str,
+) -> None:
+    record = {"lease": _output_secret_receipt(), "count": 1}
+    monkeypatch.setattr(ci, "load_config", lambda _path: object())
+    if command == "list":
+        monkeypatch.setattr(ci, "list_remote_leases", lambda _config: [record])
+        arguments = ["--config", "fixture.json", "list"]
+    elif command == "run-once":
+        class FakeDaemon:
+            def __init__(self, _config):
+                pass
+
+            def poll_once(self):
+                return record
+
+        monkeypatch.setattr(ci, "GateDaemon", FakeDaemon)
+        arguments = ["--config", "fixture.json", "run-once"]
+    elif command == "cordon-status":
+        monkeypatch.setattr(ci, "cordon_status", lambda _config, _box: [record])
+        arguments = ["--config", "fixture.json", "cordon-status"]
+    else:
+        monkeypatch.setattr(ci, "in_flight_report", lambda _config: record)
+        arguments = ["--config", "fixture.json", "in-flight", "--json"]
+
+    assert ci.main(arguments) == 0
+
+    _assert_output_redacts_fixture_secrets(capsys.readouterr().out)
+
+
+def test_remote_progress_diagnostics_redact_secret_assignments(
+    tmp_path: Path, monkeypatch, capsys,
+) -> None:
+    result_path = tmp_path / "request-result.json"
+    result_path.write_text(json.dumps({
+        "request_id": "request-fixture",
+        "candidate": {
+            "status": "running",
+            "lease": {
+                "box": "box-a",
+                "lease_token": "fixture-lease-value",
+                "state": "running lease_token=fixture-lease-value",
+            },
+        },
+    }), encoding="utf-8")
+    queue_dir = tmp_path / "queue"
+    queue_dir.mkdir()
+    request_path = queue_dir / "request-fixture.json"
+    request_path.write_text("{}\n", encoding="utf-8")
+    node = SimpleNamespace(call=lambda *args, **kwargs: {
+        "status": "unhealthy", "reason": "lease_token=fixture-lease-value",
+    })
+    runner = SimpleNamespace(nodes={"box-a": node})
+    monkeypatch.setattr(ci, "RemoteRunner", lambda _config: runner)
+    config = SimpleNamespace(queue_dir=queue_dir, boxes=runner.nodes)
+
+    ci._print_remote_run_progress(result_path, "request-fixture", ("candidate",), 1)
+    ci._print_queue_progress(
+        config, request_path, "request-fixture", 1, True,
+        {"candidate": {"lease": {
+            "box": "box-a", "lease_token": "fixture-lease-value",
+            "state": "running lease_token=fixture-lease-value",
+        }}},
+        time.monotonic() + 1,
+    )
+
+    stderr = capsys.readouterr().err
+    assert 'unhealthy,reason=lease_token=<redacted>' in stderr
+    _assert_output_redacts_fixture_secrets(stderr)
 
 
 def test_submit_request_is_validated_and_queue_file_is_atomic(tmp_path: Path) -> None:
@@ -5610,33 +6069,25 @@ def test_env_check_reports_each_box_through_real_snapshot_and_node_call(
 
         def __call__(self, argv, _env, _timeout, input_data=None, input_stream=None):
             shell = shlex.split(argv[2])
-            if input_stream is not None:
-                assert shell[-1] == "--stream-env-check"
-                body = bytearray()
-                while chunk := input_stream.read(64 * 1024):
-                    body.extend(chunk)
-                body = bytes(body)
-                magic = b"GFRCI-ENV-CHECK-STREAM/1\n"
-                assert body.startswith(magic)
-                header_size = int.from_bytes(body[len(magic):len(magic) + 8], "big")
-                start = len(magic) + 8
-                payload = json.loads(body[start:start + header_size])
+            assert input_stream is None
+            payload = json.loads(base64.b64decode(shell[3]))
+            if payload["operation"] == "rsync-discard":
+                return ci.CommandResult(0, json.dumps({
+                    "protocol_version": ci.NODE_PROTOCOL_VERSION, "result": {},
+                }))
+            if payload["operation"] == "env-check":
+                assert payload["rsync_source_id"] == "a" * 32
+                assert "candidate_bundle_stream" not in payload
                 self.env_check_requests.append(payload)
                 if payload["box"] == "box-b":
                     return ci.CommandResult(
                         1, "", "pytest collection failed: ImportError: broken plugin",
-                        input_bytes_sent=len(body),
                     )
-                return ci.CommandResult(
-                    0,
-                    json.dumps({
-                        "protocol_version": ci.NODE_PROTOCOL_VERSION,
-                        "result": {"status": "ok"},
-                    }),
-                    input_bytes_sent=len(body),
-                )
+                return ci.CommandResult(0, json.dumps({
+                    "protocol_version": ci.NODE_PROTOCOL_VERSION,
+                    "result": {"status": "ok"},
+                }))
 
-            payload = json.loads(base64.b64decode(shell[3]))
             assert payload["operation"] == "health"
             expected_hostname = (
                 "measured-b" if payload["box"] == "box-b" else "measured-node"
@@ -5658,6 +6109,11 @@ def test_env_check_reports_each_box_through_real_snapshot_and_node_call(
     class InjectedTransportRunner(real_runner):
         def __init__(self, config, *, executor=None):
             super().__init__(config, executor=transport)
+
+        def _try_rsync_source(self, node, spec):
+            assert spec.arm == "env-check"
+            assert spec.snapshot_root == root
+            return "a" * 32, {"source_transport": "rsync"}
 
     monkeypatch.setattr(ci, "RemoteRunner", InjectedTransportRunner)
     result = ci.main([
@@ -5925,7 +6381,7 @@ def test_remote_execution_does_not_require_local_box_environment_equivalents(tmp
         **raw["boxes"]["box-a"],
         "host": "second-ci-worker.example.invalid",
         "expected_hostname": "second-measured-node",
-        "env": {"EXAMPLE_DEP_ROOT": "/remote/pm2"},
+        "env": {"EXAMPLE_DEP_ROOT": "/remote/ex2"},
     }
     raw["local_env"] = {"PATH": None, "PYTHONPATH": "local-python"}
     path = tmp_path / "config.json"
@@ -5933,7 +6389,7 @@ def test_remote_execution_does_not_require_local_box_environment_equivalents(tmp
 
     assert _load_fake_node_config(path).fallback == "queue"
 
-    raw["local_env"]["EXAMPLE_DEP_ROOT"] = "/local/pm2"
+    raw["local_env"]["EXAMPLE_DEP_ROOT"] = "/local/ex2"
     path.write_text(json.dumps(raw), encoding="utf-8")
     config = _load_fake_node_config(path)
     assert config.local_env["PATH"] is None
@@ -6203,7 +6659,8 @@ def test_client_and_node_saturation_constants_match():
 
 @pytest.mark.usefixtures("no_leftover_remote_ci_job")
 @pytest.mark.usefixtures("requires_live_launchd")
-def test_run_persists_identity_before_start_and_receipt_is_measured(node_env):
+def test_run_persists_identity_before_start_and_receipt_is_measured(node_env, monkeypatch):
+    monkeypatch.setenv("GOALFLIGHT_REMOTE_CI_REMOTE_START_TOKEN", "fixture-start-value")
     config, executor, runner, node = node_env
     caller_env = {"TEST_WORKERS": "4"}
     receipt_metadata = {
@@ -6212,8 +6669,11 @@ def test_run_persists_identity_before_start_and_receipt_is_measured(node_env):
     }
     receipt = (FIXTURES / "receipt-pass.json").read_text().replace("ci-worker.example.invalid", "measured-node")
     config = replace(config, runner=replace(config.runner, command=(
-        sys.executable, "-c", "import os,json; r=json.loads(os.environ['GOALFLIGHT_REMOTE_CI_LEASE_RECORD_JSON']);"
-        "assert r['remote_run']['pid']; assert os.environ['TEST_WORKERS']=='4'; "
+        sys.executable, "-c", "import os; assert os.environ['GOALFLIGHT_REMOTE_CI_REMOTE_PID']; "
+        "assert 'GOALFLIGHT_REMOTE_CI_LEASE_RECORD_JSON' not in os.environ; "
+        "assert 'GOALFLIGHT_REMOTE_CI_LEASE_TOKEN' not in os.environ; "
+        "assert 'GOALFLIGHT_REMOTE_CI_REMOTE_START_TOKEN' not in os.environ; "
+        "assert os.environ['TEST_WORKERS']=='4'; "
         "assert 'GOALFLIGHT_DISPATCH_ID' not in os.environ; "
         "assert 'GOALFLIGHT_CONTROLLER_LABEL' not in os.environ; "
         "import base64;print(base64.b64decode(" + repr(base64.b64encode(receipt.encode()).decode()) + ").decode())")))
@@ -6238,6 +6698,9 @@ def test_run_persists_identity_before_start_and_receipt_is_measured(node_env):
     assert len(metadata["command_sha"]) == 64
     parsed_receipt = parse_receipt(metadata)
     assert parsed_receipt.to_dict()["dispatch_id"] == "dispatch-ci-1"
+    assert parsed_receipt.metadata["cwd_relative"] == ""
+    assert parsed_receipt.metadata["caller_env_sha256"] == ci._environment_sha256(caller_env)
+    assert parsed_receipt.metadata["box_env_sha256"] == ci._environment_sha256(config.boxes["box-a"].env)
     assert executor.calls.index("enqueue") < executor.calls.index("start")
     assert outcome.to_dict()["lease"]["lease_token"]
 
@@ -6521,7 +6984,7 @@ def test_box_choice_prefers_free_project_seats_over_lower_load(
     template = dict(raw["boxes"].pop("box-a"))
     raw["fallback"] = fallback
     box_inputs = (
-        ("example-gate", "example-measured", 1),
+        ("ci-gate", "ci-measured", 1),
         ("studio-one", "studio-one-measured", 2),
         ("studio-two", "studio-two-measured", 2),
     )
@@ -6538,7 +7001,7 @@ def test_box_choice_prefers_free_project_seats_over_lower_load(
     path.write_text(json.dumps(raw), encoding="utf-8")
     config = _load_fake_node_config(path)
     samples = {
-        "example-gate": {"hostname": "example-measured", "load1": 0.1,
+        "ci-gate": {"hostname": "ci-measured", "load1": 0.1,
                      "cpu_busy_fraction": 0.1},
         "studio-one": {"hostname": "studio-one-measured", "load1": 2.0,
                        "cpu_busy_fraction": 0.34},
@@ -6546,7 +7009,7 @@ def test_box_choice_prefers_free_project_seats_over_lower_load(
                        "cpu_busy_fraction": 0.66},
     }
     leases = {
-        "example-gate": [
+        "ci-gate": [
             {"repo": config.repo, "state": "running", "token_index": 0},
             *({"repo": config.repo, "state": "queued"} for _ in range(6)),
         ],
@@ -6973,13 +7436,13 @@ def test_admitted_work_finishes_with_cordon_marker(tmp_path, monkeypatch):
 
 def test_cordon_status_includes_work_from_multiple_projects(node_env):
     config, executor, _runner, node = node_env
-    other_project = replace(config, repo="pm2")
+    other_project = replace(config, repo="ex2")
     other_node = RemoteRunner(other_project, executor=executor).nodes["box-a"]
     managed = node.box.managed_run_directory
     rows = []
     for lease_id, repo, state in (
         ("goal-flight-run", "goal-flight", "running"),
-        ("pm2-run", "pm2", "draining"),
+        ("ex2-run", "ex2", "draining"),
     ):
         run = managed / "runs" / lease_id
         run.mkdir(parents=True)
@@ -7002,7 +7465,7 @@ def test_cordon_status_includes_work_from_multiple_projects(node_env):
     assert status["reason"] == "maintenance"
     assert status["empty"] is False
     assert status["in_flight_count"] == 2
-    assert {row["repo"] for row in status["in_flight"]} == {"goal-flight", "pm2"}
+    assert {row["repo"] for row in status["in_flight"]} == {"goal-flight", "ex2"}
 
 
 def test_cordon_marker_survives_restart_and_uncordon_restores_admission(node_env):
@@ -7044,7 +7507,7 @@ def test_cordon_cli_refuses_hostname_mismatch(node_env):
 
 def test_cordon_and_uncordon_do_not_wait_for_a_project_drain(node_env, monkeypatch):
     config, executor, _runner, _node = node_env
-    other_project = replace(config, repo="pm2")
+    other_project = replace(config, repo="ex2")
     monkeypatch.setattr(ci, "DRAIN_CLIENT_WAIT_TIMEOUT_SECONDS", 0.05)
 
     with ci._drain_file_lock(
@@ -7095,7 +7558,7 @@ def test_command_override_env_is_applied_on_node(node_env):
         "env": {
             **_source_bundle_env(held),
             "PYTHONPATH": "box-path",
-            "EXAMPLE_DEP_ROOT": "/box/pm2",
+            "EXAMPLE_DEP_ROOT": "/box/ex2",
             "EXAMPLE_DEP_EXTRACT_ROOT": "/box/extract",
             "GOALFLIGHT_REMOTE_CI_PROFILE_ENABLED": "0",
             "GOALFLIGHT_REMOTE_CI_COMMAND_OVERRIDE_ID": "example-command-isolated",
@@ -7318,6 +7781,538 @@ def test_matched_pair_pins_both_arms_to_one_box(tmp_path):
     assert result["status"] == "GREEN"
     assert runner.boxes == ["box-a", "box-a"]
     assert "box" not in json.loads(queued.read_text())
+
+
+def _pair_test_request(request_id):
+    return {
+        "request_id": request_id, "kind": "gate",
+        "tip_sha": "a" * 40, "candidate_sha": "b" * 40,
+        "test_files": ["tests/test_one.py"], "selection": ["tests/test_one.py"],
+        "_admission_deadline": time.monotonic() + 5,
+    }
+
+
+def _two_box_pair_config(tmp_path):
+    raw = _raw_config(tmp_path)
+    second = dict(raw["boxes"]["box-a"])
+    second.update(
+        host="worker-b.example.invalid", expected_hostname="measured-b",
+        managed_run_directory=str(tmp_path / "node-b"),
+    )
+    raw["boxes"]["box-b"] = second
+    path = tmp_path / "pair-placement-config.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    return replace(_load_fake_node_config(path), admission_mode="blocking")
+
+
+def test_resident_pair_does_not_split_after_base_placement_fails(tmp_path):
+    config = _two_box_pair_config(tmp_path)
+    receipt = parse_receipt(FIXTURES / "receipt-pass.json")
+
+    class Runner:
+        def __init__(self):
+            self.config = config
+            self.placements = []
+
+        def _run_resident_arm(self, arm, *, admission_deadline=None):
+            assert admission_deadline is not None
+            if arm.arm == "base":
+                self.placements.append(("base", arm.box))
+                if arm.box_set == ("box-a",):
+                    raise ci.NoHealthyBox("box-a placement failed; box-b is available")
+                self.placements.append(("base", "box-b"))
+                measured = replace(
+                    receipt, metadata={**receipt.metadata, "box_id": "box-b"},
+                )
+                return ArmOutcome("base", "green", 0, measured)
+            self.placements.append(("candidate", "box-a"))
+            measured = replace(
+                receipt, metadata={**receipt.metadata, "box_id": "box-a"},
+            )
+            return ArmOutcome("candidate", "green", 0, measured)
+
+    runner = Runner()
+    request = _pair_test_request("resident-pair-stays-together")
+    request["_resident"] = {"arms": {"candidate": {
+        "phase": "accepted", "box": "box-a", "remote_ticket_accepted": True,
+    }}}
+
+    result = ci.run_matched_pair(request, runner)
+
+    assert result["status"] == "ERROR"
+    assert ("base", "box-b") not in runner.placements
+    assert ("candidate", "box-a") not in runner.placements
+    assert "box-a" in result["error"] and "box-b" in result["error"]
+
+
+def test_resident_pair_rejects_checkpoint_outside_pair_box_set(tmp_path):
+    config = _two_box_pair_config(tmp_path)
+    config.queue_dir.mkdir(parents=True)
+    config.result_dir.mkdir(parents=True)
+
+    class Runner:
+        def __init__(self):
+            self.config = config
+            self.cancelled = []
+
+        def choose_box(self, **_kwargs):
+            pytest.fail("a mismatched resident checkpoint must not be re-placed")
+
+        def run_arm(self, *_args, **_kwargs):
+            pytest.fail("a mismatched resident checkpoint must not be resumed")
+
+        def _run_resident_arm(self, arm, *, admission_deadline=None):
+            assert admission_deadline is not None
+            assert ci._request_cancelled(config, arm.request_id, arm.caller_identity)
+            self.cancelled.append(arm.arm)
+            return ArmOutcome(
+                arm.arm, "cancelled", 130, None,
+                lease={"state": "released", "result": {"status": "cancelled"}},
+                cancelled=True, remote_ticket_accepted=True,
+            )
+
+    request = _pair_test_request("resident-pair-checkpoint-pin")
+    request["box_set"] = ["box-b"]
+    request.update(
+        command=["python3", "-m", "pytest", "tests/test_one.py"],
+        command_id="full-gate", repo_root=str(tmp_path),
+        _pair_base_record="c" * 32,
+    )
+    request["_resident"] = {"arms": {"candidate": {
+        "phase": "accepted", "box": "box-a", "remote_ticket_accepted": True,
+        "ticket": {"run_dir": "/managed/candidate", "lease_token": "token"},
+    }}}
+    spool_path = config.queue_dir / "resident-pair-checkpoint-pin.json"
+    spool_path.write_text(json.dumps(request), encoding="utf-8")
+    request["_spool_path"] = spool_path
+
+    runner = Runner()
+    result = ci.run_matched_pair(request, runner)
+
+    assert result["status"] == "ERROR"
+    assert "box-a" in result["error"] and "box-b" in result["error"]
+    assert runner.cancelled == ["candidate"]
+    assert result["candidate"]["lease"]["result"]["status"] == "cancelled"
+    assert (config.queue_dir / ".resident-pair-checkpoint-pin.cancel").is_file()
+
+
+def test_resident_pair_cancel_pending_continues_on_next_poll(tmp_path):
+    config = _two_box_pair_config(tmp_path)
+    config.queue_dir.mkdir(parents=True)
+    config.result_dir.mkdir(parents=True)
+
+    class Runner:
+        def __init__(self):
+            self.config = config
+            self.cancel_calls = []
+
+        def reap(self):
+            return []
+
+        def _run_resident_arm(self, arm, *, admission_deadline=None):
+            assert admission_deadline is not None
+            assert ci._request_cancelled(config, arm.request_id, arm.caller_identity)
+            self.cancel_calls.append(arm.arm)
+            return ArmOutcome(
+                arm.arm, "submitted", 0, None,
+                error="cancel is still pending", remote_ticket_accepted=True,
+            )
+
+    request = _pair_test_request("resident-pair-cancel-next-poll")
+    request.update(project_id=config.repo, box_set=["box-b"])
+    request["_resident"] = {"arms": {"candidate": {
+        "phase": "accepted", "box": "box-a", "remote_ticket_accepted": True,
+        "ticket": {"run_dir": "/managed/candidate", "lease_token": "token"},
+    }}}
+    request_path = config.queue_dir / f"{request['request_id']}.json"
+    request_path.write_text(json.dumps(request), encoding="utf-8")
+    runner = Runner()
+    daemon = GateDaemon(config, runner=runner)
+
+    def process_request(path):
+        current = json.loads(path.read_text(encoding="utf-8"))
+        current["_spool_path"] = path
+        current["_admission_deadline"] = time.monotonic() + 5
+        return ci.run_matched_pair(current, runner)
+
+    daemon._process_request = process_request
+
+    first = daemon.poll_once()
+    assert first["status"] == "SUBMITTED"
+    assert runner.cancel_calls == ["candidate"]
+    assert request_path.is_file()
+
+    second = daemon.poll_once()
+    assert second["status"] == "SUBMITTED"
+    assert runner.cancel_calls == ["candidate", "candidate"]
+    assert request_path.is_file()
+
+
+def test_recovered_pair_waits_when_selected_box_is_draining(tmp_path, monkeypatch):
+    config = _two_box_pair_config(tmp_path)
+    receipt = parse_receipt(FIXTURES / "receipt-pass.json")
+    clock = [0.0]
+    monkeypatch.setattr(ci, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    class Runner:
+        def __init__(self):
+            self.config = config
+            self.calls = []
+            self.sleeps = []
+
+        def _run_resident_arm(self, arm, *, admission_deadline=None):
+            assert admission_deadline is not None
+            self.calls.append((arm.arm, arm.box))
+            if arm.arm == "base" and self.calls.count(("base", "box-a")) == 1:
+                raise ci.NoCapacityAvailable("box-a unavailable while project drain is held")
+            measured = replace(
+                receipt, metadata={**receipt.metadata, "box_id": arm.box},
+            )
+            return ArmOutcome(arm.arm, "green", 0, measured)
+
+        def sleeper(self, delay):
+            self.sleeps.append(delay)
+            clock[0] += delay
+
+    runner = Runner()
+    request = _pair_test_request("resident-pair-drain-wait")
+    request["box"] = "box-a"
+    request["_admission_deadline"] = 5.0
+    request["_resident"] = {"arms": {"candidate": {
+        "phase": "accepted", "box": "box-a", "remote_ticket_accepted": True,
+    }}}
+
+    result = ci.run_matched_pair(request, runner)
+
+    assert result["status"] == "GREEN"
+    assert runner.calls == [
+        ("base", "box-a"), ("base", "box-a"), ("candidate", "box-a"),
+    ]
+    assert runner.sleeps
+
+
+@pytest.mark.parametrize("box_set", [None, ["box-b"]])
+def test_pair_candidate_waits_on_selected_box(tmp_path, box_set):
+    config = _two_box_pair_config(tmp_path)
+    receipt = parse_receipt(FIXTURES / "receipt-pass.json")
+
+    class Runner:
+        def __init__(self):
+            self.config = config
+            self.choices = []
+            self.calls = []
+            self.waited_on = None
+
+        def choose_box(self, requested=None, *, excluding=(), deadline=None, **kwargs):
+            assert deadline is not None
+            self.choices.append(kwargs)
+            return next(name for name in kwargs.get("box_set", config.boxes)
+                        if name not in excluding)
+
+        def run_arm(self, arm, *, admission_deadline=None):
+            assert admission_deadline is not None
+            self.calls.append((arm.arm, arm.box))
+            if arm.arm == "candidate":
+                assert arm.box_set == (arm.box,)
+                self.waited_on = arm.box
+                time.sleep(0.005)
+            measured = replace(receipt, metadata={**receipt.metadata, "box_id": arm.box})
+            return ArmOutcome(arm.arm, "green", 0, measured)
+
+    runner = Runner()
+    request = _pair_test_request("pair-waits-on-selected-box")
+    if box_set is not None:
+        request["box_set"] = box_set
+    result = ci.run_matched_pair(request, runner)
+
+    expected_box = box_set[0] if box_set is not None else "box-a"
+    assert result["status"] == "GREEN"
+    assert result["box_id"] == expected_box
+    assert runner.calls == [("base", expected_box), ("candidate", expected_box)]
+    assert runner.waited_on == expected_box
+    assert runner.choices == ([] if box_set is not None else [{}])
+
+
+@pytest.mark.parametrize("refusal", [
+    ci.NoHealthyBox("box-a is cordoned"),
+    ci.HealthProbeUnknown("box-a: connection refused"),
+    ArmOutcome("candidate", "capacity", 75, None, error="box-a: connection refused"),
+])
+def test_pair_box_loss_retries_both_arms_on_replacement(tmp_path, refusal):
+    config = _two_box_pair_config(tmp_path)
+    receipt = parse_receipt(FIXTURES / "receipt-pass.json")
+
+    class Runner:
+        def __init__(self):
+            self.config = config
+            self.calls = []
+
+        def choose_box(self, requested=None, *, excluding=(), deadline=None):
+            del requested, deadline
+            return next(name for name in ("box-a", "box-b") if name not in excluding)
+
+        def run_arm(self, arm, *, admission_deadline=None):
+            assert admission_deadline is not None
+            self.calls.append((arm.arm, arm.box))
+            if arm.arm == "candidate" and arm.box == "box-a":
+                if isinstance(refusal, Exception):
+                    raise refusal
+                return refusal
+            measured = replace(receipt, metadata={**receipt.metadata, "box_id": arm.box})
+            return ArmOutcome(arm.arm, "green", 0, measured)
+
+    runner = Runner()
+    result = ci.run_matched_pair(_pair_test_request("pair-box-loss"), runner)
+
+    assert result["status"] == "GREEN"
+    assert result["box_id"] == "box-b"
+    assert runner.calls == [
+        ("base", "box-a"), ("candidate", "box-a"),
+        ("base", "box-b"), ("candidate", "box-b"),
+    ]
+
+
+def test_pair_placement_timeout_returns_one_terminal_reason(tmp_path):
+    config = _two_box_pair_config(tmp_path)
+    receipt = parse_receipt(FIXTURES / "receipt-pass.json")
+
+    class Runner:
+        def __init__(self):
+            self.config = config
+            self.calls = []
+
+        def choose_box(self, requested=None, *, excluding=(), deadline=None):
+            return "box-a"
+
+        def run_arm(self, arm, *, admission_deadline=None):
+            assert admission_deadline is not None
+            self.calls.append((arm.arm, arm.box))
+            if arm.arm == "candidate":
+                return ArmOutcome(
+                    "candidate", "capacity", 75, None,
+                    error="saturated until queue wait expires",
+                    lease={"state": "released", "result": {
+                        "status": "capacity-refused", "reason": "saturated",
+                    }},
+                )
+            return ArmOutcome(arm.arm, "green", 0, receipt)
+
+    request = _pair_test_request("pair-placement-timeout")
+    request["_admission_deadline"] = time.monotonic() + 0.01
+    result = ci.run_matched_pair(request, Runner())
+
+    assert result["status"] == "ERROR"
+    assert result["fallback_reason"] == "pair-not-placed"
+    assert result["error"].startswith("pair not placed: no box could admit both arms within 30 s")
+    assert "base" not in result and "candidate" not in result
+
+
+def test_pair_summary_rejects_different_arm_hostnames(tmp_path):
+    base = parse_receipt(FIXTURES / "receipt-pass.json").to_dict()
+    candidate = {**base, "hostname": "other-studio", "box_id": "box-b"}
+    base.update(hostname="first-studio", box_id="box-a")
+    verdict = matched_pair_verdict(
+        ArmOutcome("base", "green", 0, parse_receipt(base)),
+        ArmOutcome("candidate", "green", 0, parse_receipt(candidate)),
+    )
+    summary = ci._matched_pair_summary({
+        **verdict,
+        "base": {"status": "green", "receipt": base},
+        "candidate": {"status": "green", "receipt": candidate},
+    }, tmp_path / "pair-result.json")
+
+    assert verdict["status"] == "INVALID_EVIDENCE"
+    assert summary["status"] == "INVALID_EVIDENCE"
+    assert summary["box_id"] is None
+    assert "first-studio" in summary["error"]
+    assert "other-studio" in summary["error"]
+    assert ci._remote_returncode({
+        "status": "GREEN",
+        "base": {"receipt": base}, "candidate": {"receipt": candidate},
+    }) == ci.REMOTE_UNAVAILABLE_EXIT
+
+
+def test_pair_summary_omits_test_counts_for_nonpytest_receipts(tmp_path, capsys):
+    receipt = {
+        "schema": ci.RECEIPT_SCHEMA,
+        "hostname": "studio-a",
+        "status": "pass",
+        "returncode": 0,
+        "box_id": "box-a",
+        "stdout_path": "/runs/stdout",
+        "stderr_path": "/runs/stderr",
+    }
+    summary = ci._matched_pair_summary({
+        "status": "GREEN",
+        "box_id": "box-a",
+        "base": {"status": "green", "returncode": 0, "receipt": receipt},
+        "candidate": {"status": "green", "returncode": 0, "receipt": receipt},
+    }, tmp_path / "pair-result.json")
+
+    assert "counts" not in summary["base"]
+    assert "counts" not in summary["candidate"]
+
+    ci._print_matched_pair_summary(summary)
+
+    output = capsys.readouterr().out
+    assert "pass=" not in output
+    assert "fail=" not in output
+    assert "skipped=" not in output
+
+
+@pytest.mark.parametrize(("scenario", "expected_arms"), [
+    ("reuse", ["candidate"]),
+    ("missing", ["base", "candidate"]),
+    ("cancelled", ["base", "candidate"]),
+    ("incomplete", ["base", "candidate"]),
+    ("other-selection", ["base", "candidate"]),
+    ("same-cwd", ["candidate"]),
+    ("other-cwd", ["base", "candidate"]),
+    ("other-caller-env", ["base", "candidate"]),
+    ("other-box-env", ["candidate", "base"]),
+    ("other-hostname", ["candidate", "base"]),
+    ("legacy-shallow-base", ["candidate", "base"]),
+    ("legacy-receipt", ["base", "candidate"]),
+    ("outside-scan-limit", ["base", "candidate"]),
+    ("other-requirements", ["candidate", "base"]),
+    ("fresh", ["base", "candidate"]),
+    ("candidate-only-failures", ["candidate", "base"]),
+])
+def test_matched_pair_recorded_base(tmp_path, monkeypatch, scenario, expected_arms):
+    config = _config(tmp_path)
+    box = config.boxes["box-a"]
+    config = replace(
+        config, fallback="queue",
+        boxes={**config.boxes, "box-b": replace(
+            box, name="box-b", expected_hostname="measured-b",
+            env={"PATH": "/different/bin"} if scenario == "other-box-env" else box.env,
+        )},
+    )
+    config.result_dir.mkdir(parents=True)
+    selection = ["tests/test_one.py", "tests/test_two.py"]
+    command = ["python3", "-m", "pytest", "-q", *selection]
+    base_sha = "a" * 40
+    requirements_sha = "1" * 64
+    failures = ["tests/test_one.py::test_regression", "tests/test_two.py::test_box_specific"]
+    failures_on_box_b = failures[1:]
+    existing_failures = ["tests/test_one.py::test_known"] if scenario == "candidate-only-failures" else []
+
+    def receipt(
+        box_id, node_ids, *, requirements=requirements_sha, total=3,
+        source_history_shallow=None,
+    ):
+        raw = {
+            "hostname": config.boxes[box_id].expected_hostname,
+            "status": "fail" if node_ids else "pass",
+            "returncode": int(bool(node_ids)),
+            "passed": total - len(node_ids), "failed": len(node_ids), "errors": 0,
+            "skipped": 0, "collection_import_errors": [],
+            "failing_node_ids": node_ids, "failure_summary_complete": bool(node_ids),
+            "box_id": box_id, "tip_sha": base_sha, "snapshot_sha": base_sha,
+            "box_env_sha256": ci._environment_sha256(config.boxes[box_id].env),
+            "command_id": "full-gate", "requirements_sha256": requirements,
+            **ci._execution_receipt_metadata(
+                command[:-1] if scenario == "other-selection" else command, (),
+                {"EXERCISE_FAIL": "1"} if scenario == "other-caller-env" else {},
+                cwd_relative="subdir" if scenario in {"same-cwd", "other-cwd"} else "",
+            ),
+        }
+        if source_history_shallow is not None:
+            raw["source_history_shallow"] = source_history_shallow
+        return parse_receipt(raw)
+
+    def outcome(arm, recorded_receipt):
+        code = recorded_receipt.returncode
+        return ArmOutcome(arm, "red" if code else "green", code, recorded_receipt)
+
+    recorded_box = (
+        "box-b"
+        if scenario in {
+            "reuse", "same-cwd", "candidate-only-failures", "legacy-shallow-base",
+        }
+        else "box-a"
+    )
+    prior = outcome("base", receipt(recorded_box, existing_failures)).to_dict()
+    if scenario == "cancelled":
+        prior["cancelled"] = True
+    if scenario == "incomplete":
+        prior["receipt"].pop("passed")
+    if scenario == "legacy-receipt":
+        prior["receipt"].pop("cwd_relative")
+        prior["receipt"].pop("caller_env_sha256")
+    if scenario != "missing":
+        (config.result_dir / "prior.json").write_text(json.dumps({
+            "schema": ci.RESULT_SCHEMA, "request_id": "prior", "project_id": config.repo,
+            "finished_at": "2026-12-09T07:00:00+00:00",
+            "status": "RED" if existing_failures else "GREEN", "base": prior,
+        }))
+    if scenario == "outside-scan-limit":
+        monkeypatch.setattr(ci, "PAIR_BASE_RESULT_SCAN_LIMIT", 1)
+        old_record = config.result_dir / "prior.json"
+        new_record = config.result_dir / "unrelated.json"
+        new_record.write_text("{}")
+        os.utime(old_record, (1, 1))
+        os.utime(new_record, (2, 2))
+        read_text = Path.read_text
+
+        def read_recent_only(path, *args, **kwargs):
+            assert path != old_record
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", read_recent_only)
+
+    calls = []
+
+    class Runner:
+        def choose_box(self, **_kwargs):
+            return "box-b"
+
+        def run_arm(self, spec, **_kwargs):
+            calls.append(spec)
+            node_ids = []
+            if scenario == "candidate-only-failures":
+                node_ids = (
+                    existing_failures + failures if spec.arm == "candidate" else failures_on_box_b
+                )
+            requirements = "2" * 64 if scenario == "other-requirements" else requirements_sha
+            total = len(failures) if spec.generated_node_id is not None else 3
+            history_shallow = False if scenario == "legacy-shallow-base" else None
+            return outcome(spec.arm, receipt(
+                spec.box, node_ids, requirements=requirements, total=total,
+                source_history_shallow=history_shallow,
+            ))
+
+    runner = Runner()
+    runner.config = config
+    result = ci.run_matched_pair({
+        "request_id": "pair", "project_id": config.repo, "base_sha": base_sha,
+        "tip_sha": base_sha, "candidate_sha": "b" * 40,
+        "repo_root": str(tmp_path), "command": command, "command_id": "full-gate",
+        "cwd_relative": "subdir" if scenario == "same-cwd" else "",
+        "selection": [], "test_files": selection, "fresh_base": scenario == "fresh",
+    }, runner)
+    assert [spec.arm for spec in calls] == expected_arms
+    if scenario in {"reuse", "same-cwd", "candidate-only-failures"}:
+        assert result["base"]["recorded_request_id"] == "prior"
+        assert result["measured_hostnames"] == {"base": "measured-b", "candidate": "measured-b"}
+    else:
+        assert "recorded_request_id" not in result["base"]
+    if scenario == "candidate-only-failures":
+        assert result["status"] == "RED"
+        assert calls[-1].box == calls[0].box == "box-b"
+        assert calls[-1].box_set == ("box-b",)
+        assert calls[-1].command == ("python3", "-m", "pytest", "-q", *failures)
+        assert result["new_failure_node_ids"] == failures[:1]
+        assert result["base_recheck"]["receipt"]["hostname"] == "measured-b"
+    elif scenario == "other-hostname":
+        assert result["status"] == "GREEN"
+        assert result["measured_hostnames"] == {"base": "measured-b", "candidate": "measured-b"}
+        assert result["base"]["receipt"]["box_id"] == "box-b"
+    elif scenario == "legacy-shallow-base":
+        assert result["status"] == "GREEN"
+        assert result["base"]["receipt"]["source_history_shallow"] is False
+    else:
+        assert result["status"] == "GREEN"
 
 
 def _pair_placement_fixture(tmp_path, monkeypatch, health_for, outcomes=None, on_enqueue=None):
@@ -7552,6 +8547,57 @@ def test_pair_replaces_uncommitted_box_refused_at_base_start(tmp_path, monkeypat
             ]
 
 
+@pytest.mark.parametrize("fallback", ["local", "queue"])
+@pytest.mark.parametrize("arm_to_saturate", ["base", "candidate"])
+def test_single_box_pair_waits_when_placement_overlaps_exclusions(
+    tmp_path, monkeypatch, fallback, arm_to_saturate,
+):
+    def health(name, count, node):
+        saturated = (name,) if saturating else ()
+        return _placement_health(name, count, node, saturated=saturated)
+
+    placement_attempts = []
+    saturating = False
+    config, runner, calls, _counts, _enqueues = _pair_placement_fixture(
+        tmp_path, monkeypatch, health,
+    )
+    runner.config = replace(config, fallback=fallback)
+    sleeps = []
+    runner.sleeper = sleeps.append
+    choose_box = runner.choose_box
+    run_arm = runner.run_arm
+
+    def choose(requested=None, *, excluding=(), **kwargs):
+        if requested is not None and arm_to_saturate == "candidate" and placement_attempts:
+            excluding = (*excluding, requested)
+        return choose_box(requested, excluding=excluding, **kwargs)
+
+    def run(arm, **kwargs):
+        nonlocal saturating
+        if arm.arm == arm_to_saturate:
+            placement_attempts.append(arm.box)
+            saturating = len(placement_attempts) == 1
+        try:
+            return run_arm(arm, **kwargs)
+        finally:
+            saturating = False
+
+    monkeypatch.setattr(runner, "choose_box", choose)
+    monkeypatch.setattr(runner, "run_arm", run)
+    path = config.queue_dir / "pair-single-box-retry.json"
+    request = _pair_placement_request(config, "pair-single-box-retry", path)
+    request["box_set"] = ["box-a"]
+    result = ci.run_matched_pair(request, runner)
+
+    assert result["status"] == "GREEN", result.get("error")
+    assert placement_attempts == ["box-a", "box-a"]
+    assert sleeps
+    assert [(name, kwargs["arm"]) for name, operation, kwargs in calls
+            if operation == "enqueue"] == [
+                ("box-a", "base"), ("box-a", "candidate"),
+            ]
+
+
 def test_pair_persists_box_at_first_enqueue(tmp_path, monkeypatch):
     path = tmp_path / "queue" / "pair-commit-point.json"
     first_enqueue = [False]
@@ -7581,8 +8627,13 @@ def test_pair_persists_box_at_first_enqueue(tmp_path, monkeypatch):
     ]
 
 
-def test_queued_box_refused_at_start_is_not_replaced(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reason", ["saturated", "connection refused"])
+def test_pair_capacity_timeout_keeps_selected_box_and_returns_one_reason(
+    tmp_path, monkeypatch, reason,
+):
     def health(name, count, node):
+        if reason == "connection refused" and sleeps:
+            raise ci.RemoteTransportError(reason)
         return _placement_health(name, count, node, saturated=("box-a",))
 
     config, runner, calls, _counts, enqueues = _pair_placement_fixture(
@@ -7595,16 +8646,28 @@ def test_queued_box_refused_at_start_is_not_replaced(tmp_path, monkeypatch):
         sleeps.append(delay)
         now[0] += delay
 
-    monkeypatch.setattr(ci, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(ci, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=sleeper, time=time.time,
+    ))
     runner.sleeper = sleeper
     path = config.queue_dir / "pair-persisted-box.json"
     request = _pair_placement_request(config, "pair-persisted-box", path, box="box-a")
     request["_admission_deadline"] = 0.1
-    with pytest.raises(ci.NoCapacityAvailable, match="timed out waiting for Studio capacity"):
-        ci.run_matched_pair(request, runner)
+    result = ci.run_matched_pair(request, runner)
+    assert result["status"] == "ERROR"
+    assert result["returncode"] == 75
+    assert result["fallback_reason"] == "pair-not-placed"
+    assert result["error"].startswith("pair not placed: no box could admit both arms")
+    assert "box-a:" in result["error"] and reason in result["error"]
+    progress = json.loads((config.result_dir / f"{request['request_id']}.json").read_text())
+    assert progress["status"] == "SUBMITTED"
+    assert progress["remote_ticket_accepted"] is False
+    assert progress["box_id"] == "box-a" and reason in progress["error"]
+    assert "base" not in result and "candidate" not in result
     assert enqueues == {"box-a": 0, "box-b": 0}
+    assert not [row for row in calls if row[1] == "enqueue"]
     assert now[0] == pytest.approx(0.1)
-    assert sleeps and len(calls) > 2
+    assert sleeps
     assert all(name == "box-a" and operation in {"health", "list"}
                for name, operation, _kwargs in calls)
 
@@ -8530,13 +9593,13 @@ def test_controller_repo_reaches_the_slot_and_the_result(tmp_path, non_tmp_manag
         wait_state(runner.nodes["box-a"], outcome.lease, {"released"})
         line = json.loads((root / "results" / "index.jsonl").read_text(encoding="utf-8").splitlines()[-1])
         assert line["repo"] == "goal-flight"
-        sample_repo = replace(config, repo="sample-repo")
+        sample_loop_config = replace(config, repo="sample-loop")
         executor.before = None
-        sample_repo_runner = RemoteRunner(sample_repo, executor=executor)
-        second = sample_repo_runner.run_arm(pool_spec("request-2"))
-        assert second.lease["slot"].endswith("/repos/sample-repo/seats/s-01")
-        wait_state(sample_repo_runner.nodes["box-a"], second.lease, {"released"})
-        assert '"repo": "sample-repo"' in (root / "results" / "index.jsonl").read_text(encoding="utf-8")
+        sample_loop_runner = RemoteRunner(sample_loop_config, executor=executor)
+        second = sample_loop_runner.run_arm(pool_spec("request-2"))
+        assert second.lease["slot"].endswith("/repos/sample-loop/seats/s-01")
+        wait_state(sample_loop_runner.nodes["box-a"], second.lease, {"released"})
+        assert '"repo": "sample-loop"' in (root / "results" / "index.jsonl").read_text(encoding="utf-8")
     finally:
         executor.close(config)
 
@@ -10223,7 +11286,7 @@ def _launch_failed_empty_run(tmp_path, monkeypatch):
         "error": "launchctl submit failed",
     }
     remote = {
-        "host": "studio-1.example",
+        "host": "ci-host",
         "pid": "354",
         "start_token": "start-token",
         "run_dir": str(run),
@@ -10240,8 +11303,8 @@ def _launch_failed_empty_run(tmp_path, monkeypatch):
         "schema": "goalflight.remote-ci.lease.v1",
         "lease_id": lease_id,
         "lease_token": "lease-token",
-        "box": "studio-3.example",
-        "repo": "sample-project-analysis",
+        "box": "ci-host-3",
+        "repo": "sample-sim",
         "state": "draining",
         "release_reason": "launch-failed",
         "job_remove_pending": True,
@@ -10279,7 +11342,7 @@ def _clear_launch_failed(
     request = {
         "operation": "clear",
         "managed_root": str(managed),
-        "box": "studio-3.example",
+        "box": "ci-host-3",
         "p_cores": 8,
         "token_pool_size": 8,
         "run_dir": str(run),
@@ -10977,7 +12040,7 @@ def test_reap_cancels_a_proven_dead_owner_instead_of_reporting_owned(tmp_path, m
         "owner_start_token": "owner-start",
         "owner_identity": "owner",
         "remote_run": {
-            "host": "studio-1.example",
+            "host": "ci-host",
             "pid": "354",
             "start_token": "start-token",
             "run_dir": "/managed/runs/f8b61f189c614d088ee3de966f8dd14f",
@@ -12679,9 +13742,9 @@ def test_project_file_venv_key_tracks_tree_pin_and_reuses_identical_pin(tmp_path
             "[project]\n"
             "name = 'pin-key-fixture'\n"
             "version = '0.1.0'\n"
-            "dependencies = ['samplecontroller']\n"
+            "dependencies = ['samplelib']\n"
             "[tool.uv.sources]\n"
-            f"samplecontroller = {{ git = 'https://example.invalid/samplecontroller.git', rev = '{pin}' }}\n",
+            f"samplelib = {{ git = 'https://example.invalid/samplelib.git', rev = '{pin}' }}\n",
             encoding="utf-8",
         )
         if tree.name == "tree-a":
@@ -12702,7 +13765,7 @@ def test_project_file_venv_key_tracks_tree_pin_and_reuses_identical_pin(tmp_path
                 old_digest.hexdigest(), encoding="ascii",
             )
         expected = node._project_pinned_packages(tree / "pyproject.toml", [])
-        assert expected == {"samplecontroller": {"git_commit": pin}}
+        assert expected == {"samplelib": {"git_commit": pin}}
         venv, _digest = node.prepare_venv(
             managed, "repo", tree, {"project_file": "pyproject.toml", "extras": []},
             sys.executable,
@@ -12712,8 +13775,8 @@ def test_project_file_venv_key_tracks_tree_pin_and_reuses_identical_pin(tmp_path
         records = node._pinned_package_records(
             venv / "bin" / "python", expected, setup_kwargs={},
         )
-        assert records["samplecontroller"]["installed"]["git_commit"] == pin + "0" * (40 - len(pin))
-        assert records["samplecontroller"]["matches"] is True
+        assert records["samplelib"]["installed"]["git_commit"] == pin + "0" * (40 - len(pin))
+        assert records["samplelib"]["matches"] is True
         venvs.append(venv)
 
     assert venvs[0] != venvs[1]
@@ -12722,7 +13785,7 @@ def test_project_file_venv_key_tracks_tree_pin_and_reuses_identical_pin(tmp_path
     installs = [call for call in calls if call[1:4] == ["-m", "pip", "install"]]
     assert len(installs) == 2
     for install, pin in zip(installs, pins[:2]):
-        assert f"samplecontroller @ git+https://example.invalid/samplecontroller.git@{pin}" in install
+        assert f"samplelib @ git+https://example.invalid/samplelib.git@{pin}" in install
         assert "--editable" not in install
 
 
@@ -12895,9 +13958,9 @@ def test_layered_project_environment_keeps_tree_pins_and_base_editables(tmp_path
             }), encoding="utf-8")
 
     purelib.mkdir(parents=True, exist_ok=True)
-    add_package(purelib, "samplecontroller", "2.0.0", commit=tree_commit)
+    add_package(purelib, "samplelib", "2.0.0", commit=tree_commit)
     add_package(purelib, "numpy", "1.0.0")
-    add_package(base, "samplecontroller", "1.0.0", commit=base_commit)
+    add_package(base, "samplelib", "1.0.0", commit=base_commit)
     add_package(base, "numpy", "2.0.0")
 
     editable_checkout = tmp_path / "base-editable-checkout"
@@ -12924,12 +13987,12 @@ def test_layered_project_environment_keeps_tree_pins_and_base_editables(tmp_path
     )
     runtime_probe = subprocess.run(
         [str(python), "-c", (
-            "import builtins, importlib.metadata as metadata, json, samplecontroller, numpy, editable_only\n"
-            "distribution = metadata.distribution('samplecontroller')\n"
+            "import builtins, importlib.metadata as metadata, json, samplelib, numpy, editable_only\n"
+            "distribution = metadata.distribution('samplelib')\n"
             "direct_url = json.loads(distribution.read_text('direct_url.json'))\n"
             "print(json.dumps({"
-            "'module': samplecontroller.__file__, 'module_version': samplecontroller.VERSION, "
-            "'version': metadata.version('samplecontroller'), "
+            "'module': samplelib.__file__, 'module_version': samplelib.VERSION, "
+            "'version': metadata.version('samplelib'), "
             "'distribution_version': distribution.version, "
             "'git_commit': direct_url['vcs_info']['commit_id'], "
             "'numpy_version': metadata.version('numpy'), "
@@ -12950,11 +14013,11 @@ def test_layered_project_environment_keeps_tree_pins_and_base_editables(tmp_path
 
     pinned_packages = node._pinned_package_records(
         python,
-        {"samplecontroller": {"git_commit": tree_commit}, "numpy": {"version": "1.0.0"}},
+        {"samplelib": {"git_commit": tree_commit}, "numpy": {"version": "1.0.0"}},
         setup_kwargs={},
     )
-    assert pinned_packages["samplecontroller"]["installed"]["git_commit"] == tree_commit
-    assert pinned_packages["samplecontroller"]["matches"] is True
+    assert pinned_packages["samplelib"]["installed"]["git_commit"] == tree_commit
+    assert pinned_packages["samplelib"]["matches"] is True
     assert pinned_packages["numpy"]["installed"]["version"] == "1.0.0"
     assert pinned_packages["numpy"]["matches"] is True
     assert base_receipt["path"] == str(base.resolve())
@@ -13291,7 +14354,7 @@ def test_workload_receipt_records_installed_pinned_packages(tmp_path):
     run = tmp_path / "run"
     run.mkdir()
     pinned_packages = {
-        "samplecontroller": {
+        "samplelib": {
             "expected": {"git_commit": "9c327c2"},
             "installed": {
                 "version": "0.3.1",
@@ -13654,3 +14717,207 @@ def test_pinned_box_waits_for_placement_to_recover(tmp_path, monkeypatch, failur
     assert outcome.status == "green"
     assert attempts == [("box-a", 1.0), ("box-a", 1.0)]
     assert sleeps and 0 < now[0] < 1.0
+
+
+def test_single_remote_host_retries_after_busy_box(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    now = [0.0]
+    attempts = []
+    sleeps = []
+
+    def sleeper(delay):
+        sleeps.append(delay)
+        now[0] += delay
+
+    runner = RemoteRunner(config, executor=lambda *_a, **_k: None, sleeper=sleeper)
+    monkeypatch.setattr(ci, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def choose_box(*, excluding, deadline, box_set):
+        assert tuple(excluding) == ()
+        assert tuple(box_set) == ("box-a",)
+        return "box-a"
+
+    def run_arm(arm_spec, *, admission_deadline):
+        attempts.append((arm_spec.box, admission_deadline))
+        if len(attempts) == 1:
+            raise ci.NoCapacityAvailable("box busy")
+        return ci.ArmOutcome(arm_spec.arm, "green", 0, None)
+
+    monkeypatch.setattr(runner, "choose_box", choose_box)
+    monkeypatch.setattr(runner, "run_arm", run_arm)
+    outcome = ci._run_arm_with_placement_retries(
+        {"request_id": "single-remote-host", "box_set": ["box-a"]},
+        runner, spec("single-remote-host"), deadline=1.0,
+    )
+
+    assert outcome.status == "green"
+    assert attempts == [("box-a", 1.0), ("box-a", 1.0)]
+    assert sleeps and 0 < now[0] < 1.0
+
+
+def test_single_remote_host_retries_after_probe_failure(tmp_path, monkeypatch):
+    runner = RemoteRunner(_config(tmp_path), executor=lambda *_a, **_k: None)
+    now = [0.0]
+    probes = []
+    executions = []
+
+    def sleeper(delay):
+        now[0] += delay
+
+    def choose_box(*, excluding, deadline, box_set):
+        assert tuple(excluding) == ()
+        assert tuple(box_set) == ("box-a",)
+        assert deadline == 1.0
+        probes.append("box-a")
+        if len(probes) == 1:
+            raise ci.NoHealthyBox(
+                "no healthy Studio; box-a: probe-error (connection refused)"
+            )
+        return "box-a"
+
+    runner.sleeper = sleeper
+    monkeypatch.setattr(ci, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(runner, "choose_box", choose_box)
+
+    def run_arm(arm_spec, *, admission_deadline):
+        executions.append(arm_spec.box)
+        assert admission_deadline == 1.0
+        return ArmOutcome(arm_spec.arm, "green", 0, None)
+
+    monkeypatch.setattr(runner, "run_arm", run_arm)
+    outcome = ci._run_arm_with_placement_retries(
+        {"request_id": "single-remote-host-probe-retry", "box_set": ["box-a"]},
+        runner, spec("single-remote-host-probe-retry"), deadline=1.0,
+    )
+
+    assert outcome.status == "green"
+    assert probes == ["box-a", "box-a"]
+    assert executions == ["box-a"]
+    assert 0 < now[0] < 1.0
+
+
+def test_single_remote_host_probe_failure_times_out_with_box_and_error(
+    tmp_path, monkeypatch,
+):
+    runner = RemoteRunner(_config(tmp_path), executor=lambda *_a, **_k: None)
+    now = [0.0]
+    probes = []
+
+    def sleeper(delay):
+        now[0] += delay
+
+    def choose_box(*, excluding, deadline, box_set):
+        assert tuple(excluding) == ()
+        assert tuple(box_set) == ("box-a",)
+        assert deadline == 0.05
+        probes.append("box-a")
+        raise ci.NoHealthyBox(
+            "no healthy Studio; box-a: probe-error (connection refused)"
+        )
+
+    runner.sleeper = sleeper
+    monkeypatch.setattr(ci, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(runner, "choose_box", choose_box)
+
+    with pytest.raises(ci.NoCapacityAvailable) as raised:
+        ci._run_arm_with_placement_retries(
+            {"request_id": "single-remote-host-probe-timeout", "box_set": ["box-a"]},
+            runner, spec("single-remote-host-probe-timeout"), deadline=0.05,
+        )
+
+    assert len(probes) > 1
+    assert now[0] == 0.05
+    assert "box-a" in str(raised.value)
+    assert "probe-error (connection refused)" in str(raised.value)
+
+
+def test_single_remote_host_retries_setup_failed_outcome(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    now = [0.0]
+    attempts = []
+    runner = RemoteRunner(
+        config, executor=lambda *_a, **_k: None,
+        sleeper=lambda delay: now.__setitem__(0, now[0] + delay),
+    )
+    monkeypatch.setattr(ci, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(runner, "choose_box", lambda **_kwargs: "box-a")
+
+    def run_arm(arm_spec, *, admission_deadline):
+        attempts.append(arm_spec.box)
+        if len(attempts) == 1:
+            return ci.ArmOutcome(
+                arm_spec.arm, "setup-failed", 2, None,
+                error="remote setup deadline expired",
+            )
+        return ci.ArmOutcome(arm_spec.arm, "green", 0, None)
+
+    monkeypatch.setattr(runner, "run_arm", run_arm)
+    outcome = ci._run_arm_with_placement_retries(
+        {"request_id": "single-remote-host-outcome", "box_set": ["box-a"]},
+        runner, spec("single-remote-host-outcome"), deadline=1.0,
+    )
+
+    assert outcome.status == "green"
+    assert attempts == ["box-a", "box-a"]
+    assert 0 < now[0] < 1.0
+
+
+def test_recorded_base_recheck_does_not_retry_setup_failure(tmp_path, monkeypatch):
+    runner = RemoteRunner(_config(tmp_path), executor=lambda *_a, **_k: None)
+    attempts = []
+
+    def run_arm(arm_spec, *, admission_deadline):
+        attempts.append(arm_spec.box)
+        return ci.ArmOutcome(
+            arm_spec.arm, "setup-failed", 2, None,
+            error="remote setup deadline expired",
+        )
+
+    monkeypatch.setattr(runner, "run_arm", run_arm)
+    outcome = ci._run_arm_with_placement_retries(
+        {"request_id": "recorded-base-recheck", "box": "box-a"},
+        runner, spec("recorded-base-recheck"), deadline=time.monotonic() + 1,
+        pinned_at_entry=True, fixed_pair_box=True,
+    )
+
+    assert outcome.status == "setup-failed"
+    assert attempts == ["box-a"]
+
+
+def test_pinned_at_entry_without_single_box_set_does_not_retry_setup_failure(
+    tmp_path, monkeypatch,
+):
+    runner = RemoteRunner(_config(tmp_path), executor=lambda *_a, **_k: None)
+    attempts = []
+
+    def run_arm(arm_spec, *, admission_deadline):
+        attempts.append(arm_spec.box)
+        return ci.ArmOutcome(
+            arm_spec.arm, "setup-failed", 2, None,
+            error="remote setup deadline expired",
+        )
+
+    monkeypatch.setattr(runner, "run_arm", run_arm)
+    outcome = ci._run_arm_with_placement_retries(
+        {"request_id": "pinned-at-entry", "box": "box-a"},
+        runner, spec("pinned-at-entry"), deadline=time.monotonic() + 1,
+        pinned_at_entry=True,
+    )
+
+    assert outcome.status == "setup-failed"
+    assert attempts == ["box-a"]
+
+
+def test_exhausted_single_box_pin_names_the_excluded_box(tmp_path):
+    runner = RemoteRunner(_config(tmp_path), executor=lambda *_a, **_k: None)
+
+    with pytest.raises(
+        ci.NoCapacityAvailable,
+        match=r"box-a: excluded after a previous placement attempt",
+    ) as raised:
+        runner.choose_box(
+            box_set=("box-a",), excluding=("box-a",),
+            deadline=time.monotonic() + 1,
+        )
+
+    assert "no boxes to probe" not in str(raised.value)

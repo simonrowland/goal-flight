@@ -80,7 +80,7 @@ import sys
 import tempfile
 import time
 import uuid
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 
 import goalflight_compat
 import goalflight_checkout_guard
@@ -1216,7 +1216,8 @@ RESEARCH_INTENT_SUPPRESSOR_PATTERNS = (
 STEER_PROMPT_PREAMBLE = (
     "You have a steer mailbox at `$GOALFLIGHT_STEER_FILE`. Read it AT THE TOP OF EACH "
     "ITERATION and IMMEDIATELY BEFORE ANY git commit/push. Incorporate new messages "
-    "into your plan; ack each with `!STEER-ACK: <seq>` on its own line; a steer may "
+    "into your plan; put each `!STEER-ACK: <seq>` on its own line in your worker OUTPUT, "
+    "never in `$GOALFLIGHT_STEER_FILE`; a steer may "
     "redirect or HALT you — honor it. If `$GOALFLIGHT_DISPATCH_SCRIPT` is set and "
     "you have nothing to do until the controller answers, use `python3 "
     "\"$GOALFLIGHT_DISPATCH_SCRIPT\" steer "
@@ -1395,14 +1396,18 @@ SEARCH_SCOPE_PREAMBLE = (
     "Self-review means reading your own `git diff` / `git diff --cached`.\n"
     "Use `$TMPDIR` for scratch files, logs and browser profiles; it is the dispatch "
     "scratch directory or a private child. Do not create `/tmp/<name>` or "
-    "`/private/tmp/<name>` entries. To compare with another commit, read it with "
-    "`git show <rev>:<path>` or `git diff <rev>`; do not check out a copy just to "
-    "read it. When you must run code at another commit, make ONE copy: a local "
-    "`git clone -q <repo> \"$TMPDIR/<name>\"` (objects are hardlinked; the "
-    "checked-out tree is a full copy), or on APFS `cp -cR <src> \"$TMPDIR/<name>\"` "
-    "and delete the copied `.git`, because a worktree's `.git` points back to the "
-    "source repo. Avoid plain `cp -R` and `rsync` of the repo. Delete every copy "
-    "you made before your final response: scratch is not reclaimed promptly.\n"
+    "`/private/tmp/<name>` entries. Prefer reading another revision in place with "
+    "`git -C <seat> show <rev>:<path>`, `git -C <seat> diff`, `git -C <seat> grep`, "
+    "or `git -C <seat> ls-tree`; do not check out a copy just to read it. "
+    "If `git -C <repo> rev-parse --is-shallow-repository` prints `true`, do not "
+    "clone; read in place or use an APFS clone with `cp -c -R` below. "
+    "When code must run at another commit in a non-shallow repo, make ONE scratch checkout with "
+    "`git clone --shared -q --no-hardlinks <repo> \"$TMPDIR/<name>\"` and delete it "
+    "when done. It borrows objects from the source repo and can break if they are "
+    "pruned. On APFS, copy a worktree with `cp -c -R <src> \"$TMPDIR/<name>\"`, "
+    "then delete the copied `.git` because it points back to the source repo. "
+    "Avoid plain `cp -R` and `rsync` of the repo. Delete every copy you made "
+    "before your final response: scratch is not reclaimed promptly.\n"
     "Start headless Chrome or Chromium with `--use-mock-keychain` and "
     "`--user-data-dir` under `$TMPDIR`; Grok and Cursor account homes have no "
     "keychain, so Chrome may show a dialog on the owner's screen."
@@ -2861,35 +2866,9 @@ def _resume_recycled_worktree_in_place(
                 "after pruning its missing worktree"
             )
     label = _controller_ring_label(args, project_root)
-    ignored_archive_path: str | None = None
-
     occupancy_check = _worktree_occupancy_before_reset(args)
 
-    def archive_ignored_before_reclaim(path: Path, prior_dispatch_id: str | None) -> None:
-        nonlocal ignored_archive_path
-        occupancy_check(path, prior_dispatch_id)
-        import goalflight_worktree_gc
-
-        roots, inspect_error = goalflight_worktree_gc._ignored_payload_roots(
-            path, deadline=None
-        )
-        if inspect_error is not None:
-            raise goalflight_worktree_pool.WorktreeSeatResetRefused(
-                f"ignored content could not be preserved before resume: {inspect_error}"
-            )
-        archive_path, archive_error = goalflight_worktree_gc._archive_ignored_payload(
-            path, deadline=None
-        )
-        if archive_error is not None or (roots and archive_path is None):
-            detail = archive_error or "archive returned no verified path"
-            raise goalflight_worktree_pool.WorktreeSeatResetRefused(
-                f"ignored content could not be preserved before resume: {detail}"
-            )
-        ignored_archive_path = archive_path
-        args._worktree_ignored_archive = archive_path
-        return True
-
-    def restore_before_occupant(path: Path) -> None:
+    def restore_before_occupant(path: Path, lock_file) -> None:
         if pin:
             pin_ref, _pin_tree = pin
             goalflight_worktree_pool._restore_quarantined_worktree(
@@ -2903,179 +2882,24 @@ def _resume_recycled_worktree_in_place(
                 quarantine_ref=quarantine_ref,
                 expected_head=recovery_head,
             )
-        if ignored_archive_path:
-            import tarfile
-
-            def ignored_member_filter(member) -> PurePosixPath:
-                relative = PurePosixPath(member.name)
-                windows_relative = PureWindowsPath(member.name)
-                if (
-                    relative.is_absolute()
-                    or windows_relative.is_absolute()
-                    or windows_relative.drive
-                    or ".." in relative.parts
-                    or ".." in windows_relative.parts
-                    or not relative.parts
-                ):
-                    raise goalflight_worktree_pool.WorktreeSeatResetRefused(
-                        f"ignored archive {ignored_archive_path} has unsafe path "
-                        f"{member.name!r}"
-                    )
-                if not (member.isdir() or member.isfile() or member.issym()):
-                    raise goalflight_worktree_pool.WorktreeSeatResetRefused(
-                        f"ignored archive {ignored_archive_path} has unsupported "
-                        f"member {member.name!r}"
-                    )
-                return relative
-
-            def existing_entry(parent: Path, name: str) -> Path | None:
-                candidate = parent / name
-                try:
-                    candidate.lstat()
-                    return candidate
-                except FileNotFoundError:
-                    pass
-                for sibling in parent.iterdir():
-                    if sibling.name.casefold() != name.casefold():
-                        continue
-                    try:
-                        if os.path.samefile(sibling, candidate):
-                            return sibling
-                    except FileNotFoundError:
-                        continue
-                return None
-
-            def existing_member(relative: PurePosixPath) -> tuple[Path | None, Path | None]:
-                current = path
-                for index, component in enumerate(relative.parts):
-                    entry = existing_entry(current, component)
-                    if entry is None:
-                        return None, None
-                    if index == len(relative.parts) - 1:
-                        return entry, None
-                    if entry.is_symlink() or not entry.is_dir():
-                        return None, entry
-                    current = entry
-                return None, None
-
-            collisions: list[str] = []
-            try:
-                with tarfile.open(ignored_archive_path, "r:gz") as archive:
-                    members = [
-                        (member, ignored_member_filter(member))
-                        for member in archive.getmembers()
-                    ]
-                    for member, relative in members:
-                        existing, blocked_parent = existing_member(relative)
-                        if existing is not None:
-                            collisions.append(f"{member.name!r} (destination exists)")
-                            continue
-                        if blocked_parent is not None:
-                            collisions.append(
-                                f"{member.name!r} (parent {blocked_parent} is not a directory)"
-                            )
-                            continue
-
-                        parent = path
-                        blocked = None
-                        for component in relative.parts[:-1]:
-                            entry = existing_entry(parent, component)
-                            if entry is not None:
-                                if entry.is_symlink() or not entry.is_dir():
-                                    blocked = entry
-                                    break
-                                parent = entry
-                            else:
-                                candidate = parent / component
-                                try:
-                                    candidate.mkdir()
-                                except FileExistsError:
-                                    entry = existing_entry(parent, component)
-                                    if (
-                                        entry is None
-                                        or entry.is_symlink()
-                                        or not entry.is_dir()
-                                    ):
-                                        blocked = entry or candidate
-                                        break
-                                    parent = entry
-                                else:
-                                    parent = candidate
-                        if blocked is not None:
-                            collisions.append(
-                                f"{member.name!r} (parent {blocked} is not a directory)"
-                            )
-                            continue
-
-                        target = parent / relative.parts[-1]
-                        if existing_entry(parent, target.name) is not None:
-                            collisions.append(f"{member.name!r} (destination exists)")
-                            continue
-                        if member.isdir():
-                            try:
-                                target.mkdir(mode=member.mode & 0o777)
-                            except FileExistsError:
-                                collisions.append(f"{member.name!r} (destination exists)")
-                        elif member.issym():
-                            try:
-                                os.symlink(member.linkname, target)
-                            except FileExistsError:
-                                collisions.append(f"{member.name!r} (destination exists)")
-                        else:
-                            source = archive.extractfile(member)
-                            if source is None:
-                                raise goalflight_worktree_pool.WorktreeSeatResetRefused(
-                                    f"ignored archive member {member.name!r} has no file data"
-                                )
-                            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                            if hasattr(os, "O_NOFOLLOW"):
-                                flags |= os.O_NOFOLLOW
-                            file_descriptor = None
-                            created_identity = None
-                            try:
-                                file_descriptor = os.open(
-                                    target, flags, member.mode & 0o777
-                                )
-                                info = os.fstat(file_descriptor)
-                                created_identity = (info.st_dev, info.st_ino)
-                                with source, os.fdopen(file_descriptor, "wb") as output:
-                                    file_descriptor = None
-                                    shutil.copyfileobj(source, output)
-                            except FileExistsError:
-                                collisions.append(
-                                    f"{member.name!r} (destination exists)"
-                                )
-                            except OSError:
-                                if file_descriptor is not None:
-                                    os.close(file_descriptor)
-                                if created_identity is not None:
-                                    try:
-                                        info = target.lstat()
-                                        if (info.st_dev, info.st_ino) == created_identity:
-                                            target.unlink()
-                                    except FileNotFoundError:
-                                        pass
-                                raise
-            except goalflight_worktree_pool.WorktreeSeatResetRefused:
-                raise
-            except (OSError, tarfile.TarError) as exc:
-                raise goalflight_worktree_pool.WorktreeSeatResetRefused(
-                    f"ignored content could not be restored from "
-                    f"{ignored_archive_path}: {exc}"
-                ) from exc
-            if collisions:
-                collision_notice = (
-                    "Ignored archive members were skipped because their destination "
-                    "already existed: "
-                    + "; ".join(collisions)
-                    + f". Their bytes remain in the verified archive {ignored_archive_path}."
-                )
-                previous_notice = getattr(args, "_resume_ignored_restore_notice", None)
-                args._resume_ignored_restore_notice = (
-                    f"{previous_notice}\n\n{collision_notice}"
-                    if previous_notice
-                    else collision_notice
-                )
+        restore_owners = list(
+            dict.fromkeys(
+                [
+                    str(args.dispatch_id),
+                    *_resume_lineage_dispatch_ids(
+                        parent_dispatch_id, project_root=project_root
+                    ),
+                ]
+            )
+        )
+        goalflight_worktree_pool._restore_seat_payload_for_owner(
+            project_root,
+            path,
+            owners=restore_owners,
+            lock_file=lock_file,
+            dispatch_id=str(args.dispatch_id),
+            controller_label=label,
+        )
 
     _release_worktree_occupancy_lock(args)
     args._worktree_occupancy_checked_path = None
@@ -3086,8 +2910,9 @@ def _resume_recycled_worktree_in_place(
         branch=branch,
         controller_label=label,
         reset=True,
+        _launch_deadline=getattr(args, "_queue_launch_deadline", None),
         capacity_deadline=getattr(args, "_worktree_capacity_deadline", None),
-        before_reset=archive_ignored_before_reclaim,
+        before_reset=occupancy_check,
         before_occupant=restore_before_occupant,
         managed_root=(
             Path(str(args.worktree_root)).expanduser()
@@ -3095,14 +2920,6 @@ def _resume_recycled_worktree_in_place(
             else None
         ),
     )
-    ignored_restore_notice = getattr(args, "_resume_ignored_restore_notice", None)
-    if ignored_restore_notice:
-        previous_notice = getattr(args, "_resume_cwd_notice", None)
-        args._resume_cwd_notice = (
-            f"{previous_notice}\n\n{ignored_restore_notice}"
-            if previous_notice
-            else ignored_restore_notice
-        )
     return lease
 
 
@@ -3173,6 +2990,17 @@ def _pinned_seat_refusal(
     return DispatchUsageError(message)
 
 
+def _is_cow_preparation_refusal(error: BaseException | None) -> bool:
+    while error is not None:
+        if (
+            isinstance(error, goalflight_worktree_pool.WorktreeSeatUnavailable)
+            and error.reason in {"cow_required", "cow_remint_failed"}
+        ):
+            return True
+        error = error.__cause__
+    return False
+
+
 def _is_retryable_queued_refusal(args, reason: object) -> bool:
     text = str(reason).casefold()
     return bool(
@@ -3199,7 +3027,9 @@ def _worktree_occupancy_before_reset(args):
             and prior_dispatch_id == parent_dispatch_id
             and _pinned_worktree_seat_name(args, path) == path.name
             and not _resume_parent_is_terminal_and_exited(
-                parent_dispatch_id, project_root=_project_root(args)
+                parent_dispatch_id,
+                project_root=_project_root(args),
+                defer_unknown_worker_identity=True,
             )
         ):
             args._worktree_seat_refused = True
@@ -4246,6 +4076,7 @@ def _bind_dispatch_worktree(args) -> goalflight_worktree_pool.WorktreeSeatLease 
                         if getattr(args, "worktree_root", None)
                         else None
                     ),
+                    "_launch_deadline": getattr(args, "_queue_launch_deadline", None),
                     "capacity_deadline": capacity_deadline,
                     "before_reset": _worktree_occupancy_before_reset(args),
                     "_preclaimed_occupancy_lock": (
@@ -4254,11 +4085,18 @@ def _bind_dispatch_worktree(args) -> goalflight_worktree_pool.WorktreeSeatLease 
                 }
                 if allowed_prior_dispatch_ids:
                     kwargs["allowed_prior_dispatch_ids"] = allowed_prior_dispatch_ids
-                return goalflight_worktree_pool.acquire_worktree_seat(
-                    project_root,
-                    str(args.dispatch_id),
-                    **kwargs,
-                )
+                try:
+                    return goalflight_worktree_pool.acquire_worktree_seat(
+                        project_root,
+                        str(args.dispatch_id),
+                        **kwargs,
+                    )
+                except BaseException:
+                    if skip_reset and parent_dispatch_id:
+                        occupancy = _preclaimed_worktree_occupancy_lock(args)
+                        if occupancy is not None and occupancy.path == cwd:
+                            _release_worktree_occupancy_lock(args)
+                    raise
 
             try:
                 lease = acquire_ring_seat()
@@ -4288,6 +4126,33 @@ def _bind_dispatch_worktree(args) -> goalflight_worktree_pool.WorktreeSeatLease 
                 branch_owner = goalflight_worktree_pool._worktree_checking_out_branch(
                     project_root, branch
                 )
+                recorded_seat = Path(cwd).resolve(strict=False)
+                if (
+                    isinstance(reclaimed, goalflight_worktree_pool.WorktreeSeatReclaimed)
+                    and branch_owner is not None
+                    and branch_owner.resolve(strict=False) == recorded_seat
+                    and goalflight_worktree_pool._path_presence(recorded_seat)
+                    == "present"
+                ):
+                    try:
+                        current_head = goalflight_worktree_pool._git(
+                            recorded_seat, "rev-parse", "HEAD^{commit}"
+                        ).strip()
+                    except (
+                        OSError,
+                        subprocess.SubprocessError,
+                        goalflight_worktree_pool.WorktreeSeatError,
+                    ) as exc:
+                        raise goalflight_worktree_pool.WorktreeCwdRefused(
+                            f"resume refused: cannot verify recorded worktree tip at "
+                            f"{recorded_seat}: {exc}"
+                        ) from exc
+                    if current_head == head:
+                        if not reclaimed.current_holder:
+                            raise reclaimed
+                        lease = acquire_ring_seat({reclaimed.current_holder})
+                        _record_dispatch_worktree(args, lease)
+                        return lease
                 if (
                     branch_owner is not None
                     and goalflight_worktree_pool._path_presence(branch_owner)
@@ -4419,6 +4284,7 @@ def _bind_dispatch_worktree(args) -> goalflight_worktree_pool.WorktreeSeatLease 
             if getattr(args, "worktree_root", None)
             else None
         ),
+        _launch_deadline=getattr(args, "_queue_launch_deadline", None),
         capacity_deadline=capacity_deadline,
         before_reset=_worktree_occupancy_before_reset(args),
     )
@@ -4485,6 +4351,8 @@ def _admit_dispatch_worktree(args) -> goalflight_worktree_pool.WorktreeSeatLease
                 goalflight_worktree_pool.WorktreeSeatUnavailable,
                 goalflight_worktree_pool.WorktreeSeatResetRefused,
             ) as exc:
+                if _is_cow_preparation_refusal(exc):
+                    raise
                 current_holder = getattr(exc, "current_holder", None)
                 flock_held = bool(getattr(exc, "flock_held", False))
                 non_live_reclaim = isinstance(
@@ -5699,6 +5567,7 @@ def _git_head_for_cwd(cwd: Path) -> str | None:
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            env=goalflight_worktree_pool._seat_git_env(cwd, None),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -6379,6 +6248,7 @@ def _resume_context_project_root(
     start = Path(raw_path).expanduser()
     git_env = os.environ.copy()
     git_env["GIT_OPTIONAL_LOCKS"] = "0"
+    git_env = goalflight_worktree_pool._seat_git_env(start, git_env)
     try:
         top = subprocess.run(
             [
@@ -6423,9 +6293,12 @@ def _resume_context_project_root(
 
 
 def _resume_parent_is_terminal_and_exited(
-    parent_dispatch_id: str, *, project_root: Path | None = None
+    parent_dispatch_id: str,
+    *,
+    project_root: Path | None = None,
+    defer_unknown_worker_identity: bool = False,
 ) -> bool:
-    """Return true only when this resume's exact parent is terminal and exited."""
+    """Require a terminal parent and defer its unknown identity only to seat admission."""
     try:
         ledger_record = goalflight_ledger.read_record(parent_dispatch_id)
         if goalflight_ledger.record_is_unreadable(ledger_record):
@@ -6453,7 +6326,13 @@ def _resume_parent_is_terminal_and_exited(
         _worker_record, live = goalflight_worktree_pool._holder_record(
             parent_dispatch_id, project_root=root
         )
-        if live is not False and not journal_orphan_proves_exit:
+        # The pinned-seat callback runs under the pool's seat and path
+        # locks. The pool checks the unknown identity before claiming the seat.
+        if (
+            live is not False
+            and not journal_orphan_proves_exit
+            and not (defer_unknown_worker_identity and live is None)
+        ):
             return False
         state = str(
             ledger_record.get("terminal_state")
@@ -6590,6 +6469,8 @@ def _redispatch_record_has_no_advanced_work(record: dict) -> bool:
     if not worker_cwd:
         if record.get("prelaunch_failure") is True:
             return marker_is_terminal_attention
+        if _record_proves_never_launched(record, []):
+            return True
         raise DispatchUsageError(
             "task redispatch refused: dispatch record is missing worker_cwd "
             "and is not marked prelaunch_failure"
@@ -6769,7 +6650,7 @@ def _redispatch_git_output(
             capture_output=True,
             text=True,
             timeout=30,
-            env=env,
+            env=goalflight_worktree_pool._seat_git_env(cwd, env),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise DispatchUsageError(
@@ -6847,6 +6728,16 @@ _NEVER_LAUNCHED_PREPARED_RECORD_FIELDS = frozenset(
         "reasoning_effort",
         "remote_lease_id",
         "stderr_path",
+        # Seat allocation and cwd publication can precede worker spawn; the
+        # PREPARED epoch-zero journal proof below remains the launch boundary.
+        "worker_cwd",
+        "worktree_base",
+        "worktree_branch",
+        "worktree_head",
+        "worktree_id",
+        "worktree_path",
+        "worktree_reclaimed_dispatch_id",
+        "worktree_seat",
     }
 )
 _NEVER_LAUNCHED_OUTCOME_FIELDS = {
@@ -7112,6 +7003,9 @@ def _record_proves_never_launched_unchecked(
             if key in {
                 "codex_home", "codex_home_owner_dispatch_id", "parent_dispatch_id",
                 "dispatcher_file", "python_executable", "goalflight_worktree_gc_file",
+                "worker_cwd", "worktree_base", "worktree_branch", "worktree_head",
+                "worktree_id", "worktree_path", "worktree_reclaimed_dispatch_id",
+                "worktree_seat",
             } and not isinstance(value, str):
                 return False
             if key == "prelaunch_failure" and type(value) is not bool:
@@ -7266,6 +7160,11 @@ def _record_proves_never_launched_unchecked(
         _dispatch_base_dir()
         / f"{_safe_dispatch_filename(dispatch_id)}.status.json"
     }
+    dead_prelaunch_claimant = (
+        allow_prepared_attempt
+        and goalflight_capacity._prelaunch_claimant_liveness(record, record)
+        == "dead"
+    )
     required_status_paths = set()
     for source in sources:
         for key in ("status_path", "status_json"):
@@ -7286,10 +7185,9 @@ def _record_proves_never_launched_unchecked(
                 return False
             status_paths.add(path)
             required_status_paths.add(path)
-    # A terminal sidecar is expected for this recovery path. Its contents must
-    # corroborate the ledger and contain only known non-worker metadata. Paths
-    # declared by a carrier are required evidence, so missing/empty sidecars
-    # fail closed rather than being treated like an absent default mirror.
+    # Terminal sidecars must corroborate the ledger. Prepared-attempt recovery
+    # normally requires their absence; a dead claimant permits only an empty
+    # or dispatch-id-only stale mirror. Carrier-declared paths stay required.
     for path in status_paths:
         required = path in required_status_paths
         try:
@@ -7301,9 +7199,29 @@ def _record_proves_never_launched_unchecked(
         except OSError:
             return False
         if allow_prepared_attempt:
-            # For a nonterminal PREPARED attempt, absence itself is the proof.
-            # An empty or dangling status entry is still present/ambiguous.
-            return False
+            # For a nonterminal PREPARED attempt, absence is the usual proof.
+            # A stale empty or mismatched mirror is ignorable only when the
+            # ledger's claimant generation is independently proven dead and
+            # the sidecar contains no other evidence that a worker ran.
+            if required or path.is_symlink() or not dead_prelaunch_claimant:
+                return False
+            if status_stat.st_size == 0:
+                continue
+            try:
+                status_record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, json.JSONDecodeError):
+                return False
+            if (
+                not isinstance(status_record, dict)
+                or status_record.get("dispatch_id") == dispatch_id
+                or set(status_record) - {"dispatch_id"}
+                or (
+                    "dispatch_id" in status_record
+                    and not isinstance(status_record.get("dispatch_id"), str)
+                )
+            ):
+                return False
+            continue
         if not status_stat.st_size:
             if required:
                 return False
@@ -7386,8 +7304,21 @@ def _record_proves_never_launched_unchecked(
             worker_instance = json.loads(raw_worker_instance)
         except (TypeError, ValueError, json.JSONDecodeError):
             return False
-        if not isinstance(worker_instance, dict) or worker_instance:
+        if not isinstance(worker_instance, dict):
             return False
+        if worker_instance:
+            # Ledger resume fields can be synced before launch. They are not
+            # worker identity; any other journal worker-instance field remains
+            # launch evidence and fails closed.
+            resume_metadata = worker_instance.get("resume_metadata")
+            if (
+                set(worker_instance) != {"resume_metadata"}
+                or not isinstance(resume_metadata, dict)
+                or set(resume_metadata)
+                - set(goalflight_ledger._ATTEMPT_RESUME_METADATA_KEYS)
+                or not known_inert_fields(resume_metadata)
+            ):
+                return False
     raw_terminal_outcome = attempt["terminal_outcome_json"]
     if raw_terminal_outcome:
         try:
@@ -9350,7 +9281,7 @@ def _wait_event_reporter(
         if state == "deadline":
             wait_id = str(event.get("wait_id") or "")
             print(f"STEER-WAIT: dispatch_id={dispatch_id} deadline reached", flush=True)
-            if wait_id:
+            if wait_id and not event.get("superseded"):
                 prefix = (
                     f"!BLOCKED: {dispatch_id} - wait timed out; "
                     f"wait-id={wait_id}; question="
@@ -10057,6 +9988,11 @@ def _cmd_steer(argv: list[str]) -> int:
                             )
                         }
                     )
+                ),
+                worker_tail_path=(
+                    Path(os.environ["GOALFLIGHT_WORKER_TAIL_FILE"])
+                    if os.environ.get("GOALFLIGHT_WORKER_TAIL_FILE")
+                    else None
                 ),
                 outbox_dir=outbox_dir,
                 settlement_outbox_dir=settlement_outbox_dir,
@@ -12322,12 +12258,28 @@ def _preflight_codex_resume_account(
             f"resume refused: account {requested!r} is out of rotation "
             f"({cap_reason})."
         )
-    _refuse_walled_codex_account(requested)
+    usage_rows = _codex_recent_usage_probe_rows(args, requested)
+    if usage_rows is None:
+        usage_rows = _refuse_walled_codex_account(
+            requested,
+            allow_unknown=bool(
+                getattr(args, "occupied_worktree_forced", False)
+            ),
+        )
+        args._codex_recent_usage_probe = (
+            requested,
+            time.monotonic(),
+            usage_rows,
+        )
     try:
-        preflight_home, effective_account = resolve_codex_home(
+        preflight_home, effective_account = _resolve_codex_home_after_admission(
             project_root,
             requested,
             dispatch_id,
+            allow_unknown_explicit=bool(
+                getattr(args, "occupied_worktree_forced", False)
+            ),
+            usage_rows=usage_rows,
         )
         expected_home = (_codex_dispatch_homes_dir() / dispatch_id).resolve(
             strict=False
@@ -14254,11 +14206,32 @@ def _first_unblocked_account(
     return None
 
 
+def _apply_worker_git_maintenance_env(env: dict[str, str]) -> None:
+    # Workers share Git object stores, so disable auto-maintenance (b-1671).
+    try:
+        count = max(0, int(env.get("GIT_CONFIG_COUNT", "0")))
+    except (TypeError, ValueError):
+        count = 0
+    existing = {
+        str(env.get(f"GIT_CONFIG_KEY_{index}", "")).lower()
+        for index in range(count)
+    }
+    for key, value in (("maintenance.auto", "false"), ("gc.auto", "0")):
+        if key in existing:
+            continue
+        env[f"GIT_CONFIG_KEY_{count}"] = key
+        env[f"GIT_CONFIG_VALUE_{count}"] = value
+        existing.add(key)
+        count += 1
+    env["GIT_CONFIG_COUNT"] = str(count)
+
+
 def _apply_home_env(env: dict[str, str], home: Path) -> None:
     env["HOME"] = str(home)
     env["XDG_CONFIG_HOME"] = str(home / ".config")
     env["XDG_STATE_HOME"] = str(home / ".local" / "state")
     env["XDG_DATA_HOME"] = str(home / ".local" / "share")
+    _apply_worker_git_maintenance_env(env)
 
 
 def _cursor_account_probe(env: dict[str, str]) -> tuple[bool, str | None]:
@@ -14563,9 +14536,17 @@ def _resolve_account_env(
         raise DispatchUsageError(message)
     home = _account_home(account, engine)
     if engine == "codex":
-        _refuse_walled_codex_account(
+        usage_rows = _refuse_walled_codex_account(
             account,
-            allow_unknown=bool(getattr(args, "occupied_worktree_forced", False)),
+            usage_rows=_codex_recent_usage_probe_rows(args, account),
+            allow_unknown=bool(
+                getattr(args, "occupied_worktree_forced", False)
+            ),
+        )
+        args._codex_recent_usage_probe = (
+            account,
+            time.monotonic(),
+            usage_rows,
         )
         account_env = {"CODEX_HOME": str(home)}
         return bind_grok_worker_credentials(
@@ -14974,6 +14955,40 @@ def _codex_usage_probe_says_usable(
     return None
 
 
+def _codex_recent_usage_probe_rows(args, account: str) -> list[dict] | None:
+    """Reuse a fresh same-account result, allowing unknown only when forced."""
+    cached = getattr(args, "_codex_recent_usage_probe", None)
+    if not isinstance(cached, tuple) or len(cached) != 3:
+        return None
+    cached_account, checked_at, rows = cached
+    if not isinstance(cached_account, str):
+        return None
+    try:
+        same_account = (
+            goalflight_agent_limits.canonical_account_identity(
+                "codex", cached_account
+            )
+            == goalflight_agent_limits.canonical_account_identity(
+                "codex", account
+            )
+        )
+    except goalflight_agent_limits.AccountIdentityError:
+        return None
+    if (
+        not same_account
+        or not isinstance(checked_at, (int, float))
+        or not isinstance(rows, list)
+        or time.monotonic() - checked_at > CODEX_USAGE_PROBE_MAX_AGE_S
+    ):
+        return None
+    probe = _codex_usage_probe_says_usable(account, rows=rows)
+    if probe is False or (
+        probe is None and not getattr(args, "occupied_worktree_forced", False)
+    ):
+        return None
+    return rows
+
+
 def _codex_account_usage_rows(
     account: str,
     rows: list[dict],
@@ -15070,6 +15085,8 @@ def _refuse_walled_codex_account(
     budget_s = 0.0 if usage_rows is not None else float(usage.DEFAULT_TIMEOUT_S)
     probe = _codex_usage_probe_says_usable(account, rows=rows)
     if probe is None:
+        if allow_unknown and usage_rows is not None:
+            return rows
         budget_s += float(usage.DEFAULT_TIMEOUT_S)
         refresh_started = time.monotonic()
         refreshed_rows = _codex_usage_probe_rows(account)
@@ -15183,6 +15200,7 @@ def _pre_resolve_pinned_codex_account(
     requested = str(args.account).strip()
     _warn_codex_pin_reset_order(requested)
     forced = bool(getattr(args, "occupied_worktree_forced", False))
+    usage_rows = _codex_recent_usage_probe_rows(args, requested)
     parent_dispatch_id = getattr(args, "parent_dispatch_id", None)
     if parent_dispatch_id:
         parent_record = _find_dispatch_record(parent_dispatch_id) or {}
@@ -15200,20 +15218,30 @@ def _pre_resolve_pinned_codex_account(
         )
         if source_is_canonical and requested == parent_account:
             # A same-account canonical resume already has a validated shared
-            # home. Health validation is still required before admission, but
-            # rebuilding a per-dispatch home would change the resume source.
-            _refuse_walled_codex_account(requested, allow_unknown=forced)
+            # home. Rebuilding a per-dispatch home would change the resume
+            # source, but the account still needs the normal admission checks.
+            seat_reason = _codex_seat_admission_reason(requested)
+            if seat_reason is not None:
+                raise DispatchUsageError(
+                    f"Codex account {requested!r} is unavailable in seatd state: "
+                    f"{seat_reason}"
+                )
+            _refuse_walled_codex_account(
+                requested,
+                usage_rows=usage_rows,
+                allow_unknown=forced,
+            )
             home, effective_account = None, requested
         else:
             resolve_kwargs = {}
             if getattr(args, "model", None) is not None:
                 resolve_kwargs["model"] = args.model
-            if forced:
-                resolve_kwargs["allow_unknown_explicit"] = True
-            home, effective_account = resolve_codex_home(
+            home, effective_account = _resolve_codex_home_after_admission(
                 project_root,
                 requested,
                 dispatch_id,
+                usage_rows=usage_rows,
+                allow_unknown_explicit=forced,
                 **resolve_kwargs,
             )
             if not (
@@ -15227,12 +15255,12 @@ def _pre_resolve_pinned_codex_account(
                 )
     else:
         resolve_kwargs = {"model": getattr(args, "model", None)}
-        if forced:
-            resolve_kwargs["allow_unknown_explicit"] = True
-        home, effective_account = resolve_codex_home(
+        home, effective_account = _resolve_codex_home_after_admission(
             project_root,
             requested,
             dispatch_id,
+            usage_rows=usage_rows,
+            allow_unknown_explicit=forced,
             **resolve_kwargs,
         )
     args._codex_account_pre_resolved = True
@@ -15404,6 +15432,7 @@ def _resolve_codex_home_snapshot(
     *,
     model: str | None = None,
     allow_unknown_explicit: bool = False,
+    usage_rows: list[dict] | None = None,
 ) -> tuple[str | None, str | None, str | None, list[dict[str, str]]]:
     """Build a Codex home snapshot, retrying eligible accounts on build failure.
 
@@ -15418,14 +15447,12 @@ def _resolve_codex_home_snapshot(
     selectable, the launch still proceeds on the inherited host login and the
     billed account is labelled ``host`` so the ledger does not record ``None``.
 
-    ``allow_unknown_explicit`` is reserved for the explicit occupancy override;
-    it tolerates a missing probe but never bypasses a known quota wall.
+    ``allow_unknown_explicit`` is reserved for occupied-worktree overrides. It
+    tolerates a missing or stale usage result, but never a known wall.
     """
     api = _codex_seat_api()
     if explicit_account:
         account = explicit_account.strip()
-        if api is None:
-            return None, None, account, []
         seat_reason = _codex_seat_admission_reason(account)
         if seat_reason is not None:
             raise DispatchUsageError(
@@ -15434,8 +15461,13 @@ def _resolve_codex_home_snapshot(
             )
         _refuse_walled_codex_account(
             account,
+            usage_rows=usage_rows,
             allow_unknown=allow_unknown_explicit,
         )
+        if api is None:
+            return None, None, account, []
+        # Keep an explicit pin fixed; never substitute another account or the
+        # host identity.
         try:
             resolved = _call_resolve_codex_seat(
                 api,
@@ -15584,7 +15616,7 @@ def resolve_codex_home(
     model: str | None = None,
     allow_unknown_explicit: bool = False,
 ) -> tuple[str | None, str | None]:
-    """Resolve one launch snapshot, refusing invalid explicit pins."""
+    """Resolve one launch snapshot for an explicit pin or an unpinned route."""
     home, account, _selected, _rejected = _resolve_codex_home_snapshot(
         project_root,
         explicit_account,
@@ -15593,6 +15625,35 @@ def resolve_codex_home(
         allow_unknown_explicit=allow_unknown_explicit,
     )
     return home, account
+
+
+def _resolve_codex_home_after_admission(
+    project_root: Path | str,
+    account: str | None,
+    dispatch_id: str,
+    *,
+    model: str | None = None,
+    allow_unknown_explicit: bool = False,
+    usage_rows: list[dict] | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve a home while reusing a fresh account admission result, if any."""
+    if usage_rows is None:
+        return resolve_codex_home(
+            project_root,
+            account,
+            dispatch_id,
+            model=model,
+            allow_unknown_explicit=allow_unknown_explicit,
+        )
+    home, effective_account, _selected, _rejected = _resolve_codex_home_snapshot(
+        project_root,
+        account,
+        dispatch_id,
+        model=model,
+        allow_unknown_explicit=allow_unknown_explicit,
+        usage_rows=usage_rows,
+    )
+    return home, effective_account
 
 
 def _prepare_codex_account_for_capacity(
@@ -15655,7 +15716,8 @@ def revalidate_codex_account_after_capacity(
     """Recheck the selected Codex account after admission and fail over once.
 
     The capacity lease already held by this dispatch is transferred to an
-    alternate account; this function never acquires a second lease.
+    alternate account only for an unpinned launch; this function never
+    acquires a second lease.
     """
     if _account_engine(getattr(args, "agent", "")) != "codex":
         return None
@@ -15677,45 +15739,59 @@ def revalidate_codex_account_after_capacity(
     if not chosen_account or chosen_account == "host":
         return chosen_account
 
-    probe_started = time.monotonic()
     usage_rows = _codex_usage_probe_rows(chosen_account)
-    probe_elapsed_s = time.monotonic() - probe_started
     reason = _codex_post_capacity_admission_reason(
         chosen_account,
         usage_rows=usage_rows,
     )
     if reason is None:
+        args._codex_post_capacity_pinned_refusal = False
+        args._codex_recent_usage_probe = (
+            chosen_account,
+            time.monotonic(),
+            usage_rows,
+        )
         return chosen_account
 
-    if (
-        reason == "health probe unknown or stale"
-        and explicit_account
-        and getattr(args, "occupied_worktree_forced", False)
-    ):
-        # Preserve the explicit operator override when the optional probe has
-        # no row; known quota walls still fail through the normal path below.
-        return chosen_account
-
-    if explicit_account:
-        # Preserve the detailed reset/health diagnostic used by pre-admission
-        # pin checks, while marking this as the no-spawn refusal path.
-        setattr(args, "_codex_post_capacity_pinned_refusal", True)
-        refreshed_rows = _refuse_walled_codex_account(
-            explicit_account,
+    resume_account = isinstance(pre_resolved, dict) or bool(
+        getattr(args, "parent_dispatch_id", None)
+    )
+    if explicit_account or resume_account:
+        if (
+            reason == "health probe unknown or stale"
+            and getattr(args, "occupied_worktree_forced", False)
+        ):
+            args._codex_post_capacity_pinned_refusal = False
+            args._codex_recent_usage_probe = (
+                chosen_account,
+                time.monotonic(),
+                usage_rows,
+            )
+            return chosen_account
+        args._codex_post_capacity_pinned_refusal = True
+        checked_rows = _refuse_walled_codex_account(
+            chosen_account,
             usage_rows=usage_rows,
-            probe_elapsed_s=probe_elapsed_s,
+            allow_unknown=bool(
+                getattr(args, "occupied_worktree_forced", False)
+            ),
         )
         refreshed_reason = _codex_post_capacity_admission_reason(
-            explicit_account,
-            usage_rows=refreshed_rows,
+            chosen_account,
+            usage_rows=checked_rows,
         )
         if refreshed_reason is not None:
             raise DispatchUsageError(
-                f"Codex account {explicit_account!r} became unusable after "
+                f"Codex account {chosen_account!r} became unusable after "
                 f"capacity admission: {refreshed_reason}; refusing pinned launch"
             )
-        setattr(args, "_codex_post_capacity_pinned_refusal", False)
-        return explicit_account
+        args._codex_post_capacity_pinned_refusal = False
+        args._codex_recent_usage_probe = (
+            chosen_account,
+            time.monotonic(),
+            checked_rows,
+        )
+        return chosen_account
 
     alternate, rejections = select_codex_account(
         model=getattr(args, "model", None),
@@ -16899,6 +16975,10 @@ def _proven_transient_local_pre_spawn(proc: subprocess.CompletedProcess) -> bool
     if "label in use" in blob:
         return True
     if "queue claim launch marker failed:" in blob:
+        return True
+    if proc.returncode == 75 and (
+        goalflight_worktree_pool.SeatPreparationDeadlineExceeded.prefix in blob
+    ):
         return True
     if (
         proc.returncode == 75
@@ -19296,7 +19376,9 @@ def _abandoned_lease_evidence(
                 "worker_identity"
             ) not in (None, {}):
                 return False, "lease_worker_identity_present"
-            if goalflight_capacity._pre_attach_claimant_liveness(lease) is not False:
+            if goalflight_capacity._prelaunch_claimant_liveness(
+                lease, record
+            ) != "dead":
                 return False, "lease_claimant_live_or_indeterminate"
             if not goalflight_capacity._terminal_worker_gone(
                 lease, terminal_projection
@@ -19429,7 +19511,7 @@ def _evaluate_abandoned_dispatch(
             "journal_terminal_state": terminal_attempt["terminal_state"],
         }
     if (
-        record.get("state") == "waiting_capacity"
+        record.get("state") in {"waiting_capacity", "starting"}
         and carrier.kind is ClaimCarrierKind.NONE
         and _record_proves_never_launched(
             record, [], allow_prepared_attempt=True
@@ -19899,7 +19981,12 @@ def reconcile_abandoned_dispatches(
                     if never_launched and (
                         post_status is not None
                         or post_status_evidence
-                        not in {"status_file_absent", "status_path_absent"}
+                        not in {
+                            "status_file_absent",
+                            "status_path_absent",
+                            "status_dispatch_mismatch",
+                            "status_unreadable:JSONDecodeError",
+                        }
                     ):
                         entries.append(
                             {
@@ -20260,7 +20347,6 @@ def _withdraw_liveness_preflight(
             ],
             allow_prepared_attempt=True,
         )
-        and status_sidecars_absent
         and not any(_queue_claim_worker_spawned(carrier) for carrier in carriers.values())
     )
     if never_launched:
@@ -21289,11 +21375,23 @@ def _cmd_release_seat(argv: list[str]) -> int:
                 goalflight_ledger.write_record(record)
             prepared: dict = {}
 
-            def prepare_release(path: Path) -> None:
+            def prepare_release(path: Path, lock_file) -> None:
                 plan = plan_for(root, record, ref)
                 if Path(plan["seat"]).resolve() != path.resolve():
                     raise _ReleaseSeatRefusal(
                         "seat_path_changed", "recorded worktree seat changed during release"
+                    )
+                stash, stashed_paths = goalflight_worktree_pool._stash_seat_reset_payload(
+                    path,
+                    prior_dispatch_id=args.dispatch_id,
+                    lock_file=lock_file,
+                    dispatch_id=str(args.dispatch_id),
+                    controller_label=record.get("controller_label"),
+                )
+                if stash is not None:
+                    logging.getLogger(__name__).warning(
+                        "worktree seat %s payload from previous occupant %s stashed at %s",
+                        path.name, args.dispatch_id, stash,
                     )
                 quarantine_ref = plan.get("quarantine_ref")
                 quarantine_paths = plan["quarantine_paths"]
@@ -21304,6 +21402,7 @@ def _cmd_release_seat(argv: list[str]) -> int:
                             seat_name=path.name,
                             abandoned_dispatch_id=args.dispatch_id,
                             precheck=plan["_precheck"],
+                            stashed_untracked_paths=stashed_paths,
                         )
                         if quarantine_ref:
                             record["worktree_quarantine_ref"] = quarantine_ref
@@ -21314,6 +21413,8 @@ def _cmd_release_seat(argv: list[str]) -> int:
                             base_commit=plan["head"],
                             keep_id=args.dispatch_id,
                         )
+                    except goalflight_worktree_pool.WorktreeSeatPayloadMoveRefused:
+                        raise
                     except (goalflight_worktree_pool.WorktreeSeatError, OSError) as exc:
                         raise _ReleaseSeatRefusal("quarantine_failed", str(exc)) from exc
                 if not goalflight_worktree_pool._remint_cow_flag_path().is_file():
@@ -29666,6 +29767,12 @@ def _build_acp_cfg(args, *, status_json: Path, base: Path | None = None):
         _codex_pre_resolved_account=getattr(
             args, "_codex_pre_resolved_account", None
         ),
+        _codex_resume_pre_resolved=getattr(
+            args, "_codex_resume_pre_resolved", None
+        ),
+        _codex_recent_usage_probe=getattr(
+            args, "_codex_recent_usage_probe", None
+        ),
         _codex_selected_account=getattr(args, "_codex_selected_account", None),
         _capacity_account=getattr(args, "_capacity_account", None),
         project_root=str(project_root),
@@ -29989,6 +30096,14 @@ def _forward_detached_launcher_signals(child_pid: int):
                 signal.signal(signum, handler)
 
 
+def _emit_acp_seat_deadline(dispatch_id: str, payload: dict) -> bool:
+    reason = str(payload.get("error") or "")
+    if not reason.startswith(goalflight_worktree_pool.SeatPreparationDeadlineExceeded.prefix):
+        return False
+    _emit_transient_dispatch_refusal(dispatch_id, reason)
+    return True
+
+
 def _run_acp_detached_launcher(
     args,
     *,
@@ -30020,6 +30135,28 @@ def _run_acp_detached_launcher(
     read_only_lock_path = getattr(args, "_read_only_resume_lock_path", None)
     if read_only_lock_path is not None:
         env[READ_ONLY_ALLOCATION_LOCK_PATH_ENV] = str(read_only_lock_path)
+    deadline = None
+    if getattr(args, "from_queue", False):
+        deadline = getattr(args, "_queue_launch_deadline", None)
+        if deadline is not None:
+            env[DRAIN_LAUNCH_DEADLINE_ENV] = repr(deadline)
+    else:
+        env.pop(DRAIN_LAUNCH_DEADLINE_ENV, None)
+        if (
+            capacity_wait_s == 0
+            and worktree_seat is None
+            and not _inherited_seat_lock_present()
+            and _dispatch_requires_captive_worktree(args)
+        ):
+            import goalflight_seat_cow
+
+            if goalflight_worktree_pool._remint_cow_flag_path().is_file():
+                prep_deadline = (
+                    time.monotonic() + goalflight_seat_cow._TEMPLATE_BUILD_FLAGGED_TIMEOUT_S
+                )
+            else:
+                prep_deadline = goalflight_seat_cow._population_deadline()
+            deadline = prep_deadline + goalflight_worktree_pool._SEAT_CLEANUP_RESERVE_S
     _apply_web_qa_env(env, args, _project_root(args))
     child_argv = [sys.executable, str(Path(__file__).resolve()), *_acp_detached_child_argv(args)]
     _mark_spawn_intent(args.dispatch_id)
@@ -30051,11 +30188,11 @@ def _run_acp_detached_launcher(
     _release_worktree_occupancy_lock(
         args, discard_registration=not occupancy_handoff_complete
     )
-    wait_s = max(20.0, float(capacity_wait_s) + 20.0)
-    deadline = time.time() + wait_s
+    if deadline is None:
+        deadline = time.monotonic() + max(20.0, float(capacity_wait_s) + 20.0)
     last_state = None
     with _forward_detached_launcher_signals(child_pid) as forwarded_signals:
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             record = _find_dispatch_record(args.dispatch_id)
             if record and (
                 getattr(args, "queue_launch_token", None) is None
@@ -30153,6 +30290,14 @@ def _run_acp_detached_launcher(
                     print(f"goalflight_dispatch: {status_payload['error']}", file=sys.stderr)
                     _release_redispatch_store_lock(args)
                     return 64
+                if (
+                    not child_alive
+                    and status_payload.get("dispatch_id") == args.dispatch_id
+                    and status_json.stat().st_mtime >= launcher_started
+                    and _emit_acp_seat_deadline(args.dispatch_id, status_payload)
+                ):
+                    _release_redispatch_store_lock(args)
+                    return 75
                 if str(last_state).startswith("blocked_capacity"):
                     if child_alive:
                         time.sleep(0.2)
@@ -30205,6 +30350,17 @@ def _run_acp_shape(args, *, base: Path, account_env: dict[str, str]) -> int:
         run_acp_dispatch,
     )
 
+    worker_env = dict(os.environ)
+    worker_env.update(account_env)
+    _apply_worker_git_maintenance_env(worker_env)
+    account_env.update(
+        {
+            key: value
+            for key, value in worker_env.items()
+            if key.startswith("GIT_CONFIG_")
+        }
+    )
+
     if not args.dispatch_id:
         args.dispatch_id = (
             _default_dispatch_id(args.agent)
@@ -30227,6 +30383,7 @@ def _run_acp_shape(args, *, base: Path, account_env: dict[str, str]) -> int:
     status_json = Path(args.status_json) if args.status_json else base / f"{args.dispatch_id}.status.json"
     cfg = _build_acp_cfg(args, status_json=status_json, base=base)
     cfg._dispatch_args = args
+    cfg._queue_launch_deadline = getattr(args, "_queue_launch_deadline", None)
     cfg._worker_scratch_dir = str(scratch_dir)
     env_remove = []
     if args.billing == "sub":
@@ -30292,6 +30449,8 @@ def _run_acp_shape(args, *, base: Path, account_env: dict[str, str]) -> int:
     if goalflight_compat.is_windows():
         with _temporary_env(account_env):
             payload = asyncio.run(run_acp_dispatch(cfg))
+        if _emit_acp_seat_deadline(cfg.dispatch_id, payload):
+            return 75
         if payload.get("status_launch_admission_deferred"):
             raise DispatchUsageError(
                 str(payload.get("error") or "wait for a status lock")
@@ -30366,6 +30525,8 @@ def _run_acp_shape(args, *, base: Path, account_env: dict[str, str]) -> int:
         or payload.get("error")
         or payload.get("reason")
     )
+    if _emit_acp_seat_deadline(cfg.dispatch_id, payload):
+        return 75
     if payload.get("status_launch_admission_deferred"):
         raise DispatchUsageError(
             str(payload.get("error") or "wait for a status lock")
@@ -32144,20 +32305,12 @@ def _main_impl(
                     reason="worktree_occupied",
                     state="failed_worktree",
                 )
-            # Probe-based account health follows path occupancy, so an occupied
-            # writer is recorded before a health refusal. The occupancy
-            # override's allow_unknown semantics stay on this path. A missing
-            # account home was already refused above, with no side effects.
+            # Account environment checks follow path occupancy so an occupied
+            # writer is recorded before a configuration or health refusal.
             try:
-                _resolve_account_env(args)
+                account_env = _resolve_account_env(args)
                 if getattr(args, "_codex_retry_home", None):
                     if getattr(args, "account", None):
-                        _refuse_walled_codex_account(
-                            str(args.account),
-                            allow_unknown=bool(
-                                getattr(args, "occupied_worktree_forced", False)
-                            ),
-                        )
                         retry_account = str(args.account)
                     else:
                         retry_account, retry_rejections = select_codex_account(
@@ -32192,8 +32345,11 @@ def _main_impl(
                 account_env = (
                     {}
                     if goalflight_compat.is_windows()
-                    else _resolve_launch_account_env(args)
+                    else account_env
                 )
+                if not goalflight_compat.is_windows():
+                    _guard_grok_seat_permission_mode(args, account_env)
+                    _apply_shared_worker_uv_cache_env(account_env)
             except DispatchUsageError as exc:
                 return _record_acp_prelaunch_refusal(
                     args,
@@ -32357,6 +32513,9 @@ def _main_impl(
         # capacity leases are durable; a refusal must not mint a checkout.
     except goalflight_worktree_pool.WorktreeSeatUnavailable as e:
         _emit_skipped_worktree_seat_failure(e, args)
+        if _is_cow_preparation_refusal(e):
+            _emit_transient_dispatch_refusal(args.dispatch_id, e)
+            return os.EX_TEMPFAIL
         print(f"goalflight_dispatch: {e}", file=sys.stderr)
         print(
             "goalflight_dispatch: refusing to git worktree add; "
@@ -32366,6 +32525,9 @@ def _main_impl(
         return 2
     except goalflight_worktree_pool.WorktreeSeatError as e:
         _emit_skipped_worktree_seat_failure(e, args)
+        if _is_cow_preparation_refusal(e):
+            _emit_transient_dispatch_refusal(args.dispatch_id, e)
+            return os.EX_TEMPFAIL
         print(f"goalflight_dispatch: worktree allocation error: {e}", file=sys.stderr)
         return 1
     except DispatchUsageError as e:
@@ -32543,10 +32705,6 @@ def _main_impl(
             args._codex_pre_resolved_home = pre_resolved_home
             args._codex_pre_resolved_account = pre_resolved_account
         if getattr(args, "_codex_retry_home", None) and getattr(args, "account", None):
-            _refuse_walled_codex_account(
-                str(args.account),
-                allow_unknown=bool(getattr(args, "occupied_worktree_forced", False)),
-            )
             args._codex_selected_account = str(args.account)
             args._capacity_account = str(args.account)
         else:
@@ -33142,6 +33300,7 @@ def _main_impl(
         # resolved environment here.
         env = dict(os.environ)
         env.update(account_env)
+        _apply_worker_git_maintenance_env(env)
         if args.agent == "muse":
             _apply_muse_worker_environment(env)
         if codex_dispatch_home is not None:
@@ -33659,6 +33818,10 @@ def _main_impl(
         final_state = "failed_worktree"
         final_reason = str(e)
         _emit_skipped_worktree_seat_failure(e, args)
+        if _is_cow_preparation_refusal(e):
+            queue_retryable_refusal = True
+            _emit_transient_dispatch_refusal(args.dispatch_id, e)
+            return os.EX_TEMPFAIL
         print(
             f"goalflight_dispatch: {e}; refusing to git worktree add",
             file=sys.stderr,
@@ -33680,6 +33843,12 @@ def _main_impl(
         _emit_permanent_dispatch_refusal(args.dispatch_id, e)
         print(f"goalflight_dispatch: {e}", file=sys.stderr, flush=True)
         return 64
+    except goalflight_worktree_pool.SeatPreparationDeadlineExceeded as e:
+        final_state = "failed_worktree"
+        final_reason = str(e)
+        queue_retryable_refusal = True
+        _emit_transient_dispatch_refusal(args.dispatch_id, e)
+        return 75
     except goalflight_worktree_pool.WorktreeSeatError as e:
         final_state = "failed_worktree"
         final_reason = str(e)
@@ -33687,6 +33856,10 @@ def _main_impl(
             args, final_reason
         )
         _emit_skipped_worktree_seat_failure(e, args)
+        if _is_cow_preparation_refusal(e):
+            queue_retryable_refusal = True
+            _emit_transient_dispatch_refusal(args.dispatch_id, e)
+            return os.EX_TEMPFAIL
         if final_reason.startswith("git rev-parse --git-path info/exclude failed"):
             if "git command timed out" in final_reason:
                 queue_retryable_refusal = True
@@ -34111,6 +34284,26 @@ def main(argv: list[str] | None = None, *, resume_plan: dict | None = None) -> i
         raise
     _emit_launch_failure_marker(result)
     return result
+
+
+def _trust_cloned_index_stat() -> None:
+    """Make git trust a CoW seat's copied index instead of re-reading every file.
+
+    A clonefile'd checkout keeps each file's size and mtime but gets a new inode and ctime. With git's default
+    stat checks, the first `git status` / `update-index --refresh` in the seat therefore re-hashes the WHOLE tree
+    (~1 GB for sample-tool, more for sample-repo) -- once per dispatch, which drove ~500 MB/s of disk reads across the
+    fleet. core.checkStat=minimal ignores inode/dev/uid and core.trustctime=false ignores ctime, so only size and
+    mtime are compared (measured 2026-12-13: status 754 ms -> 40 ms, zero files re-hashed). Passed through the
+    environment (GIT_CONFIG_COUNT), so it applies to this dispatcher's git calls and to the worker it launches,
+    without editing any repository's config. An existing GIT_CONFIG_COUNT from the caller is left alone.
+    """
+    if "GIT_CONFIG_COUNT" in os.environ:
+        return
+    os.environ.update({
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_0": "core.checkStat", "GIT_CONFIG_VALUE_0": "minimal",
+        "GIT_CONFIG_KEY_1": "core.trustctime", "GIT_CONFIG_VALUE_1": "false",
+    })
 
 
 if __name__ == "__main__":

@@ -771,15 +771,15 @@ def test_default_and_bodies_cli_paths_round_trip_subject(tmp_path: Path) -> None
         tmp_path,
         body,
         subject="Gate green",
-        dispatch_id="sample-repo",
+        dispatch_id="sample-loop",
     )
 
     headlines = _run_relay(tmp_path)
     assert headlines.returncode == 0, headlines.stderr
     assert headlines.stdout.splitlines() == [
-        f"sample-repo #1 [controller-notice] from {CONTROLLER_LABEL}: Gate green  (2048c)",
+        f"sample-loop #1 [controller-notice] from {CONTROLLER_LABEL}: Gate green  (2048c)",
         "bodies: re-run with --bodies",
-        "pending counts: sample-repo=1",
+        "pending counts: sample-loop=1",
     ]
     assert fragment not in headlines.stdout
 

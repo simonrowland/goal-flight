@@ -31,7 +31,7 @@ Read:
 2. Run the procedural harness (read-only; no queue edits, no commits):
 
 ```bash
-source ~/.config/opencode/litellm.env   # when using litellm/* models
+source ~/.config/goal-flight/litellm.env   # when using litellm/* models
 python3 <skill-root>/scripts/hosts/opencode/self_dispatch_test.py --json
 ```
 

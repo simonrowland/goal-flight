@@ -181,7 +181,7 @@ def test_scoped_queue_dir_does_not_populate_foreign_controller_entries(
     canon = _canonical_queue(tmp_path)
     private = tmp_path / "private-queue"
     private.mkdir()
-    own_root = tmp_path / "pm2-engine"
+    own_root = tmp_path / "ex2-engine"
     other_root = tmp_path / "other-project"
     own_root.mkdir()
     other_root.mkdir()
@@ -200,11 +200,11 @@ def test_scoped_queue_dir_does_not_populate_foreign_controller_entries(
         project_root=other_root,
         queue_path=foreign_path,
     )
-    own_id = "pm2-own-1"
+    own_id = "ex2-own-1"
     _write_queue_entry(
         private,
         own_id,
-        controller_label="pm2-engine",
+        controller_label="ex2-engine",
         project_root=own_root,
         extra={"not_before": "2099-01-01T00:00:00+00:00"},
     )
@@ -280,14 +280,14 @@ def test_scoped_dir_retains_foreign_controller_files_already_present(
     _canonical_queue(tmp_path)
     private = tmp_path / "private-queue"
     private.mkdir()
-    own_root = tmp_path / "pm2-engine"
+    own_root = tmp_path / "ex2-engine"
     other_root = tmp_path / "other-project"
     own_root.mkdir()
     other_root.mkdir()
     own_path = _write_queue_entry(
         private,
         "mine",
-        controller_label="pm2-engine",
+        controller_label="ex2-engine",
         project_root=own_root,
         extra={"not_before": "2099-01-01T00:00:00+00:00"},
     )
@@ -299,7 +299,7 @@ def test_scoped_dir_retains_foreign_controller_files_already_present(
         extra={"not_before": "2099-01-01T00:00:00+00:00"},
     )
     foreign_bytes = foreign_path.read_bytes()
-    monkeypatch.setenv("GOALFLIGHT_CONTROLLER_LABEL", "pm2-engine")
+    monkeypatch.setenv("GOALFLIGHT_CONTROLLER_LABEL", "ex2-engine")
 
     payload = _drain_json(
         ["--queue-dir", str(private), "--json"],
@@ -324,10 +324,10 @@ def test_dispatch_id_launches_only_named_entry(
     root = tmp_path / "proj"
     root.mkdir()
     keep = _write_queue_entry(
-        queue, "keep-me", controller_label="pm2-engine", project_root=root
+        queue, "keep-me", controller_label="ex2-engine", project_root=root
     )
     target = _write_queue_entry(
-        queue, "only-me", controller_label="pm2-engine", project_root=root
+        queue, "only-me", controller_label="ex2-engine", project_root=root
     )
     keep_bytes = keep.read_bytes()
     claimed: list[Path] = []
@@ -359,7 +359,7 @@ def test_canonical_restore_reports_created_not_silent(
     _write_restorable_ledger(
         tmp_path,
         dispatch_id,
-        controller_label="pm2-engine",
+        controller_label="ex2-engine",
         project_root=root,
         queue_path=target,
     )
@@ -372,7 +372,7 @@ def test_canonical_restore_reports_created_not_silent(
     assert payload["created"] >= 1, payload
     assert payload["relocated"] == 0, payload
     owners = (payload.get("queue_mutations") or {}).get("by_controller") or {}
-    assert owners.get("pm2-engine", {}).get("created", 0) >= 1, payload
+    assert owners.get("ex2-engine", {}).get("created", 0) >= 1, payload
 
 
 def test_text_drain_line_names_retained_and_owners(
@@ -387,13 +387,13 @@ def test_text_drain_line_names_retained_and_owners(
     path = _write_queue_entry(
         canon,
         foreign_id,
-        controller_label="pm2-reports",
+        controller_label="ex2-reports",
         project_root=other_root,
     )
     _write_restorable_ledger(
         tmp_path,
         foreign_id,
-        controller_label="pm2-reports",
+        controller_label="ex2-reports",
         project_root=other_root,
         queue_path=path,
     )
@@ -409,7 +409,7 @@ def test_text_drain_line_names_retained_and_owners(
     assert summary["created"] == 0
     assert summary["relocated"] == 0
     assert summary["retained"] >= 1
-    assert summary["retained_by_controller"].get("pm2-reports", 0) >= 1
+    assert summary["retained_by_controller"].get("ex2-reports", 0) >= 1
 
 
 def _capture_claims(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
@@ -430,12 +430,12 @@ def test_unlabelled_scoped_drain_retains_already_present_files(
     _canonical_queue(tmp_path)
     private = tmp_path / "private-queue"
     private.mkdir()
-    other_root = tmp_path / "pm2"
+    other_root = tmp_path / "ex2"
     other_root.mkdir()
     path = _write_queue_entry(
         private,
-        "pm2-leftover",
-        controller_label="pm2-engine",
+        "ex2-leftover",
+        controller_label="ex2-engine",
         project_root=other_root,
     )
     original = path.read_bytes()
@@ -448,7 +448,7 @@ def test_unlabelled_scoped_drain_retains_already_present_files(
     assert payload["launched"] == 0, payload
     assert payload["retained"] >= 1, payload
     assert any(
-        item.get("dispatch_id") == "pm2-leftover"
+        item.get("dispatch_id") == "ex2-leftover"
         and item.get("reason") == "unknown_invoker_label"
         for item in payload.get("details") or []
     ), payload["details"]
@@ -543,7 +543,7 @@ def test_unreadable_scoped_queue_json_is_retained_not_failed(
     _canonical_queue(tmp_path)
     private = tmp_path / "private-queue"
     private.mkdir()
-    broken = private / "battery.json"
+    broken = private / "sample-tool.json"
     broken.write_text("{truncated", encoding="utf-8")
     monkeypatch.setenv("GOALFLIGHT_CONTROLLER_LABEL", "gf-ctrl")
 
@@ -555,7 +555,7 @@ def test_unreadable_scoped_queue_json_is_retained_not_failed(
     assert payload["launched"] == 0, payload
     assert payload["failed"] == 0, payload
     assert any(
-        item.get("dispatch_id") == "battery"
+        item.get("dispatch_id") == "sample-tool"
         and item.get("reason") == "unreadable_queue_entry"
         for item in payload.get("details") or []
     ), payload["details"]
@@ -568,12 +568,12 @@ def test_scoped_drain_does_not_reconcile_foreign_claims(
     _canonical_queue(tmp_path)
     private = tmp_path / "private-queue"
     private.mkdir()
-    other_root = tmp_path / "pm2"
+    other_root = tmp_path / "ex2"
     other_root.mkdir()
     queued = _write_queue_entry(
         private,
-        "pm2-stale-claim",
-        controller_label="pm2-engine",
+        "ex2-stale-claim",
+        controller_label="ex2-engine",
         project_root=other_root,
     )
     claim = queued.with_name(f"{queued.name}.claimed-99-1")
@@ -594,5 +594,5 @@ def test_scoped_drain_does_not_reconcile_foreign_claims(
     )
     assert reconciled == [], payload
     assert claim.exists(), list(private.iterdir())
-    assert not list(private.glob("pm2-stale-claim.json")), list(private.iterdir())
+    assert not list(private.glob("ex2-stale-claim.json")), list(private.iterdir())
     assert payload["created"] == 0, payload

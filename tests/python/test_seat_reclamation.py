@@ -17,7 +17,13 @@ from unittest.mock import Mock
 
 import pytest
 
-from test_dispatch_worktree_pool import _make_repo, _git, _env, _dispatch_cmd
+from test_dispatch_worktree_pool import (
+    _make_repo,
+    _git,
+    _env,
+    _dispatch_cmd,
+    _seat_payload_stash,
+)
 import goalflight_dispatch as dispatch
 import goalflight_ledger as ledger
 import goalflight_worktree_pool as pool
@@ -614,7 +620,8 @@ def test_terminal_holder_pins_head_and_dirty_files(holder):
         refs = _git(repo, "for-each-ref", "--format=%(refname)", "refs/goalflight/keep/old/dirty-*").splitlines()
         assert len(refs) == 1
         assert _git(repo, "show", refs[0] + ":tracked.txt") == "dirty"
-        assert _git(repo, "show", refs[0] + ":new.txt") == "untracked"
+        stash = _seat_payload_stash(path, "old") / "payload"
+        assert (stash / "new.txt").read_text() == "untracked\n"
         assert _git(path, "status", "--porcelain") == ""
 
 
@@ -727,10 +734,11 @@ def test_ignored_collision_retains_seat(holder):
     collision.mkdir()
     (collision / "out.bin").write_text("must survive\n")
 
-    with pytest.raises(pool.WorktreeSeatResetRefused, match="ignored path"):
-        pool.acquire_worktree_seat(repo, "next")
-    assert (collision / "out.bin").read_text() == "must survive\n"
-    assert _git(path, "branch", "--show-current") == "worktree/old"
+    with pool.acquire_worktree_seat(repo, "next") as lease:
+        assert lease.path == path
+    stash = _seat_payload_stash(path, "old") / "payload"
+    assert (stash / "generated" / "out.bin").read_text() == "must survive\n"
+    assert (collision / "out.bin").read_text() == "base\n"
 
 
 def test_ignored_head_collision_retains_seat(holder):
@@ -747,21 +755,36 @@ def test_ignored_head_collision_retains_seat(holder):
     artifact.rmdir()
     artifact.write_text("must survive reset\n")
 
-    with pytest.raises(pool.WorktreeSeatResetRefused, match="ignored path"):
-        pool.acquire_worktree_seat(repo, "next")
-    assert artifact.read_text() == "must survive reset\n"
-    assert _git(path, "branch", "--show-current") == "worktree/old"
-    assert _git(
+    with pool.acquire_worktree_seat(repo, "next") as lease:
+        assert lease.path == path
+    stash = _seat_payload_stash(path, "old") / "payload"
+    assert (stash / "artifact").read_text() == "must survive reset\n"
+    assert not artifact.exists()
+    assert _git(path, "branch", "--show-current") == "worktree/next"
+    head_refs = _git(
         repo,
         "for-each-ref",
         "--format=%(refname)",
-        "refs/goalflight/keep/old",
-        "refs/heads/goalflight/quarantine",
-    ) == ""
+        "refs/goalflight/keep/old/head-*",
+    ).splitlines()
+    quarantine_refs = _git(
+        repo,
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/heads/goalflight/quarantine/s-1-old-*",
+    ).splitlines()
+    assert len(head_refs) == len(quarantine_refs) == 1
+    assert _git(repo, "show", head_refs[0] + ":artifact/file") == "tracked"
 
 
 @pytest.mark.parametrize(
-    ("ignore_pattern", "tracked_path", "ignored_path", "ignored_is_file", "reuses"),
+    (
+        "ignore_pattern",
+        "tracked_path",
+        "ignored_path",
+        "ignored_is_file",
+        "target_ignores",
+    ),
     [
         (
             "__pycache__/",
@@ -775,7 +798,7 @@ def test_ignored_head_collision_retains_seat(holder):
     ],
 )
 def test_ignored_paths_match_tree_collisions_exactly(
-    holder, ignore_pattern, tracked_path, ignored_path, ignored_is_file, reuses
+    holder, ignore_pattern, tracked_path, ignored_path, ignored_is_file, target_ignores
 ):
     repo, path, row = holder
     (path / ".gitignore").write_text(ignore_pattern + "\n")
@@ -791,7 +814,7 @@ def test_ignored_paths_match_tree_collisions_exactly(
     target = repo / tracked_path
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("target\n")
-    if reuses:
+    if target_ignores:
         (repo / ".gitignore").write_text(ignore_pattern + "\n")
         _git(repo, "add", ".gitignore", tracked_path)
     else:
@@ -805,15 +828,13 @@ def test_ignored_paths_match_tree_collisions_exactly(
         ignored.mkdir(parents=True)
         (ignored / "payload").write_text("must survive reset\n")
 
-    if reuses:
-        with pool.acquire_worktree_seat(repo, "next") as lease:
-            assert lease.path == path
-            assert ignored.exists()
+    with pool.acquire_worktree_seat(repo, "next") as lease:
+        assert lease.path == path
+    stashed = _seat_payload_stash(path, "old") / "payload" / ignored_path
+    if ignored_is_file:
+        assert stashed.read_text() == "must survive reset\n"
     else:
-        with pytest.raises(pool.WorktreeSeatResetRefused, match="ignored path"):
-            pool.acquire_worktree_seat(repo, "next")
-        assert ignored.exists()
-        assert _git(path, "branch", "--show-current") == "worktree/old"
+        assert (stashed / "payload").read_text() == "must survive reset\n"
 
 
 def test_ignored_descendant_survives_reset_when_rules_match(holder):
@@ -837,10 +858,14 @@ def test_ignored_descendant_survives_reset_when_rules_match(holder):
 
     with pool.acquire_worktree_seat(repo, "next") as lease:
         assert lease.path == path
-        assert ignored.read_bytes() == expected
+    assert (
+        _seat_payload_stash(path, "old")
+        / "payload"
+        / "docs/evidence/session/run-1/__pycache__/attempt.pyc"
+    ).read_bytes() == expected
 
 
-def test_ignored_path_tracked_at_target_still_refuses(holder):
+def test_ignored_path_tracked_at_target_is_stashed(holder):
     repo, path, row = holder
     ignore_rules = "docs/evidence/**/*.log\n"
     (path / ".gitignore").write_text(ignore_rules)
@@ -860,13 +885,16 @@ def test_ignored_path_tracked_at_target_still_refuses(holder):
     expected = b"seat bytes to preserve\n"
     ignored.write_bytes(expected)
 
-    with pytest.raises(pool.WorktreeSeatResetRefused, match="ignored path"):
-        pool.acquire_worktree_seat(repo, "next")
-    assert ignored.read_bytes() == expected
-    assert _git(path, "branch", "--show-current") == "worktree/old"
+    with pool.acquire_worktree_seat(repo, "next") as lease:
+        assert lease.path == path
+    assert (
+        _seat_payload_stash(path, "old")
+        / "payload"
+        / "docs/evidence/session/run-1/attempt.log"
+    ).read_bytes() == expected
 
 
-def test_ignored_path_not_ignored_by_target_rules_still_refuses(holder):
+def test_ignored_path_not_ignored_by_target_rules_is_stashed(holder):
     repo, path, row = holder
     ignore_file = path / "docs/evidence/session/.gitignore"
     ignore_file.parent.mkdir(parents=True)
@@ -892,10 +920,13 @@ def test_ignored_path_not_ignored_by_target_rules_still_refuses(holder):
             target=_git(repo, "rev-parse", "HEAD"),
         )
 
-    with pytest.raises(pool.WorktreeSeatResetRefused, match="ignored path"):
-        pool.acquire_worktree_seat(repo, "next")
-    assert ignored.read_bytes() == expected
-    assert _git(path, "branch", "--show-current") == "worktree/old"
+    with pool.acquire_worktree_seat(repo, "next") as lease:
+        assert lease.path == path
+    assert (
+        _seat_payload_stash(path, "old")
+        / "payload"
+        / "docs/evidence/session/run-1/attempt.log"
+    ).read_bytes() == expected
 
 
 def test_ignored_path_under_tracked_parent_is_refused(tmp_path, monkeypatch):
@@ -1050,10 +1081,11 @@ def test_casefolded_ignored_collision_retains_seat(holder):
     ignored = path / "foo"
     ignored.write_text("must survive\n")
 
-    with pytest.raises(pool.WorktreeSeatResetRefused, match="ignored path"):
-        pool.acquire_worktree_seat(repo, "next")
-    assert ignored.read_text() == "must survive\n"
-    assert _git(path, "branch", "--show-current") == "worktree/old"
+    with pool.acquire_worktree_seat(repo, "next") as lease:
+        assert lease.path == path
+    assert (
+        _seat_payload_stash(path, "old") / "payload" / "foo"
+    ).read_text() == "must survive\n"
 
 
 def test_retained_legacy_ring_seat_counts_toward_cap(holder):
@@ -1088,10 +1120,11 @@ def test_retained_legacy_ring_seat_counts_toward_cap(holder):
     collision.mkdir()
     (collision / "payload").write_text("must survive\n")
 
-    with pytest.raises(pool.WorktreeSeatResetRefused, match="all available worktrees"):
-        pool.acquire_worktree_seat(repo, "next")
+    with pool.acquire_worktree_seat(repo, "next") as lease:
+        assert lease.path == legacy_path
     assert not (repo / "worktrees" / "s-1").exists()
-    assert (collision / "payload").read_text() == "must survive\n"
+    stash = _seat_payload_stash(legacy_path, "old") / "payload"
+    assert (stash / "build" / "payload").read_text() == "must survive\n"
 
 
 @pytest.mark.parametrize("global_live", [False, True])
@@ -1492,9 +1525,11 @@ def test_ignored_listing_is_scoped_to_each_candidate_seat(tmp_path, monkeypatch)
     )
 
     with pool.acquire_worktree_seat(repo, "next") as lease:
-        assert lease.path == good_path
-    assert ignored_listing_cwds[:2] == [bad_path.resolve(), good_path.resolve()]
-    assert (collision / "x").read_text() == "must survive\n"
+        assert lease.path == bad_path
+    assert ignored_listing_cwds == [bad_path.resolve()]
+    assert (
+        _seat_payload_stash(bad_path, "bad") / "payload" / "build" / "x"
+    ).read_text() == "must survive\n"
 
 
 @pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
@@ -1755,7 +1790,9 @@ def test_clean_submodule_with_lfs_reuses_seat(holder, tmp_path):
         assert lfs_object.read_bytes() == b"submodule lfs\n"
 
 
-def test_quarantine_failure_skips_candidate_and_reuses_next(tmp_path, monkeypatch):
+def test_nested_untracked_repository_is_stashed_and_candidate_reused(
+    tmp_path, monkeypatch
+):
     monkeypatch.setenv("GOALFLIGHT_WORKTREES_PER_REPO", "2")
     repo = _make_repo(tmp_path)
     bad = pool.acquire_worktree_seat(repo, "bad")
@@ -1785,8 +1822,10 @@ def test_quarantine_failure_skips_candidate_and_reuses_next(tmp_path, monkeypatc
     )
 
     with pool.acquire_worktree_seat(repo, "next") as lease:
-        assert lease.path == good_path
-    assert nested.exists()
+        assert lease.path == bad_path
+    stashed_nested = _seat_payload_stash(bad_path, "bad") / "payload" / "nested"
+    assert (stashed_nested / ".git").is_dir()
+    assert not nested.exists()
     assert bad_path != good_path
 
 

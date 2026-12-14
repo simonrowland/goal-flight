@@ -337,8 +337,8 @@ def test_never_launched_attempt_does_not_block_parent_wip_pin(authority, tmp_pat
         (None, None, "", True),
         ({"worker_pid": 4242}, None, "", False),
         ({"worker_identity": {"pid": 4242, "start_token": "worker"}}, None, "", False),
-        ({"worker_cwd": "recorded-worker"}, None, "", False),
-        ({"worktree_seat": "s-1"}, None, "", False),
+        ({"worker_cwd": "recorded-worker"}, None, "", True),
+        ({"worktree_seat": "s-1"}, None, "", True),
         (None, {"worker_pid": 4242}, "", False),
         (None, None, "worker output\n", False),
     ],
@@ -354,7 +354,7 @@ def test_ownerless_drain_retry_record_redispatch_requires_no_worker_evidence(
           "dispatch_id": "example-dispatch-1",
           "epoch": "status-00000000000000000000000000000004",
           "liveness_state": "worker_dead",
-          "project_root": "/tmp/example-project",
+          "project_root": "/Users/me/Repos/sample-tool-v2",
               "reason": "partial_task_supersession",
           "reconciliation": {
             "checked_output": true,
@@ -369,7 +369,7 @@ def test_ownerless_drain_retry_record_redispatch_requires_no_worker_evidence(
           "shape": "bash",
               "state": "worker_dead",
           "terminal_marker": null,
-              "terminal_state": "worker_dead",
+          "terminal_state": "worker_dead",
           "task_ids": ["b-0001"],
           "updated_at": 1767225600,
           "worker_alive": false,
@@ -712,7 +712,7 @@ def test_production_record_requires_zero_journal_launch_epoch(
         def read_all(self, *_args):
             attempt = {
                 "attempt_id": record["attempt_id"],
-                "dispatch_id": "example-dispatch-2",
+                "dispatch_id": "production-never-launched-retry",
                 "lifecycle_state": D.goalflight_journal.ATTEMPT_TERMINAL,
                 "worker_instance_json": None,
                 "terminal_outcome_json": json.dumps({"terminal_state": "worker_dead"}),
@@ -801,17 +801,17 @@ def test_preworker_discard_token_is_inert_but_worker_evidence_is_not(
         ({"project_root": "different"}, False),
     ],
 )
-def test_real_pm2_sidecar_without_project_root_is_bound_by_ledger(
+def test_real_ex2_sidecar_without_project_root_is_bound_by_ledger(
     authority, tmp_path, monkeypatch, sidecar_change, expected
 ):
     root, _store, _records, _make_args = authority
-    dispatch_id = "pm2-failed-worktree-sidecar"
+    dispatch_id = "ex2-failed-worktree-sidecar"
     fixture_dir = ROOT / "tests" / "fixtures" / "never_launched"
     record = json.loads(
-        (fixture_dir / "example_failed_worktree_ledger.json").read_text(encoding="utf-8")
+        (fixture_dir / "pm2_failed_worktree_ledger.json").read_text(encoding="utf-8")
     )
     status_record = json.loads(
-        (fixture_dir / "example_failed_worktree_status.json").read_text(encoding="utf-8")
+        (fixture_dir / "pm2_failed_worktree_status.json").read_text(encoding="utf-8")
     )
     status_dir = tmp_path / "dispatch"
     status_dir.mkdir()

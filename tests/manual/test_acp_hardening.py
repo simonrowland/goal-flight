@@ -364,7 +364,7 @@ def run_fleet(results: list[dict]) -> None:
         print("SKIP fleet (need GOALFLIGHT_LIVE_SSH=1 and GOALFLIGHT_LIVE_FLEET=1)")
         return
     _fleet_reconcile_stale()
-    node = os.environ.get("GOALFLIGHT_FLEET_NODE", "studio-1.example")
+    node = os.environ.get("GOALFLIGHT_FLEET_NODE", "studio-1")
     print(f"== fleet auto-mode ({node}) ==")
     fleet_cases = [
         ("codex-acp", "openai/default", f"fleet/{node}/auto-codex"),

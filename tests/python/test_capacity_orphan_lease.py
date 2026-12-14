@@ -304,7 +304,7 @@ def test_old_machine_ids_are_reclaimed_from_file_before_first_load() -> None:
     }
     state = {
         "schema": cap.SCHEMA,
-        "machine_id": "sample-workstation.local:arm64",
+        "machine_id": "example-host.local:arm64",
         "leases": leases,
         "cooldowns": {},
     }

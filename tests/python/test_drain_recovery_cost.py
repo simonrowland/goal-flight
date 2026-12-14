@@ -15,7 +15,7 @@ makes ``read_records_n`` scale with N_claimed. Dropping the durable
 ``_reconcile_claim_transaction`` for every corpse.
 
 Tests isolate state under pytest's tmp_path. They never touch the live shared
-queue under the test temporary directory.
+queue at /tmp/goal-flight-501/dispatch-queue.
 """
 
 from __future__ import annotations

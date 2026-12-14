@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 from datetime import datetime, timedelta, timezone
 import errno
+import hashlib
 import json
 import logging
 import math
@@ -46,6 +47,7 @@ STEER_HOOK_MAX_MAILBOX_BYTES = 256 * 1024
 STEER_HOOK_LOCK_TIMEOUT_SECS = 0.05
 MAX_STEER_ROW_OVERHEAD_BYTES = 64 * 1024
 _LOGGER = logging.getLogger(__name__)
+_WARNED_STEER_CORRUPTION_HASHES: set[tuple[str, str]] = set()
 LEGACY_STEER_KIND_ALIASES = {
     "steer": STEERING_KIND,
     "user_confirm_reply": USER_CONFIRM_KIND,
@@ -286,18 +288,25 @@ def _parse_steer_carrier(
         except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             reason = f"invalid steer JSON: {type(exc).__name__}: {exc}"
             location = str(path)
+            quarantine_created = False
+            corruption_hash = hashlib.sha256(raw_line).hexdigest()
             if quarantine_errors:
-                row = messages.record_carrier_quarantine(
+                row, quarantine_created = messages.record_carrier_quarantine(
                     path,
                     line_offset,
                     reason,
                     raw_line,
                 )
                 location = str(row["path"])
-            print(
-                f"WARNING: carrier corruption: {location}:{line_no}: {reason}",
-                file=sys.stderr,
-            )
+            warning_key = (location, corruption_hash)
+            if warning_key not in _WARNED_STEER_CORRUPTION_HASHES and (
+                quarantine_created or not quarantine_errors
+            ):
+                print(
+                    f"WARNING: carrier corruption: {location}:{line_no}: {reason}",
+                    file=sys.stderr,
+                )
+            _WARNED_STEER_CORRUPTION_HASHES.add(warning_key)
     return entries
 
 
@@ -412,9 +421,10 @@ def append_steer_entry(
         path,
         lock_timeout_secs=lock_timeout_secs,
     ) as carrier:
+        existing_bytes = carrier.read_bytes()
         existing = _parse_steer_carrier(
             carrier.path,
-            carrier.read_bytes(),
+            existing_bytes,
             quarantine_errors=True,
         )
         if validate_existing is not None:
@@ -489,7 +499,7 @@ def append_steer_entry(
                 json.dumps(entry, allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 + "\n"
             ).encode("utf-8")
-        carrier.append_bytes(encoded)
+        carrier.append_bytes(encoded, newline_if_unterminated=True)
         return entry
 
 
@@ -563,7 +573,7 @@ def append_message_view(
         ):
             import goalflight_messages
 
-            refusal = goalflight_messages._plain_steer_confirm_refusal(
+            refusal = goalflight_messages._plain_steer_wait_refusal(
                 dispatch_id,
                 str(payload.get("text") or ""),
                 entries=entries,
@@ -2042,11 +2052,49 @@ def active_worker_wait(
     return None
 
 
+def active_worker_waits(
+    entries: list[dict],
+    *,
+    dispatch_id: str,
+    worker_pid: int | None = None,
+    worker_pgid: int | None = None,
+) -> list[dict]:
+    """Return every valid unsettled wait owned by the tracked worker."""
+    waits: list[dict] = []
+    seen_wait_ids: set[str] = set()
+    for arm in entries:
+        if (
+            arm.get("direction", TO_WORKER) != TO_CONTROLLER
+            or arm.get("kind") != WORKER_WAIT_STARTED_KIND
+            or arm.get("dispatch_id") != dispatch_id
+        ):
+            continue
+        wait_id = str(arm.get("question_id") or "")
+        if not wait_id or wait_id in seen_wait_ids:
+            continue
+        seen_wait_ids.add(wait_id)
+        selected_entries = [
+            entry
+            for entry in entries
+            if entry.get("kind") != WORKER_WAIT_STARTED_KIND or entry is arm
+        ]
+        active = active_worker_wait(
+            selected_entries,
+            dispatch_id=dispatch_id,
+            worker_pid=worker_pid,
+            worker_pgid=worker_pgid,
+        )
+        if active is not None:
+            waits.append(active)
+    return waits
+
+
 def wait_for_worker_entries(
     path: Path,
     *,
     dispatch_id: str,
     acked_seqs: set[int],
+    worker_tail_path: Path | None = None,
     consumed_reply_receipts: set[tuple[str, int]] | None = None,
     question_kind: str,
     question_text: str,
@@ -2089,6 +2137,16 @@ def wait_for_worker_entries(
 
     deadline: float | None = None
     question_request: dict | None = None
+    initial_entries = read_steer_entries_read_only(path)
+    initial_seq = max(
+        (
+            int(entry["seq"])
+            for entry in initial_entries
+            if isinstance(entry.get("seq"), int)
+            and not isinstance(entry.get("seq"), bool)
+        ),
+        default=0,
+    )
 
     def remaining_secs() -> float:
         return max(0.0, deadline - active_monotonic()) if deadline is not None else timeout_secs
@@ -2128,6 +2186,14 @@ def wait_for_worker_entries(
         }
         if wait_id:
             result["wait_id"] = wait_id
+            result["superseded"] = _worker_wait_superseded(
+                path,
+                dispatch_id=dispatch_id,
+                wait_id=wait_id,
+                after_seq=initial_seq,
+                acked_seqs=acked_seqs,
+                worker_tail_path=worker_tail_path,
+            )
             write_worker_question_settlement(
                 outbox_dir,
                 dispatch_id=dispatch_id,
@@ -2191,6 +2257,17 @@ def wait_for_worker_entries(
             or not isinstance(arm_context, dict)
             or prior_request["question_kind"] != arm_context.get("question_kind")
             or prior_request["question"] != arm_context.get("question_text")
+            or reply.get("reply_to") != prior_wait_id
+        ):
+            return None
+        reply_awake_ns = reply.get("awake_mono_ns")
+        deadline_awake_ns = arm_context.get("deadline_awake_mono_ns")
+        if (
+            not isinstance(reply_awake_ns, int)
+            or isinstance(reply_awake_ns, bool)
+            or not isinstance(deadline_awake_ns, int)
+            or isinstance(deadline_awake_ns, bool)
+            or reply_awake_ns > deadline_awake_ns
         ):
             return None
         if supersede_wait_id:
@@ -2216,7 +2293,6 @@ def wait_for_worker_entries(
         question_request = prior_request
         return deliver_reply(reply, prior_wait_id, recovered=True)
 
-    initial_entries = read_steer_entries_read_only(path)
     if resume_wait_id:
         try:
             raw_request = json.loads(
@@ -2440,6 +2516,60 @@ def acked_steer_seqs(record: dict) -> set[int]:
             if match:
                 acked.add(int(match.group(1)))
     return acked
+
+
+def _worker_wait_superseded(
+    path: Path,
+    *,
+    dispatch_id: str,
+    wait_id: str,
+    after_seq: int,
+    acked_seqs: set[int],
+    worker_tail_path: Path | None,
+) -> bool:
+    """Whether the worker acknowledged a later controller entry."""
+    try:
+        entries = read_steer_entries_read_only(path)
+    except OSError:
+        return False
+    except Exception as exc:
+        if not is_carrier_error(exc):
+            raise
+        return False
+
+    arm = next(
+        (
+            entry
+            for entry in reversed(entries)
+            if entry.get("direction", TO_CONTROLLER) == TO_CONTROLLER
+            and entry.get("kind") == WORKER_WAIT_STARTED_KIND
+            and entry.get("dispatch_id") == dispatch_id
+            and entry.get("question_id") == wait_id
+        ),
+        None,
+    )
+    if arm is not None:
+        arm_seq = arm.get("seq")
+        if isinstance(arm_seq, int) and not isinstance(arm_seq, bool):
+            after_seq = max(after_seq, arm_seq)
+
+    acknowledged = set(acked_seqs)
+    if worker_tail_path is not None:
+        acknowledged.update(
+            acked_steer_seqs({"stdout_path": str(worker_tail_path)})
+        )
+    for entry in entries:
+        seq = entry.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq <= after_seq:
+            continue
+        if (
+            entry.get("direction", TO_WORKER) == TO_WORKER
+            and entry.get("kind") in {STEERING_KIND, "message"}
+            and entry.get("dispatch_id") == dispatch_id
+            and seq in acknowledged
+        ):
+            return True
+    return False
 
 
 def list_steer_messages(dispatch_id: str, record: dict) -> int:

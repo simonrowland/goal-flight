@@ -985,10 +985,11 @@ def test_many_packs_repack_real_git_and_preserve_recent_unreachable_objects(
 
     packs_before = ci_node._mirror_pack_count(mirror)
     assert packs_before > 4
-    with ci_node._repo_pool_lock(managed, "goal-flight", deadline=time.monotonic() + 30) as (
+    deadline = time.monotonic() + ci_node.MIRROR_GC_TIMEOUT_SECONDS + 30
+    with ci_node._repo_pool_lock(managed, "goal-flight", deadline=deadline) as (
             _locked_root, lock_fd):
         maintenance = ci_node._repo_git_maintenance(
-            mirror, lock_fd, env=None, run=None, deadline=time.monotonic() + 30,
+            mirror, lock_fd, env=None, run=None, deadline=deadline,
         )
 
     assert isinstance(maintenance, str)

@@ -8,8 +8,8 @@ Three signals are unioned (see `protocols/state-handoff.md` activation
 contract):
 
 1. `state:` field in the newest `docs-private/goal-queue-*.md` frontmatter.
-2. Dispatch ledger active leases scoped to this project_root (via
-   `scripts/goalflight_capacity.py status`).
+2. Dispatch ledger active leases scoped to this project_root (via the
+   read-only capacity status view).
 3. Newest `docs-private/RESUME-NOTES-*.md` "state" line (if present).
 
 A session id ties an orchestrator invocation to the run. The id lives in
@@ -2883,8 +2883,12 @@ def aggregate_status(project_root: Path, *, ttl_days: int = 7) -> dict:
         active = None
     else:
         active = False
-    backlog_counts, backlog_error = _task_backlog_counts(project_root)
-    ready_frontier, ready_frontier_error = _ready_frontier(project_root)
+    (
+        backlog_counts,
+        backlog_error,
+        ready_frontier,
+        ready_frontier_error,
+    ) = _task_status_views(project_root)
     owner_alerts: list[str] = []
     try:
         roster = controller_roster(project_root)
@@ -2926,25 +2930,30 @@ def aggregate_status(project_root: Path, *, ttl_days: int = 7) -> dict:
     }
 
 
-def _task_backlog_counts(project_root: Path) -> tuple[dict[str, int] | None, str | None]:
-    # Read through the canonical store, not the in-tree export: the export can be
-    # absent/stale (e.g. a sync race removed it) while the durable store is intact.
-    # goalflight_task.list() reads canonical and returns [] for an absent store.
+def _task_status_views(
+    project_root: Path,
+) -> tuple[
+    dict[str, int] | None,
+    str | None,
+    dict[str, object] | None,
+    str | None,
+]:
+    # Read the canonical task store once for both status views. The in-tree
+    # export can be absent or stale after a sync race.
     tasks_path = project_root / "docs-private" / "tasks.jsonl"
     try:
         if str(ROOT) not in sys.path:
             sys.path.insert(0, str(ROOT))
         import goalflight_task
 
-        rows = goalflight_task.list(project_root=project_root)
+        rows = goalflight_task.TaskStore(project_root).derived_rows()
     except goalflight_task.TaskError as exc:
-        # A present-but-unreadable store degrades to a counted absence with the
-        # reason surfaced; it must not crash session status. TaskError cannot
-        # live in _EXPECTED_OPTIONAL_ERRORS because goalflight_task imports
-        # lazily inside this function.
-        return None, f"{tasks_path}: {exc}"
+        # A present-but-unreadable store stays unknown in both projections.
+        error = f"{tasks_path}: {exc}"
+        return None, error, None, error
     except _EXPECTED_OPTIONAL_ERRORS as exc:
-        return None, f"{tasks_path}: {exc}"
+        error = f"{tasks_path}: {exc}"
+        return None, error, None, error
 
     def done_reviewed(row: dict) -> bool:
         return row.get("done_reviewed") is True or (row.get("kind") == "decision" and row.get("done") is True)
@@ -2959,34 +2968,22 @@ def _task_backlog_counts(project_root: Path) -> tuple[dict[str, int] | None, str
             continue
         if row.get("derived_status") == "waiting":
             counts["blocked"] += 1
-    return counts, None
-
-
-def _ready_frontier(project_root: Path) -> tuple[dict[str, object] | None, str | None]:
-    # Read through the canonical store, not the in-tree export (which can be
-    # absent/stale after a sync race); next_frontier() reads canonical.
-    tasks_path = project_root / "docs-private" / "tasks.jsonl"
-    try:
-        if str(ROOT) not in sys.path:
-            sys.path.insert(0, str(ROOT))
-        import goalflight_task
-
-        rows = goalflight_task.TaskStore(project_root).next_frontier()
-    except goalflight_task.TaskError as exc:
-        # Same degradation contract as _task_backlog_counts above.
-        return None, f"{tasks_path}: {exc}"
-    except _EXPECTED_OPTIONAL_ERRORS as exc:
-        return None, f"{tasks_path}: {exc}"
-    if not rows:
-        return {"count": 0}, None
-    top = rows[0]
+    frontier = goalflight_task._next_frontier_from_rows(rows)
+    if not frontier:
+        return counts, None, {"count": 0}, None
+    top = frontier[0]
     prompt_path = top.get("prompt_path")
-    return {
-        "count": len(rows),
-        "top_id": str(top.get("id") or ""),
-        "top_title": str(top.get("title") or ""),
-        "prompt_path": prompt_path if isinstance(prompt_path, str) and prompt_path else None,
-    }, None
+    return (
+        counts,
+        None,
+        {
+            "count": len(frontier),
+            "top_id": str(top.get("id") or ""),
+            "top_title": str(top.get("title") or ""),
+            "prompt_path": prompt_path if isinstance(prompt_path, str) and prompt_path else None,
+        },
+        None,
+    )
 
 
 def _post_resume_nudge(project_root: Path) -> None:
@@ -3074,8 +3071,7 @@ def _resume_notes_active(notes_path: Path | None, *, ttl_days: int = 7) -> tuple
 
 
 def _active_leases_for(project_root: Path) -> tuple[list[dict] | None, str | None]:
-    """Call goalflight_capacity.py status --json, return active leases
-    whose project_root matches ours.
+    """Read the capacity status view, scoped to this project.
 
     ``(leases, None)`` is a measured read — possibly a measured zero.
     ``(None, error)`` is a failed read: UNKNOWN, never zero. Zero is an
@@ -3083,24 +3079,16 @@ def _active_leases_for(project_root: Path) -> tuple[list[dict] | None, str | Non
     probe must stay distinguishable from a measured empty.
     """
     try:
-        import subprocess
+        import goalflight_capacity
 
-        out = subprocess.run(
-            [goalflight_compat.python_executable(), str(ROOT / "scripts/goalflight_capacity.py"), "status", "--json"],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
-        if out.returncode != 0:
-            return None, f"capacity status exited {out.returncode}"
-        data = json.loads(out.stdout or "{}")
-    except (subprocess.SubprocessError, json.JSONDecodeError, OSError) as exc:
+        # Match the read-only status command while keeping its 10 s lock bound.
+        with goalflight_capacity.StateLock(timeout_s=10.0):
+            data = goalflight_capacity.load_state()
+        goalflight_capacity.prune_state(data)
+        goalflight_capacity.reclaim_stale_leases(data)
+        active = goalflight_capacity.active_leases(data)
+    except Exception as exc:
         return None, f"capacity status unreadable: {type(exc).__name__}"
-    # capacity status JSON: `{"active": [<lease>, ...]}` already filtered.
-    active = data.get("active") or []
     target = str(project_root.resolve())
     matched: list[dict] = []
     for lease in active:

@@ -174,7 +174,7 @@ slot siblings on every lease, including in-place updates and re-mints. Names
 cannot be
 `.`, `..`, `retained`, or the configured `checkout_basename`.
 
-Sample-Project can use command-specific PR and nightly suites with an excerpt like
+Sample-sim can use command-specific PR and nightly suites with an excerpt like
 this (merge the keys into its existing config; this is documentation only).
 Keep its existing checkout name and replace the sibling target with the actual
 absolute path on each eligible box:
@@ -183,7 +183,7 @@ absolute path on each eligible box:
 {
   "checkout_basename": "checkout",
   "boxes": {
-    "example-gate": {
+    "ci-gate": {
       "min_free_gib": 55,
       "seat_sibling_links": {
         "Sample-App": "/Users/ci/Repos/Sample-App"
@@ -194,13 +194,13 @@ absolute path on each eligible box:
     "pytest_workers_cap": 6,
     "self_cap": 6,
     "command_overrides": {
-      "sample-project-pr": {
+      "sample-sim-pr": {
         "whole_suite": true,
         "pytest_args": ["-n", "6", "--dist", "loadgroup", "-m", "not nightly"],
         "wall_timeout_seconds": 12600,
         "exclusive_per_box": true
       },
-      "sample-project-nightly": {
+      "sample-sim-nightly": {
         "whole_suite": true,
         "pytest_args": ["-n", "6", "--dist", "loadgroup", "-m", "nightly"],
         "wall_timeout_seconds": 21600,
@@ -214,7 +214,7 @@ absolute path on each eligible box:
 Invoke one tier with a bare pytest command, for example:
 
 ```shell
-"$GOALFLIGHT_REMOTE_RUN" --kind gate --cmd-id sample-project-pr -- python3 -m pytest
+"$GOALFLIGHT_REMOTE_RUN" --kind gate --cmd-id sample-sim-pr -- python3 -m pytest
 ```
 
 The train or controller runs the consumer-wide matched pair once, after the
@@ -371,9 +371,9 @@ Roll out protocol v5 in this order:
    Per-lease node jobs share the label prefix; they are not the controller
    daemon and must not be restarted for this rollout.
 4. The next SSH operation installs the v5 node helper by content hash.
-5. Verify remote health on each Studio before resuming dispatch. No Studio-side
-   service restart is needed because the node helper is shipped by content hash
-   on the next SSH operation. At deploy time,
+5. Verify v5 health and the pinned-address host-key check on each Studio before
+   resuming dispatch. No Studio-side service restart is needed because the node
+   helper is shipped by content hash on the next SSH operation. At deploy time,
    check whether the deployed train line has a resident node service; if it does,
    identify and update or restart that service as part of the rollout.
 
@@ -396,10 +396,11 @@ ships.
 
 Every operation response emitted by the installed node helper carries
 `protocol_version: 5`. Version 5 retains the `bundle-basis`
-operation from v4, records the measured hostname in health responses and
-leases, and verifies the returned lease identity before work starts. The
-controller rejects a version mismatch or an unversioned legacy response with a
-protocol error. It never falls back to shipping the
+operation from v4, adds the SSH peer address to health responses, and persists
+the measured hostname and peer address on each lease. Admission pins subsequent
+SSH operations to that address and checks the returned lease identity before
+starting work. The controller rejects a version mismatch or an unversioned
+legacy response with a protocol error. It never falls back to shipping the
 helper inline or accepting full stdout/stderr bodies. The node rejects requests
 that do not name version 5. Enqueue requests
 carry the controller's configured `daemon.poll_seconds`. After admission, the
@@ -407,10 +408,21 @@ holder waits for `command.json` for the basis lookup (30 seconds), bundle
 preparation (300 seconds), bundle upload (300 seconds), and a polling margin of
 `max(30, 2 × poll_seconds + 10)` seconds. These bounds match the controller's
 local bundle operations without extending the admission budget. Direct SSH
-control operations may reuse an established connection when available. Source
-bundle uploads and explicit stdout/stderr fetches use fresh connections, keeping
-bulk transfers separate from small control RPCs. Inline status tails remain
-bounded by the configured cap
+transports use `ControlMaster=auto` and
+`ControlPersist=5m`. Each configured box
+gets a socket key derived from its name and exact `remote_exec` argv template;
+the box configuration defines connection identity. SSH setup edits during a
+session may reuse the existing master until it expires after five idle minutes.
+Socket files live in the current user's mode-0700 `/tmp/gf-ssh-<uid>` directory
+and use a 16-hex digest name. If the directory is unsafe or the path reaches the
+104-byte macOS socket limit, the controller logs the reason and runs SSH without
+multiplexing. Bulk transfers never use the shared master: source bundle uploads
+(`transfer_bundle` and streamed `submit`) and explicit stdout/stderr `fetch`
+downloads set `ControlMaster=no`, `ControlPersist=no`, and `ControlPath=none`
+while retaining the pinned destination and host-key identity. Large bodies on a
+shared master can be throttled by other sessions and consume the server's
+per-connection session limit; a fresh connection keeps bulk bytes separate from
+small control RPCs. Inline status tails remain bounded by the configured cap
 (64 KiB per stream), and the protocol has no separate artifact download path.
 
 Controller status checks for queued runs and active workloads honor
@@ -567,16 +579,23 @@ Admission is allowed while either measured CPU use is below 95% or load1 is
 below twice the physical core count, provided a token is free and the host
 memory/CPU floor does not refuse capacity. A box is full only when CPU use is
 at least 95% and load1 is at least twice the physical core count. This is the
-owner rule (2026-10-19). The checked-in 28-core example config sets each token
+owner rule (2026-10-19). The checked-in 28-core Studio config sets each token
 cap to 28; project configs may set a different cap. Box choice ranks
 eligible measured headroom and rotates ties across boxes. The configured
-server is verified during placement. The work-creating RPC and admitted
-follow-up operations stay pinned to the measured SSH peer address from that
-verification. Control operations also check the expected hostname.
-Verification failures refuse the run. Receipts retain the expected and measured
-hostnames. On completion, the daemon verifies that the status sample and
-receipt agree on the measured hostname, then retains the receipt if that host
-differs from the expected one.
+expected hostname is required and checked during placement probes. The health
+response also reports the server-side address from that SSH connection's
+`SSH_CONNECTION`; the controller pins enqueue, status, start, watch,
+cancellation, cleanup, re-attach, and reap operations to that address. The
+SSH transport compares `ssh -G` output for the configured alias and pinned
+address using the `remote_exec` options on both sides of `{host}`. A difference
+in any effective option other than `hostname`, `hostkeyalias`, `controlpath`,
+`controlmaster`, or `controlpersist` refuses the pin; the pinned command sets
+the latter four options itself. Pinned connections preserve verification of the
+configured server; verification failures refuse the run. The enqueue lease must
+report the same measured hostname and peer address before the controller starts
+work. On completion,
+the daemon verifies that the status sample and receipt agree on the measured
+hostname, then retains the receipt if that host differs from the expected one.
 The receipt records `box_id` and `expected_hostname` for the admitted placement
 and `measured_hostname` for the host that ran it. Python, Node, and Git
 are checked before admission; a missing tool makes the box ineligible.
@@ -591,6 +610,28 @@ into its lease scratch directory, installs the checkout editable with
 receipt records whether the private environment used an APFS clone or a full
 copy fallback. Receipts expose each active exact version or Git commit under
 `pinned_packages`, with the installed version or commit and a match flag.
+
+Projects can define named non-pytest command profiles in
+`runner.command_profiles`. Each command ID maps to exactly two argv items: a
+Python interpreter and a script path relative to the checkout. A caller must
+provide that prefix exactly and may append arguments. The script is resolved
+inside the prepared checkout and runs through the same seat and lease path as a
+pytest command. Its receipt reports the exit code and captured stdout and
+stderr paths; it omits JUnit counts. The exit code determines pass or fail.
+
+```json
+{
+  "runner": {
+    "command_profiles": {
+      "validate_sources": [
+        "python3",
+        "source-ops/tools/validate_sources.py"
+      ]
+    }
+  }
+}
+```
+
 Each box and repo has one bare mirror under
 `<managed-root>/repos/<repo>/mirror.git`, immutable base trees under
 `bases/<commit>`, and an atomic `bases/current` commit pointer. Seats persist
@@ -702,9 +743,9 @@ second waits for its receipt and confirms the process exited:
 ```sh
 NODE_HELPER='<managed-root>/helpers/remote-ci/goalflight_remote_ci_node-<sha>.py'
 MANAGED_ROOT='<managed-root>'
-TEST_ID=$(ssh example-box-1 "python3 '$NODE_HELPER' survival-test --managed-root '$MANAGED_ROOT' launch" \
+TEST_ID=$(ssh ci-host "python3 '$NODE_HELPER' survival-test --managed-root '$MANAGED_ROOT' launch" \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["test_id"])')
-ssh example-box-1 "python3 '$NODE_HELPER' survival-test --managed-root '$MANAGED_ROOT' verify '$TEST_ID'"
+ssh ci-host "python3 '$NODE_HELPER' survival-test --managed-root '$MANAGED_ROOT' verify '$TEST_ID'"
 ```
 
 Finding: remote worker dispatch started on a Studio may still need a GUI login

@@ -141,7 +141,7 @@ to `--dispatch-id`.
 
 Copy project `opencode.json` into `<workdir>` when testing outside the
 repo (set `"snapshot": false` on large trees). Requires LiteLLM env
-(`LITELLM_API_KEY` or `source ~/.config/opencode/litellm.env`).
+(`LITELLM_API_KEY` or `source ~/.config/goal-flight/litellm.env`).
 
 For structured turn boundaries and tool events, prefer `opencode acp`
 (see `adapters/opencode.json` and `docs/hosts/opencode.md`).

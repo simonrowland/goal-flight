@@ -648,7 +648,7 @@ def resolve_project_root(value: str | None = None) -> Path:
     EXPLICIT root (``--project-root <path>`` or ``GOALFLIGHT_PROJECT_ROOT``) got
     only ``_strip_managed_worktree``, which strips this tool's own
     ``.claude/worktrees/...`` layout and nothing else, so an operator's worktree
-    (``~/worktrees/bt-verify``, ``~/Repos/sample-repo-dofgran``) resolved to itself and
+    (``~/worktrees/bt-verify``, ``~/Repos/sample-loop-feature``) resolved to itself and
     was handed its own task store. Each fork then minted its own id sequence, so
     the same ``b-1141`` named different rows in different worktrees and ids cited
     between controllers pointed at the wrong work.
@@ -2592,6 +2592,22 @@ def _matches_canned_status(row: dict[str, Any], status: str | None) -> bool:
     raise TaskError(f"unknown list status {status!r}; expected one of {', '.join(sorted(CANNED_LIST_STATUSES))}")
 
 
+def _next_frontier_from_rows(
+    rows: list[dict[str, Any]], *, lane: str | None = None,
+) -> list[dict[str, Any]]:
+    if lane is not None:
+        _validate_lane_arg(lane)
+    return [
+        row
+        for row in rows
+        if row.get("kind", "task") in {"task", "bug"}
+        and row.get("derived_status") == "pending"
+        and row.get("lane") not in RESERVED_LANES
+        and (lane is None or row.get("lane") == lane)
+        and _latest_dispatch_breadcrumb(row) is None
+    ]
+
+
 def _coerce_query(query: Any = None, **overrides: Any) -> dict[str, Any]:
     if query is None:
         out: dict[str, Any] = {}
@@ -3461,17 +3477,7 @@ class TaskStore:
         return [row for row in rows if matches(row)]
 
     def next_frontier(self, *, lane: str | None = None) -> list[dict[str, Any]]:
-        if lane is not None:
-            _validate_lane_arg(lane)
-        return [
-            row
-            for row in self.derived_rows()
-            if row.get("kind", "task") in {"task", "bug"}
-            and row.get("derived_status") == "pending"
-            and row.get("lane") not in RESERVED_LANES
-            and (lane is None or row.get("lane") == lane)
-            and _latest_dispatch_breadcrumb(row) is None
-        ]
+        return _next_frontier_from_rows(self.derived_rows(), lane=lane)
 
     def _derive_status(
         self,

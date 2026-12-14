@@ -294,7 +294,7 @@ def test_detect_try_again_at_pattern():
 
 def test_limit_signature_carries_measured_kind_and_timing_evidence():
     """Exhausted specimen is verbatim from the 2026-08-05
-    synthetic seat-probe/controller-registry tails under the test temporary directory.
+    seat-probe-000003/ctrl-registry tails under /tmp/goal-flight-501/dispatch.
     The transient specimen uses the standard HTTP 429 + Retry-After carrier;
     the generic rate-limit line deliberately supplies no distinguishing fact.
     """
@@ -494,7 +494,7 @@ def _three_openai_seat_billing():
         "accounts": [
             {
                 "account_key": "000001",
-                "limit_pool_id": "openai-simon",
+                "limit_pool_id": "openai-alex",
                 "agent_labels": shared_labels,
             },
             {
@@ -516,8 +516,8 @@ def _real_billing_account_fixture():
     return {
         "accounts": [
             {
-                "account_key": "openai/simon",
-                "limit_pool_id": "openai-simon",
+                "account_key": "openai/alex",
+                "limit_pool_id": "openai-alex",
                 "agent_labels": ["codex", "codex-acp", "codex-bash-tail"],
             },
             {
@@ -526,8 +526,8 @@ def _real_billing_account_fixture():
                 "agent_labels": ["codex", "codex-acp", "codex-bash-tail"],
             },
             {
-                "account_key": "anthropic/simon",
-                "limit_pool_id": "anthropic-simon",
+                "account_key": "anthropic/alex",
+                "limit_pool_id": "anthropic-alex",
                 "agent_labels": ["claude", "claude-code-cli-acp"],
             },
             {
@@ -601,8 +601,8 @@ def test_real_ledger_distribution_treats_default_as_placeholder():
         counts.get("provider-ambiguous:anthropic-session"),
         2,
     )
-    assert_eq("sample OpenAI seat one", counts.get("account:openai:000001"), 85)
-    assert_eq("sample OpenAI seat two", counts.get("account:openai:000002"), 19)
+    assert_eq("real OpenAI seat one", counts.get("account:openai:000001"), 85)
+    assert_eq("real OpenAI seat two", counts.get("account:openai:000002"), 19)
     assert_eq(
         "configured ambiguous labels retain provider-separated ambiguous keys",
         {agent: rp._budget_key_for_record({"account": "default"}, agent, pool_map=pool_map)

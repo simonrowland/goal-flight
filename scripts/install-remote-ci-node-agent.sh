@@ -55,6 +55,12 @@ quote_arg() {
   python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$1"
 }
 
+normalize_hostname() {
+  local normalized
+  normalized="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  printf '%s' "${normalized%.local}"
+}
+
 REMOTE_HOME=""
 if [ "$UNINSTALL" -eq 1 ]; then
   REMOTE_HOME="$(ssh "$BOX_ALIAS" 'printf "%s\n" "$HOME"')"
@@ -143,7 +149,8 @@ fi
 
 REMOTE_HOSTNAME="$(ssh "$BOX_ALIAS" hostname)"
 [ -n "$REMOTE_HOSTNAME" ] || { echo "ERROR: remote hostname was empty" >&2; exit 2; }
-if [ -n "$EXPECTED_HOST" ] && [ "$REMOTE_HOSTNAME" != "$EXPECTED_HOST" ]; then
+if [ -n "$EXPECTED_HOST" ] \
+  && [ "$(normalize_hostname "$REMOTE_HOSTNAME")" != "$(normalize_hostname "$EXPECTED_HOST")" ]; then
   printf 'ERROR: hostname mismatch for %s: expected %s, received %s\n' \
     "$BOX_ALIAS" "$EXPECTED_HOST" "$REMOTE_HOSTNAME" >&2
   exit 2
@@ -162,7 +169,7 @@ REMOTE_HOME="$(ssh "$BOX_ALIAS" 'printf "%s\n" "$HOME"')"
 }
 case "$MANAGED_ROOT" in
   '~') MANAGED_ROOT_ABS="$REMOTE_HOME" ;;
-  '~/'*) MANAGED_ROOT_ABS="${REMOTE_HOME}/${MANAGED_ROOT#~/}" ;;
+  '~/'*) MANAGED_ROOT_ABS="${REMOTE_HOME}/${MANAGED_ROOT#\~/}" ;;
   /*) MANAGED_ROOT_ABS="$MANAGED_ROOT" ;;
   *) echo "ERROR: managed_run_directory must be absolute or home-relative" >&2; exit 2 ;;
 esac

@@ -355,7 +355,7 @@
         "orientation": "docs-private/rag/ORIENTATION.md when present (orientation only)",
         "default_computer": "Grok Bot box",
         "work_computer": "user registered computer via machineId",
-        "mac_path_prefix": "$HOME/Repos/",
+        "mac_path_prefix": "/Users/me/Repos/",
         "machine_pin_applies_to": "every Read/Shell including preamble orientation reads",
         "no_clone_onto_box": true,
         "no_parallel_package_format": true
@@ -366,7 +366,7 @@
       "grok_bot_joins_journal": true,
       "send_to_agent": "optional extra ping among grok-bot agents only",
       "send_to_agent_is_work_inbox": false,
-      "send_to_agent_bridges_battery_controllers": false,
+      "send_to_agent_bridges_sample_tool_controllers": false,
       "deafness": "re-arm listen, not user-as-mailman",
       "not": [
         "ask the user to paste mail",

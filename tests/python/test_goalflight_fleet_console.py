@@ -3043,18 +3043,18 @@ def test_controller_panel_lists_live_first_and_shows_retire_command() -> None:
     """FAST-plane controllers reuse lease rows; DEAD leftovers offer retire."""
     with tempfile.TemporaryDirectory() as td:
         temp_root = Path(td)
-        project_root = (temp_root / "battery").resolve()
+        project_root = (temp_root / "sample-tool").resolve()
         project_root.mkdir()
         isolated_env = _controller_test_env(temp_root)
         with mock.patch.dict(os.environ, isolated_env, clear=False):
             authority = F.goalflight_journal.open_or_create_journal(project_root)
             live = authority.claim_or_renew_lease(
-                "battery-main",
-                principal={"principal_id": "battery-live"},
+                "sample-tool-main",
+                principal={"principal_id": "sample-tool-live"},
             )
             leftover = authority.claim_or_renew_lease(
                 "sample-tool-v2",
-                principal={"principal_id": "battery-legacy"},
+                principal={"principal_id": "sample-tool-legacy"},
             )
             assert_true("live lease claimed", live.committed and live.value is not None)
             assert_true("legacy lease claimed", leftover.committed and leftover.value is not None)
@@ -3076,7 +3076,7 @@ def test_controller_panel_lists_live_first_and_shows_retire_command() -> None:
                 "dispatch": {
                     "records": [
                         {
-                            "dispatch_id": "battery-live-worker",
+                            "dispatch_id": "sample-tool-live-worker",
                             "project_root": str(project_root),
                             "state": "running",
                             "classification": "expected_live",
@@ -3106,14 +3106,14 @@ def test_controller_panel_lists_live_first_and_shows_retire_command() -> None:
                 locks.enter_context(
                     F.goalflight_wake.register_lease_holder(
                         project_root,
-                        controller_label="battery-main",
+                        controller_label="sample-tool-main",
                         lease_nonce=live_lease.nonce,
                     )
                 )
                 locks.enter_context(
                     F.goalflight_wake.register_waiter(
                         project_root,
-                        controller_label="battery-main",
+                        controller_label="sample-tool-main",
                         kind="listener",
                         generation_key=live_lease.nonce,
                     )
@@ -3125,7 +3125,7 @@ def test_controller_panel_lists_live_first_and_shows_retire_command() -> None:
         LAST_FAST_PLANE_MEASUREMENT["controller_panel_seconds"] = elapsed
         rows = fleet["controllers"]
         labels = [row["label"] for row in rows]
-        assert_true("both lease labels are projected", labels == ["battery-main", "sample-tool-v2"])
+        assert_true("both lease labels are projected", labels == ["sample-tool-main", "sample-tool-v2"])
         assert_true("live controller is classified ALIVE", rows[0]["controller_liveness_state"] == "ALIVE")
         assert_true("legacy leftover is classified DEAD", rows[1]["controller_liveness_state"] == "DEAD")
         assert_true(
@@ -3338,11 +3338,11 @@ def test_fast_plane_carries_cached_repo_identity_without_guessing_mutation_pair(
         clone_b = (temp_root / "bt-verify").resolve()
         unlinked_a = (temp_root / "left" / "scratch").resolve()
         unlinked_b = (temp_root / "right" / "scratch").resolve()
-        sample_repo = (temp_root / "sample-repo").resolve()
-        for root in (clone_a, clone_b, unlinked_a, unlinked_b, sample_repo):
+        sample_loop = (temp_root / "sample-loop").resolve()
+        for root in (clone_a, clone_b, unlinked_a, unlinked_b, sample_loop):
             root.mkdir(parents=True)
-        shared = "github.com/sample-org/sample-tool-v2"
-        sample_repo_identity = "github.com/simonrowland/sample-repo"
+        shared = "github.com/example/sample-tool-v2"
+        sample_loop_identity = "github.com/example/sample-loop"
         registry = [
             {
                 "project_root": str(clone_a),
@@ -3367,10 +3367,10 @@ def test_fast_plane_carries_cached_repo_identity_without_guessing_mutation_pair(
                 "skill_version": "test",
             },
             {
-                "project_root": str(sample_repo),
+                "project_root": str(sample_loop),
                 "last_seen": "2030-01-01T00:00:00+00:00",
                 "skill_version": "test",
-                "repo_identity": sample_repo_identity,
+                "repo_identity": sample_loop_identity,
             },
         ]
         records = [
@@ -3382,7 +3382,7 @@ def test_fast_plane_carries_cached_repo_identity_without_guessing_mutation_pair(
                 "state": "running",
                 "classification": "expected_live",
             }
-            for root in (clone_a, clone_b, unlinked_a, unlinked_b, sample_repo)
+            for root in (clone_a, clone_b, unlinked_a, unlinked_b, sample_loop)
         ]
         fleet, elapsed = _build_constructed_repo_lens_fleet(
             temp_root, registry, records, generation_id="repo-identity-cache"
@@ -3399,7 +3399,7 @@ def test_fast_plane_carries_cached_repo_identity_without_guessing_mutation_pair(
         for project in fleet["projects"]
         if project["name"] == "scratch"
     ]
-    sample_repo_row = next(project for project in fleet["projects"] if project["name"] == "sample-repo")
+    sample_loop_row = next(project for project in fleet["projects"] if project["name"] == "sample-loop")
     assert_true("constructed set keeps every checkout as its own project row", len(fleet["projects"]) == 5)
     assert_true("two clones share the cached GitHub identity", len(clones) == 2)
     assert_true(
@@ -3421,7 +3421,7 @@ def test_fast_plane_carries_cached_repo_identity_without_guessing_mutation_pair(
     )
     assert_true(
         "a single-checkout repo is its own band (renderer flattens the nest)",
-        band_keys.count(f"repo|{sample_repo_identity}") == 1 and sample_repo_row["repo_identity"] == sample_repo_identity,
+        band_keys.count(f"repo|{sample_loop_identity}") == 1 and sample_loop_row["repo_identity"] == sample_loop_identity,
     )
     encoded = json.dumps(fleet)
     assert_true("constructed repo-lens plane publishes no absolute paths", str(clone_a) not in encoded)
@@ -3446,7 +3446,7 @@ def test_controllers_aggregate_by_owner_label_across_repos_mutation_pair() -> No
         {
             "project_id": "clone-a",
             "parent_project_id": "clone-a",
-            "repo_identity": "github.com/sample-org/sample-tool-v2",
+            "repo_identity": "github.com/example/sample-tool-v2",
             "workers": [
                 {"controller_label": "webui", "is_terminal": False, "dispatch_id": "a"},
             ],
@@ -3454,15 +3454,15 @@ def test_controllers_aggregate_by_owner_label_across_repos_mutation_pair() -> No
         {
             "project_id": "clone-b",
             "parent_project_id": "clone-b",
-            "repo_identity": "github.com/sample-org/sample-tool-v2",
+            "repo_identity": "github.com/example/sample-tool-v2",
             "workers": [
                 {"controller_label": "webui", "is_terminal": False, "dispatch_id": "b"},
             ],
         },
         {
-            "project_id": "sample-repo",
-            "parent_project_id": "sample-repo",
-            "repo_identity": "github.com/simonrowland/sample-repo",
+            "project_id": "sample-loop",
+            "parent_project_id": "sample-loop",
+            "repo_identity": "github.com/example/sample-loop",
             "workers": [
                 {"controller_label": "webui", "is_terminal": False, "dispatch_id": "k"},
             ],
@@ -3485,17 +3485,17 @@ def test_controllers_aggregate_by_owner_label_across_repos_mutation_pair() -> No
         },
         {
             "label": "webui",
-            "parent_project_id": "sample-repo",
-            "project_id": "sample-repo",
-            "project_name": "sample-repo",
-            "parent_name": "sample-repo",
+            "parent_project_id": "sample-loop",
+            "project_id": "sample-loop",
+            "project_name": "sample-loop",
+            "parent_name": "sample-loop",
             "controller_liveness_state": "ALIVE",
             "in_flight_count": 1,
             "owned_live": 0,
             "last_seen": "2030-01-02T00:00:00+00:00",
             "generation": 2,
             "retire_command": None,
-            "controller_key": "sample-repo:webui",
+            "controller_key": "sample-loop:webui",
         },
     ]
 
@@ -3526,23 +3526,23 @@ def test_controllers_aggregate_by_owner_label_across_repos_mutation_pair() -> No
     legacy = parent_keyed_counts(projects, [], [])
     assert_true(
         "parent-keyed mutation splits the same workers across two repos",
-        legacy == {("clone-a", "webui"): 1, ("clone-b", "webui"): 1, ("sample-repo", "webui"): 1},
+        legacy == {("clone-a", "webui"): 1, ("clone-b", "webui"): 1, ("sample-loop", "webui"): 1},
     )
     assert_true("label-keyed counts are not the parent-keyed mutation", owned != legacy)
 
 
 def test_one_repo_several_controllers_keep_workers_partitioned_mutation_pair() -> None:
-    """battery-main/bugs/webui workers stay that controller's, not a merged bag."""
+    """sample-tool-main/bugs/webui workers stay that controller's, not a merged bag."""
     projects = [
         {
             "project_id": "sample-tool-v2",
             "parent_project_id": "sample-tool-v2",
-            "repo_identity": "github.com/sample-org/sample-tool-v2",
+            "repo_identity": "github.com/example/sample-tool-v2",
             "workers": [
-                {"controller_label": "battery-main", "is_terminal": False, "dispatch_id": "main-a"},
-                {"controller_label": "battery-bugs", "is_terminal": False, "dispatch_id": "bugs-a"},
-                {"controller_label": "battery-webui", "is_terminal": False, "dispatch_id": "webui-a"},
-                {"controller_label": "battery-webui", "is_terminal": False, "dispatch_id": "webui-b"},
+                {"controller_label": "sample-tool-main", "is_terminal": False, "dispatch_id": "main-a"},
+                {"controller_label": "sample-tool-bugs", "is_terminal": False, "dispatch_id": "bugs-a"},
+                {"controller_label": "sample-tool-webui", "is_terminal": False, "dispatch_id": "webui-a"},
+                {"controller_label": "sample-tool-webui", "is_terminal": False, "dispatch_id": "webui-b"},
                 {"controller_label": None, "is_terminal": False, "dispatch_id": "orphan-a"},
             ],
         }
@@ -3562,15 +3562,15 @@ def test_one_repo_several_controllers_keep_workers_partitioned_mutation_pair() -
             "retire_command": None,
             "controller_key": f"sample-tool-v2:{label}",
         }
-        for label in ("battery-main", "battery-bugs", "battery-webui")
+        for label in ("sample-tool-main", "sample-tool-bugs", "sample-tool-webui")
     ]
     owned = F._owned_live_counts(projects, [], [])
     aggregated = F._aggregate_controller_rows(rows, owned)
     by_label = {row["label"]: row for row in aggregated}
-    assert_true("three owner rows stay distinct", set(by_label) == {"battery-main", "battery-bugs", "battery-webui"})
-    assert_true("battery-main keeps its own live worker", by_label["battery-main"]["owned_live"] == 1)
-    assert_true("battery-bugs keeps its own live worker", by_label["battery-bugs"]["owned_live"] == 1)
-    assert_true("battery-webui keeps both of its live workers", by_label["battery-webui"]["owned_live"] == 2)
+    assert_true("three owner rows stay distinct", set(by_label) == {"sample-tool-main", "sample-tool-bugs", "sample-tool-webui"})
+    assert_true("sample-tool-main keeps its own live worker", by_label["sample-tool-main"]["owned_live"] == 1)
+    assert_true("sample-tool-bugs keeps its own live worker", by_label["sample-tool-bugs"]["owned_live"] == 1)
+    assert_true("sample-tool-webui keeps both of its live workers", by_label["sample-tool-webui"]["owned_live"] == 2)
     assert_true(
         "unlabeled workers are not assigned to a named controller",
         sum(row["owned_live"] for row in aggregated) == 4,
@@ -3593,7 +3593,7 @@ def test_one_repo_several_controllers_keep_workers_partitioned_mutation_pair() -
 
     assert_true(
         "a repo-bag mutation would count five live workers as one pool",
-        merged_as_repo_bag(projects) == 5 and by_label["battery-webui"]["owned_live"] != 5,
+        merged_as_repo_bag(projects) == 5 and by_label["sample-tool-webui"]["owned_live"] != 5,
     )
 
 
@@ -3610,11 +3610,11 @@ def test_worker_row_uses_journal_owner_when_session_label_is_absent() -> None:
         sampled_at=sampled_at,
         journal_authority={
             "lifecycle_state": "RUNNING",
-            "owner_controller_label": "battery-webui",
+            "owner_controller_label": "sample-tool-webui",
         },
     )
-    assert_true("journal owner becomes the published controller label", row["controller_label"] == "battery-webui")
-    assert_true("journal-owned worker is displayed as that label", row["controller_display"] == "battery-webui")
+    assert_true("journal owner becomes the published controller label", row["controller_label"] == "sample-tool-webui")
+    assert_true("journal-owned worker is displayed as that label", row["controller_display"] == "sample-tool-webui")
     assert_true("journal-owned worker is a labelled identity", row["controller_state"] == "label")
 
     def session_only_fields(
@@ -3630,7 +3630,7 @@ def test_worker_row_uses_journal_owner_when_session_label_is_absent() -> None:
     dropped = session_only_fields(
         {"dispatch_id": "webui-journal-owned"},
         {},
-        journal_owner_label="battery-webui",
+        journal_owner_label="sample-tool-webui",
     )
     assert_true(
         "ignoring journal owner would unown a worker the journal still names",
@@ -3642,9 +3642,9 @@ def test_omitted_names_prefer_repo_identity_and_disambiguate_generics_mutation_p
     """Omitted labels must tell the operator which root was skipped."""
     registry = [
         {
-            "project_root": "/tmp/sample-repo",
+            "project_root": "/tmp/sample-loop",
             "last_seen": "2026-08-17T16:00:00+00:00",
-            "repo_identity": "github.com/simonrowland/sample-repo",
+            "repo_identity": "github.com/example/sample-loop",
         },
         {
             "project_root": "/tmp/left/project",
@@ -3672,7 +3672,7 @@ def test_omitted_names_prefer_repo_identity_and_disambiguate_generics_mutation_p
     left_id = F._project_id(str(Path("/tmp/left/project")))
     right_id = F._project_id(str(Path("/tmp/right/project")))
     proj_id = F._project_id(str(Path("/tmp/proj")))
-    assert_true("cached owner/name is the display label", "simonrowland/sample-repo" in names)
+    assert_true("cached owner/name is the display label", "example/sample-loop" in names)
     assert_true(
         "generic leftover names keep a short project_id suffix",
         by_id[left_id] == f"project · {left_id.rsplit('-', 1)[-1]}"
@@ -3693,13 +3693,13 @@ def test_unknown_controller_carries_last_error_and_runnable_probe_mutation_pair(
     """UNKNOWN must stay un-dead and name the lock probe that settles it."""
     with tempfile.TemporaryDirectory() as td:
         temp_root = Path(td)
-        project_root = (temp_root / "pm2").resolve()
+        project_root = (temp_root / "ex2").resolve()
         project_root.mkdir()
         isolated_env = _controller_test_env(temp_root)
         with mock.patch.dict(os.environ, isolated_env, clear=False):
             authority = F.goalflight_journal.open_or_create_journal(project_root)
             claimed = authority.claim_or_renew_lease(
-                "pm2",
+                "ex2",
                 principal={"principal_id": "unknown-live-holder"},
             )
             assert_true("lease claimed", claimed.committed and claimed.value is not None)
@@ -3709,7 +3709,7 @@ def test_unknown_controller_carries_last_error_and_runnable_probe_mutation_pair(
             # matching the live UNKNOWN case: lock file missing, waiters known-zero.
             waiter = F.goalflight_wake.register_waiter(
                 project_root,
-                controller_label="pm2",
+                controller_label="ex2",
                 kind="listener",
             )
             waiter.close()
@@ -3735,7 +3735,7 @@ def test_unknown_controller_carries_last_error_and_runnable_probe_mutation_pair(
             )
             expected_probe = (
                 "python3 scripts/goalflight_fleet_console.py probe-holder "
-                f"--label pm2 --generation {lease.generation}"
+                f"--label ex2 --generation {lease.generation}"
             )
             assert_true("panel prints the read-only probe command", row["probe_command"] == expected_probe)
             assert_true(
@@ -3748,7 +3748,7 @@ def test_unknown_controller_carries_last_error_and_runnable_probe_mutation_pair(
                     str(ROOT / "scripts" / "goalflight_fleet_console.py"),
                     "probe-holder",
                     "--label",
-                    "pm2",
+                    "ex2",
                     "--generation",
                     str(lease.generation),
                     "--project-root",
@@ -3766,7 +3766,7 @@ def test_unknown_controller_carries_last_error_and_runnable_probe_mutation_pair(
             )
             with F.goalflight_wake.register_lease_holder(
                 project_root,
-                controller_label="pm2",
+                controller_label="ex2",
                 lease_nonce=lease.nonce,
             ):
                 held = subprocess.run(
@@ -3775,7 +3775,7 @@ def test_unknown_controller_carries_last_error_and_runnable_probe_mutation_pair(
                         str(ROOT / "scripts" / "goalflight_fleet_console.py"),
                         "probe-holder",
                         "--label",
-                        "pm2",
+                        "ex2",
                         "--generation",
                         str(lease.generation),
                         "--project-root",

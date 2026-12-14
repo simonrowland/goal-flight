@@ -730,7 +730,7 @@ def test_drifted_hostname_closes_only_with_explicit_alias(
     identity = _identity_of(worker.pid)
     _stop(worker)
     dispatch_id = "drifted-host"
-    alias = "sample-workstation (2)"
+    alias = "example-host (2)"
     _write_case(
         project,
         dispatch_id,

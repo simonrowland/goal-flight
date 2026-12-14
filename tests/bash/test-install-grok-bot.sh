@@ -195,8 +195,8 @@ for ctx_file in "$wrapper" "$host_doc"; do
     || fail "$ctx_file must pointer to rag/ORIENTATION.md when present"
   grep -q 'machineId' "$ctx_file" \
     || fail "$ctx_file must name machineId for grok-executor Mac targeting"
-  grep -q '\$HOME/Repos' "$ctx_file" \
-    || fail "$ctx_file must resolve Mac paths from the user's home"
+  grep -q '/Users/me/Repos' "$ctx_file" \
+    || fail "$ctx_file must cite Mac absolute paths under /Users/me/Repos"
   grep -q -- '--prompt-file' "$ctx_file" \
     || fail "$ctx_file must keep five-layer --prompt-file for CLI and paste it for executors"
   if grep -qi 'parallel package' "$ctx_file"; then
@@ -225,8 +225,8 @@ if pkg.get("default_computer") != "Grok Bot box":
     raise SystemExit("executors default to the Grok Bot box")
 if pkg.get("work_computer") != "user registered computer via machineId":
     raise SystemExit("executor work computer must be the user Mac via machineId")
-if pkg.get("mac_path_prefix") != "$HOME/Repos/":
-    raise SystemExit("mac_path_prefix must resolve from $HOME/Repos/")
+if not str(pkg.get("mac_path_prefix") or "").startswith("/Users/me/Repos"):
+    raise SystemExit("mac_path_prefix must be /Users/me/Repos/")
 if pkg.get("no_clone_onto_box") is not True:
     raise SystemExit("must forbid cloning onto the Grok Bot box")
 if pkg.get("no_parallel_package_format") is not True:
@@ -412,8 +412,8 @@ for mail_file in "$wrapper" "$host_doc"; do
     || fail "$mail_file must forbid asking the user to tell another session to check mail"
   grep -q 'never the work inbox' "$mail_file" \
     || fail "$mail_file must keep SendToAgent out of the work inbox"
-  grep -q 'battery-\*' "$mail_file" \
-    || fail "$mail_file must forbid SendToAgent as a bridge to battery-* controllers"
+  grep -q 'sample-tool-\*' "$mail_file" \
+    || fail "$mail_file must forbid SendToAgent as a bridge to sample-tool-* controllers"
   grep -q 'not user-as-mailman' "$mail_file" \
     || fail "$mail_file must treat deafness as re-arm listen, not user-as-mailman"
 done
@@ -428,8 +428,8 @@ if mail.get("inter_controller") != "goalflight_messages.py post --to-controller"
     raise SystemExit("inter-controller traffic must be post --to-controller")
 if mail.get("send_to_agent_is_work_inbox") is not False:
     raise SystemExit("SendToAgent must not be the work inbox")
-if mail.get("send_to_agent_bridges_battery_controllers") is not False:
-    raise SystemExit("SendToAgent must not bridge battery-* controllers")
+if mail.get("send_to_agent_bridges_sample_tool_controllers") is not False:
+    raise SystemExit("SendToAgent must not bridge sample-tool-* controllers")
 if "user-as-mailman" not in str(mail.get("deafness") or ""):
     raise SystemExit("deafness must be re-arm listen, not user-as-mailman")
 forbidden = " ".join(mail.get("not") or [])
@@ -479,8 +479,8 @@ echo "test13 pass: grok-bot helper defaults, Mac install caveat, and dispatch st
 # Do not grow a parallel grok-bot pytest suite here.
 wrapper="$REPO_ROOT/configs/grok-bot/skills/goal-flight/SKILL.md"
 head_block="$(sed -n '1,8p' "$wrapper")"
-printf '%s\n' "$head_block" | grep -q 'version: 1.7.7' \
-  || fail "wrapper frontmatter must pin version 1.7.7 when VERSION is 1.7.7"
+printf '%s\n' "$head_block" | grep -q 'version: 1.7.8' \
+  || fail "wrapper frontmatter must pin version 1.7.8 when VERSION is 1.7.8"
 printf '%s\n' "$head_block" | grep -q '/goal-flight' \
   || fail "wrapper description must name /goal-flight"
 printf '%s\n' "$head_block" | grep -qi 'long-running grok-bot' \

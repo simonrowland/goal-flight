@@ -116,7 +116,7 @@ handling any credential left by the old recipe.
 ```bash
 BASE_SHA="$(git rev-parse HEAD)"
 python3 scripts/goalflight_fleet.py dispatch \
-  --node mac-studio \
+  --node example-box-1 \
   --agent codex-acp \
   --billing-account openai/default \
   --base-sha "$BASE_SHA" \
@@ -135,7 +135,7 @@ the remote worktree to the controller-chosen commit before launch.
 export GOALFLIGHT_LIVE_SSH=1
 BASE_SHA="${GOALFLIGHT_FLEET_BASE_SHA:-$(git rev-parse HEAD)}"
 python3 scripts/goalflight_fleet.py dispatch \
-  --node mac-studio \
+  --node example-box-1 \
   --agent codex-acp \
   --billing-account openai/default \
   --base-sha "$BASE_SHA" \

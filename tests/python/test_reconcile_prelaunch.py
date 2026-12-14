@@ -183,7 +183,7 @@ def test_inherited_parent_session_ids_do_not_hide_the_three_prelaunch_rows(
     _isolate_state(monkeypatch, tmp_path)
     project = tmp_path / "repo"
     project.mkdir()
-    other_project = tmp_path / "pm2"
+    other_project = tmp_path / "ex2"
     other_project.mkdir()
     rows = (
         ("example-resume-3", project, "s-7"),

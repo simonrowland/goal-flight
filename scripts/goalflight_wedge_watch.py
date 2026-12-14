@@ -31,7 +31,7 @@ from typing import Callable
 from goalflight_liveness import cputime_delta_seconds, pgroup_cputime_snapshot
 
 
-# Derived from local dispatch telemetry.
+# Derived 2026-08-28 from the machine ledger at /tmp/goal-flight-501.
 #
 # Tail files are append-only streams with no write-time index. Codex ISO
 # prefixes in tail *content* are not write times (they produced multi-day

@@ -130,11 +130,18 @@ Never run `find` or recursive globbing above your worktree: not from a repo root
 `$HOME`, `~/.goal-flight`, `/tmp`, `/private/tmp`, or `$TMPDIR`.
 For a file outside your worktree, use its known path.
 Use `$TMPDIR` for scratch files, logs and browser profiles; it is the dispatch scratch directory or a private child. Do not create
-`/tmp/<name>` or `/private/tmp/<name>` entries. To compare with another commit, read it with `git show <rev>:<path>` or
-`git diff <rev>`; do not check out a copy just to read it. When you must run code at another commit, make ONE copy: a local
-`git clone -q <repo> "$TMPDIR/<name>"` (objects are hardlinked; the checked-out tree is a full copy), or on APFS `cp -cR <src>
-"$TMPDIR/<name>"` and delete the copied `.git`, because a worktree's `.git` points back to the source repo. Avoid plain `cp -R` and
-`rsync` of the repo. Delete every copy you made before your final response: scratch is not reclaimed promptly.
+`/tmp/<name>` or `/private/tmp/<name>` entries. Prefer reading another revision in place with
+`git -C <seat> show <rev>:<path>`, `git -C <seat> diff`,
+`git -C <seat> grep`, or `git -C <seat> ls-tree`; do not check out a copy
+just to read it. If `git -C <repo> rev-parse --is-shallow-repository` prints
+`true`, do not clone; read in place or use an APFS clone with `cp -c -R` below.
+When code must run at another commit in a non-shallow repo, make ONE scratch checkout
+with `git clone --shared -q --no-hardlinks <repo> "$TMPDIR/<name>"` and delete it
+when done. It borrows objects from the source repo and can break if they are
+pruned. On APFS, copy a worktree with `cp -c -R <src> "$TMPDIR/<name>"`, then
+delete the copied `.git` because it points back to the source repo. Avoid plain
+`cp -R` and `rsync` of the repo. Delete every copy you made before your final response:
+scratch is not reclaimed promptly.
 Start headless Chrome or Chromium with `--use-mock-keychain` and `--user-data-dir` under `$TMPDIR`; Grok and Cursor account homes have no keychain, so Chrome may show a dialog on the owner's screen.
 
 Remote shell safety:

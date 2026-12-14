@@ -63,7 +63,7 @@ def test_dispatch_home_age_survives_reboot_after_temp_state_is_wiped(
     assert state["homes"]["home-a"]["awake_seconds"] == 80_900
 
 
-@pytest.mark.parametrize(("uptime", "eligible"), [(86400, True), (86399, False)])
+@pytest.mark.parametrize(("uptime", "eligible"), [(21600, True), (21599, False)])
 def test_missing_record_preboot_age_uses_awake_uptime(
     tmp_path: Path, monkeypatch, uptime: float, eligible: bool,
 ) -> None:
@@ -148,7 +148,7 @@ def test_missing_record_preboot_age_uses_awake_uptime(
     assert tree_gate["eligible"], tree_gate
 
 
-def test_codex_home_maintenance_starts_oldest_and_does_not_rotate_order(
+def test_codex_home_deadline_pause_resumes_at_next_unchecked_home(
     tmp_path: Path, monkeypatch,
 ) -> None:
     homes, ledger, _dispatch, _pidfiles = reaper_tests._fixture_tree(
@@ -175,19 +175,93 @@ def test_codex_home_maintenance_starts_oldest_and_does_not_rotate_order(
         goalflight_worktree_pool, "_process_cwd_snapshot", lambda **_kwargs: [],
     )
 
+    cursor = reaper_tests.goalflight_ledger.state_dir() / "homes-retention-cursor.json"
     first = reaper_tests._run_codex_maintenance(
-        homes, ledger, delete=True, deadline=110.0,
+        homes, ledger, delete=True, deadline=110.0, cursor_path=cursor,
     )
     assert first["kept_reasons"]["fixture_kept"] == 2
-    cursor = reaper_tests.goalflight_ledger.state_dir() / "dispatch-codex-home-retention.cursor"
-    assert not cursor.exists()
+    assert json.loads(cursor.read_text(encoding="utf-8"))["remaining"] == [names[2]]
     assert first["not_reached_count"] == 1
+    assert first["incomplete"] is True
+    assert first["resume_from"] == names[2]
 
     checked.clear()
     clock[0] = 100.0
-    reaper_tests._run_codex_maintenance(homes, ledger, delete=True, deadline=110.0)
+    second = reaper_tests._run_codex_maintenance(
+        homes, ledger, delete=True, deadline=200.0, cursor_path=cursor,
+    )
 
-    assert checked[:2] == names[:2]
+    assert checked == [names[2]]
+    assert second["not_reached_count"] == 0
+    assert second["incomplete"] is False
+    assert json.loads(cursor.read_text(encoding="utf-8"))["remaining"] == []
+
+
+def test_home_checkpoint_survives_interruption_and_retries_unfinished_homes(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    homes, ledger, _dispatch, _pidfiles = reaper_tests._fixture_tree(tmp_path, monkeypatch)
+    first = reaper_tests._home(homes, "a-timeout")
+    second = reaper_tests._home(homes, "b-interrupted")
+    timestamp = (reaper_tests.NOW - dt.timedelta(days=10)).timestamp()
+    for home in (first, second):
+        reaper_tests._set_tree_mtime(home, timestamp)
+    cursor = reaper_tests.goalflight_ledger.state_dir() / "homes-retention-cursor.json"
+
+    def interrupted(home, **_kwargs):
+        if home == first:
+            return {"eligible": False, "reason": "home_timeout"}
+        assert set(json.loads(cursor.read_text(encoding="utf-8"))["remaining"]) == {
+            first.name, second.name,
+        }
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(reaper, "_codex_home_eligibility", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        reaper_tests._run_codex_maintenance(
+            homes, ledger, delete=True, cursor_path=cursor,
+        )
+
+    seen = []
+
+    def completed(home, **_kwargs):
+        seen.append(home.name)
+        return {"eligible": False, "reason": "fixture_kept"}
+
+    monkeypatch.setattr(reaper, "_codex_home_eligibility", completed)
+    report = reaper_tests._run_codex_maintenance(
+        homes, ledger, delete=True, cursor_path=cursor,
+    )
+    assert seen == [first.name, second.name]
+    assert not report["incomplete"]
+    assert json.loads(cursor.read_text(encoding="utf-8"))["remaining"] == []
+
+
+@pytest.mark.parametrize("stalls", [False, True])
+def test_homes_only_watchdog_warns_once_per_stall_and_continues(monkeypatch, capsys, stalls):
+    clock = [0.0]
+    monkeypatch.setattr(reaper.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(reaper, "_HOME_RETENTION_SLOW_SECONDS", 10_000.0)
+
+    def retention(*, home_progress, deadline, **_kwargs):
+        assert deadline is None
+        home_progress()
+        if stalls:
+            handler = reaper.signal.getsignal(reaper.signal.SIGALRM)
+            clock[0] += reaper._HOME_RETENTION_STALL_SECONDS + 1
+            handler(reaper.signal.SIGALRM, None)
+            clock[0] += reaper._HOME_RETENTION_STALL_SECONDS + 1
+            handler(reaper.signal.SIGALRM, None)
+            reaper.cleanup_progress.advance()
+            clock[0] += reaper._HOME_RETENTION_STALL_SECONDS + 1
+            handler(reaper.signal.SIGALRM, None)
+        return {"codex_home_maintenance": {"incomplete": False}}
+
+    monkeypatch.setattr(reaper, "_run_dispatch_retention", retention)
+    report = reaper._run_homes_only_with_watchdog(delete=False)
+    home_report = report["codex_home_maintenance"]
+    assert home_report["incomplete"] is False
+    assert capsys.readouterr().err.count("made no progress") == (2 if stalls else 0)
 
 
 def test_home_apply_keeps_deletions_before_a_later_census_hits_deadline(

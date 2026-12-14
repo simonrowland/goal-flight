@@ -407,11 +407,11 @@ def test_dispatch_watcher_gate_selects_all_drain_modules_without_count_pins(
             for pattern in policy_template["prefix_patterns"]
         )
     ]
-    optional_untracked = policy_template["optional_untracked_modules"]
+    required_untracked = policy_template["required_untracked_modules"]
 
     for label, local_only_modules in (
         ("worktree", []),
-        ("main-checkout", optional_untracked),
+        ("main-checkout", required_untracked),
     ):
         repo_root = tmp_path / label
         for relative_path in (*selected_tracked, *local_only_modules):
@@ -424,7 +424,7 @@ def test_dispatch_watcher_gate_selects_all_drain_modules_without_count_pins(
             )
 
         policy = _prepare_dispatch_watcher_gate_fixture(repo_root)
-        policy["optional_untracked_modules"] = list(local_only_modules)
+        policy["required_untracked_modules"] = list(local_only_modules)
         test_dir = repo_root / "tests" / "python"
         all_modules = {
             path.relative_to(repo_root).as_posix(): path.name
@@ -455,8 +455,8 @@ def test_dispatch_watcher_gate_selects_all_drain_modules_without_count_pins(
         assert prefix_family <= set(selection.modules), label
 
 
-def test_dispatch_watcher_gate_policy_declares_optional_local_only_modules() -> None:
-    assert set(dispatch_gate.load_policy()["optional_untracked_modules"]) == {
+def test_dispatch_watcher_gate_policy_pins_the_required_local_only_modules() -> None:
+    assert set(dispatch_gate.load_policy()["required_untracked_modules"]) == {
         "tests/python/ext/test_claude_desktop_backfill.py",
         "tests/python/ext/test_claude_desktop_sidebar_save.py",
         "tests/python/ext/test_claude_usage.py",
@@ -509,7 +509,7 @@ def _run_dispatch_watcher_gate_driver(
 
 def _prepare_dispatch_watcher_gate_fixture(repo_root: Path) -> dict[str, object]:
     policy = dispatch_gate.load_policy()
-    policy["optional_untracked_modules"] = []
+    policy["required_untracked_modules"] = []
     scripts = repo_root / "scripts"
     scripts.mkdir(parents=True, exist_ok=True)
     (scripts / "dispatch_watcher_gate_policy.json").write_text(
@@ -539,13 +539,9 @@ def test_dispatch_watcher_gate_refuses_a_missing_tracked_module(
     missing = test_dir / "test_missing.py"
     missing.write_text("# staged, then made invisible\n", encoding="utf-8")
     policy = _prepare_dispatch_watcher_gate_fixture(tmp_path)
-    policy["optional_untracked_modules"] = [
+    policy["required_untracked_modules"] = [
         "tests/python/ext/test_local_only.py"
     ]
-    selection = dispatch_gate.select_gate(
-        tmp_path, ("test_present.py",), policy=policy
-    )
-    assert "tests/python/test_present.py" in selection.modules
     missing.unlink()
 
     with pytest.raises(
@@ -554,7 +550,11 @@ def test_dispatch_watcher_gate_refuses_a_missing_tracked_module(
         dispatch_gate.select_gate(tmp_path, ("test_present.py",), policy=policy)
 
     assert "tests/python/test_missing.py" in str(exc.value)
-    assert "tests/python/ext/test_local_only.py" not in str(exc.value)
+    assert "tests/python/ext/test_local_only.py" in str(exc.value)
+    assert "copy tests/python/ext/" in str(exc.value)
+    assert "Remove the copied tests/python/ext/ directory after the gate run." in str(
+        exc.value
+    )
 
 
 def test_dispatch_watcher_gate_refuses_an_untracked_stray_module(

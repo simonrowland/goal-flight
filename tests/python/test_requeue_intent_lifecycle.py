@@ -855,24 +855,24 @@ def test_foreign_project_successor_does_not_satisfy_or_unlink(tmp_path: Path) ->
     would unlink this project's retry when a different repo completes the
     same chunk id.
     """
-    sample_repo_root = tmp_path / "sample-repo"
-    papers_root = tmp_path / "papers-propulsion"
-    sample_repo_root.mkdir()
+    sample_loop_root = tmp_path / "sample-loop"
+    papers_root = tmp_path / "sample-papers"
+    sample_loop_root.mkdir()
     papers_root.mkdir()
-    parent_id = "sample-repo-t022-quota"
-    successor_id = "papers-t022-done"
-    child_id = "sample-repo-t022-quota-retry-cafecafe"
+    parent_id = "sample-loop-t022-quota"
+    successor_id = "sample-t022-done"
+    child_id = "sample-loop-t022-quota-retry-cafecafe"
     task_ids = ["t-022"]
     parent_ended = _iso_hours_ago(1)
-    entry, queue_dir, tail = _claimed_entry(sample_repo_root, parent_id, task_ids=task_ids)
+    entry, queue_dir, tail = _claimed_entry(sample_loop_root, parent_id, task_ids=task_ids)
     child_path = _plant_child_envelope(queue_dir, child_id)
     _write_quota_record(
         parent_id,
-        tmp_path=sample_repo_root,
+        tmp_path=sample_loop_root,
         task_ids=task_ids,
         ended_at=parent_ended,
         requeue={"child_id": child_id, "requeued_at": parent_ended},
-        project_root=sample_repo_root,
+        project_root=sample_loop_root,
     )
     _write_quota_record(
         successor_id,
@@ -930,12 +930,12 @@ def test_empty_project_root_successor_is_not_proof(tmp_path: Path) -> None:
 
 def test_ledger_task_ids_advanced_ignores_foreign_project(tmp_path: Path) -> None:
     """Same-class: drain completion authority must not count another repo's t-022."""
-    sample_repo_root = tmp_path / "sample-repo"
-    papers_root = tmp_path / "papers-propulsion"
-    sample_repo_root.mkdir()
+    sample_loop_root = tmp_path / "sample-loop"
+    papers_root = tmp_path / "sample-papers"
+    sample_loop_root.mkdir()
     papers_root.mkdir()
     _write_quota_record(
-        "papers-t022-done",
+        "sample-t022-done",
         tmp_path=papers_root,
         task_ids=["t-022"],
         ended_at=_iso_days_ago(0),
@@ -944,9 +944,9 @@ def test_ledger_task_ids_advanced_ignores_foreign_project(tmp_path: Path) -> Non
     )
     complete, advanced, issue = D._ledger_task_ids_advanced(
         ["t-022"],
-        self_dispatch_id="sample-repo-t022-quota",
+        self_dispatch_id="sample-loop-t022-quota",
         entry_created_timestamp_s=1.0,
-        self_project_root=str(sample_repo_root),
+        self_project_root=str(sample_loop_root),
     )
     assert complete == 0
     assert advanced == 0

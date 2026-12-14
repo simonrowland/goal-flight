@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import hashlib
 import json
@@ -9,6 +10,7 @@ import os
 import signal
 import sys
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -300,6 +302,7 @@ def test_changed_config_waits_for_daemon_restart_before_admission(
         lambda _path: pytest.fail("stale configuration admitted new work"),
     )
     changed_config = _raw_config(tmp_path)
+    changed_config["rsync_source"] = True
     changed_config["daemon"]["poll_seconds"] = 0.02
     config.path.write_text(json.dumps(changed_config), encoding="utf-8")
 
@@ -319,6 +322,69 @@ def test_changed_config_waits_for_daemon_restart_before_admission(
 
     assert daemon.poll_once() is processed
     assert not request_path.exists()
+
+
+def test_rsync_toggle_is_acknowledged_while_an_old_request_is_running(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    old_started = Event()
+    finish_old = Event()
+    new_started = Event()
+    modes = {}
+    receipt = parse_receipt({"hostname": "measured-node", "status": "pass", "passed": 1})
+
+    def run_arm(_request, runner, spec, **_kwargs):
+        modes[spec.request_id] = runner._rsync_enabled(spec)
+        if spec.request_id == "old":
+            old_started.set()
+            assert finish_old.wait(10)
+            assert runner._rsync_enabled(spec) is False
+        else:
+            new_started.set()
+        return ci.ArmOutcome(spec.arm, "green", 0, receipt)
+
+    monkeypatch.setattr(ci, "_run_arm_with_placement_retries", run_arm)
+    daemon = GateDaemon(config)
+    monkeypatch.setattr(
+        daemon, "_snapshot_command_request",
+        lambda request: ({**request, "tip_sha": "a" * 40, "candidate_sha": "a" * 40}, {}),
+    )
+
+    def submit(request_id):
+        source = tmp_path / f"{request_id}.json"
+        source.write_text(json.dumps({
+            "schema": ci.REQUEST_SCHEMA,
+            "request_id": request_id,
+            "project_id": config.repo,
+            "kind": "gate",
+            "command_id": "full-gate",
+            "command": ["./tests/run.sh"],
+            "repo_root": str(tmp_path),
+            "caller_env": {},
+        }), encoding="utf-8")
+        return ci.submit_request(source, config)
+
+    old_path = submit("old")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(daemon.run)
+        try:
+            assert old_started.wait(5)
+            ci._atomic_write_json(config.path, {**_raw_config(tmp_path), "rsync_source": True})
+            assert ci._wait_for_daemon_config_identity(
+                config, timeout_seconds=5, on_mismatch=lambda *_args: None,
+            )
+            assert old_path.exists()
+            assert not ci._drain_flag_path(config).exists()
+            submit("new")
+            assert new_started.wait(5)
+            assert old_path.exists()
+        finally:
+            finish_old.set()
+            config.state_dir.mkdir(parents=True, exist_ok=True)
+            (config.state_dir / "drain.request").write_text(str(os.getpid()), encoding="utf-8")
+            worker.result(timeout=10)
+
+    assert modes == {"old": False, "new": True}
+    assert json.loads((config.result_dir / "old.json").read_text())["status"] == "GREEN"
 
 
 @pytest.mark.parametrize("restart_during_wait", [True, False])
@@ -476,24 +542,162 @@ def test_already_admitted_request_finishes_under_its_loaded_config(
     assert request_path.exists()
 
 
-def test_unreadable_config_refuses_new_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("failure", ["partial", "invalid-root", "unreadable", "atomic-replace"])
+def test_invalid_config_read_keeps_last_good_source_for_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+):
     config = _config(tmp_path)
-    _assert_identity_was_loaded(config)
-    _queue_request(config, "unreadable-config")
+    good_config = {**_raw_config(tmp_path), "rsync_source": True}
+    ci._atomic_write_json(config.path, good_config)
+    identity = ci._read_config_identity(config.path)
+    config = replace(config, rsync_source=True, config_identity=identity)
+    request_path = _queue_request(config, f"invalid-config-{failure}")
     daemon = GateDaemon(config, runner=SimpleNamespace(reap=lambda: None))
-    monkeypatch.setattr(
-        daemon, "_process_request",
-        lambda _path: pytest.fail("unreadable configuration admitted new work"),
-    )
-    config.path.unlink()
-    config.path.mkdir()
+    processed_sources = []
+    processed = {
+        "schema": ci.RESULT_SCHEMA,
+        "request_id": request_path.stem,
+        "status": "GREEN",
+    }
+
+    def process(_path):
+        processed_sources.append(daemon._source_config[1])
+        return processed
+
+    monkeypatch.setattr(daemon, "_process_request", process)
+    if failure == "partial":
+        config.path.write_text("{", encoding="utf-8")
+    elif failure == "invalid-root":
+        config.path.write_text("[]", encoding="utf-8")
+    elif failure == "unreadable":
+        config.path.unlink()
+        config.path.mkdir()
+    else:
+        replacement_path = tmp_path / "partial-replacement.json"
+        replacement_path.write_text("{", encoding="utf-8")
+        real_fstat = os.fstat
+        calls = 0
+
+        def replace_after_read(file_descriptor: int):
+            nonlocal calls
+            result = real_fstat(file_descriptor)
+            calls += 1
+            if calls == 2:
+                os.replace(replacement_path, config.path)
+            return result
+
+        monkeypatch.setattr(ci.os, "fstat", replace_after_read)
 
     result = daemon.poll_once()
 
-    assert result["status"] == "LOCAL_FALLBACK_REQUIRED"
-    assert result["fallback_reason"] == "daemon-config-unreadable-restart-required"
-    assert "restart" in result["error"].casefold()
-    assert "cannot read config" in result["error"].casefold()
+    assert result is processed
+    assert processed_sources == [True]
+    assert daemon._source_config == (identity, True)
+
+
+def test_non_boolean_rsync_source_warns_until_a_valid_boolean_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+):
+    config = _config(tmp_path)
+    good_config = {**_raw_config(tmp_path), "rsync_source": True}
+    ci._atomic_write_json(config.path, good_config)
+    config = replace(
+        config, rsync_source=True,
+        config_identity=ci._read_config_identity(config.path),
+    )
+    daemon = GateDaemon(config, runner=SimpleNamespace(reap=lambda: None))
+    processed_sources = []
+
+    def process(request_path: Path):
+        processed_sources.append(daemon._source_config[1])
+        return {
+            "schema": ci.RESULT_SCHEMA,
+            "request_id": request_path.stem,
+            "status": "GREEN",
+        }
+
+    monkeypatch.setattr(daemon, "_process_request", process)
+    ci._atomic_write_json(
+        config.path, {**_raw_config(tmp_path), "rsync_source": "enabled"},
+    )
+    _queue_request(config, "non-boolean-source-one")
+    _queue_request(config, "non-boolean-source-two")
+    caplog.set_level("WARNING", logger=ci.__name__)
+
+    assert daemon.poll_once()["status"] == "GREEN"
+    assert daemon.poll_once()["status"] == "GREEN"
+
+    assert processed_sources == [True, True]
+    assert daemon._source_config[1] is True
+    assert caplog.text.count("ignoring non-boolean rsync_source") == 1
+
+    ci._atomic_write_json(
+        config.path, {**_raw_config(tmp_path), "rsync_source": True},
+    )
+    _queue_request(config, "restored-boolean-source")
+
+    assert daemon.poll_once()["status"] == "GREEN"
+    assert processed_sources[-1] is True
+    assert daemon._warned_invalid_rsync_source is False
+
+    ci._atomic_write_json(
+        config.path, {**_raw_config(tmp_path), "rsync_source": "enabled"},
+    )
+    _queue_request(config, "non-boolean-source-after-correction")
+
+    assert daemon.poll_once()["status"] == "GREEN"
+    assert processed_sources == [True, True, True, True]
+    assert caplog.text.count("ignoring non-boolean rsync_source") == 2
+
+
+@pytest.mark.parametrize("phase", ["preparing", "accepted"])
+def test_rsync_transport_survives_daemon_restart_for_persisted_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+):
+    config = _config(tmp_path)
+    request_id = f"restart-source-{phase}"
+    request_path = config.queue_dir / f"{request_id}.json"
+    request_path.parent.mkdir(parents=True, exist_ok=True)
+    request = {
+        "schema": ci.REQUEST_SCHEMA,
+        "request_id": request_id,
+        "project_id": config.repo,
+        "kind": "gate",
+        "command_id": "full-gate",
+        "command": ["./tests/run.sh"],
+        "repo_root": str(tmp_path),
+        "caller_env": {},
+        "box": "box-a",
+        "_rsync_source": False,
+        "_resident": {"arms": {"candidate": {"phase": phase, "box": "box-a"}}},
+    }
+    persisted = ci._daemon_request_for_disk(request)
+    assert persisted["_rsync_source"] is False
+    request_path.write_text(json.dumps(persisted), encoding="utf-8")
+
+    changed_config = {**_raw_config(tmp_path), "rsync_source": True}
+    ci._atomic_write_json(config.path, changed_config)
+    restarted_config = replace(
+        config, rsync_source=True,
+        config_identity=ci._read_config_identity(config.path),
+    )
+    daemon = GateDaemon(
+        restarted_config, runner=SimpleNamespace(config=restarted_config),
+    )
+    monkeypatch.setattr(ci, "validate_request", lambda payload, _config: dict(payload))
+    observed_sources = []
+
+    def run_remote_command(queued, _runner):
+        observed_sources.append(queued["_rsync_source"])
+        return {"schema": ci.RESULT_SCHEMA, "status": "GREEN"}
+
+    monkeypatch.setattr(ci, "run_remote_command", run_remote_command)
+
+    result = daemon._process_request(request_path)
+
+    assert result["status"] == "GREEN"
+    assert observed_sources == [False]
+    assert daemon._queued_requests[request_id].rsync_source is False
 
 
 def test_daemon_config_drift_expires_with_request_budget(tmp_path, monkeypatch):

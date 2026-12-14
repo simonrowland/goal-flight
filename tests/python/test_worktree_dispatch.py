@@ -384,6 +384,24 @@ def runner_args(repo: Path, dispatch_id: str, status_path: Path) -> argparse.Nam
     )
 
 
+def test_retryable_cow_preparation_refusal() -> None:
+    refusal = goalflight_worktree_pool.WorktreeSeatUnavailable(
+        "clonefile unsupported", reason="cow_required"
+    )
+    wrapped = goalflight_worktree_pool.WorktreeSeatError("seat preparation failed")
+    wrapped.__cause__ = refusal
+    assert goalflight_dispatch._is_cow_preparation_refusal(wrapped)
+    assert goalflight_dispatch._is_cow_preparation_refusal(
+        goalflight_worktree_pool.WorktreeSeatUnavailable("remint failed", reason="cow_remint_failed")
+    )
+    assert not goalflight_dispatch._is_cow_preparation_refusal(
+        goalflight_worktree_pool.WorktreeSeatUnavailable("seat held")
+    )
+    assert goalflight_acp_run.acp_dispatch_exit_code(
+        {"state": "failed_worktree", "reason": "cow_required"}
+    ) == 75
+
+
 def test_runner_worktree_status_and_capacity_contract() -> None:
     old_state_dir = os.environ.get("GOALFLIGHT_STATE_DIR")
     old_seats = os.environ.get(goalflight_worktree_pool.WORKTREE_SEATS_ENV)
@@ -579,6 +597,7 @@ def main() -> None:
         test_doctor_flags_orphaned_blocking_path,
         test_execute_parallel_docs_require_worktree_create,
         test_runner_worktree_status_and_capacity_contract,
+        test_retryable_cow_preparation_refusal,
         test_capacity_denied_does_not_create_worktree,
         test_runner_worktree_create_failure_writes_failed_status,
     ]

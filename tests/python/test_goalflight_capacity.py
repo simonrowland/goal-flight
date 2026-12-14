@@ -1205,7 +1205,7 @@ def case_ambiguous_pool_label_does_not_reduce_unrelated_seat_lane() -> None:
         "accounts": [
             {
                 "account_key": "000001",
-                "limit_pool_id": "openai-simon",
+                "limit_pool_id": "openai-alex",
                 "agent_labels": shared_labels,
             },
             {
@@ -1345,13 +1345,13 @@ def case_real_quota_tail_hard_stops_only_ledger_account(state_dir: Path) -> None
         write_record(idx, "000002", "tim")
     # A recognized tail on another OpenAI seat must not be attached to the
     # thresholded 000002 entry merely because both records use label "codex".
-    write_record(0, "000001", "simon")
+    write_record(0, "000001", "alex")
 
     billing = {
         "accounts": [
             {
-                "account_key": "openai/simon",
-                "limit_pool_id": "openai-simon",
+                "account_key": "openai/alex",
+                "limit_pool_id": "openai-alex",
                 "agent_labels": ["codex", "codex-acp", "codex-bash-tail"],
             },
             {
@@ -1458,7 +1458,7 @@ def case_cross_label_exhausted_tail_does_not_hard_stop_ambiguous_lane(
         "accounts": [
             {
                 "account_key": "000001",
-                "limit_pool_id": "openai-simon",
+                "limit_pool_id": "openai-alex",
                 "agent_labels": shared_labels,
             },
             {
@@ -1559,15 +1559,15 @@ def case_cross_label_exhausted_tail_does_not_hard_stop_ambiguous_lane(
 def case_cross_pool_exhausted_does_not_hard_stop_other_pool(
     state_dir: Path,
 ) -> None:
-    """A pool:openai-tim stuck worker must not hard-stop pool:openai-simon.
+    """A pool:openai-tim stuck worker must not hard-stop pool:openai-alex.
 
     Input path:
-      1. Distinct single-pool label maps (no ambiguity): codex → openai-simon,
+      1. Distinct single-pool label maps (no ambiguity): codex → openai-alex,
          codex-acp → openai-tim.
-      2. Three codex blocked_session_limit records → pool:openai-simon at
-         threshold (soft reduce only; no exhausted tails on simon).
+      2. Three codex blocked_session_limit records → pool:openai-alex at
+         threshold (soft reduce only; no exhausted tails on alex).
       3. One codex-acp exhausted tail on pool openai-tim.
-      4. decorate_pressure_payload must not attach the tim worker to the simon
+      4. decorate_pressure_payload must not attach the tim worker to the alex
          entry via bare provider equality.
       5. adaptive_agent_cap("codex") soft-halves; does not go to 0.
     """
@@ -1580,8 +1580,8 @@ def case_cross_pool_exhausted_does_not_hard_stop_other_pool(
     billing = {
         "accounts": [
             {
-                "account_key": "openai/simon",
-                "limit_pool_id": "openai-simon",
+                "account_key": "openai/alex",
+                "limit_pool_id": "openai-alex",
                 "agent_labels": ["codex"],
             },
             {
@@ -1592,11 +1592,11 @@ def case_cross_pool_exhausted_does_not_hard_stop_other_pool(
         ],
     }
     pool_map = cap.goalflight_rate_pressure.agent_limit_pool_map(billing)
-    assert pool_map.get("codex") == "openai-simon", pool_map
+    assert pool_map.get("codex") == "openai-alex", pool_map
     assert pool_map.get("codex-acp") == "openai-tim", pool_map
     assert (
         cap.goalflight_rate_pressure.budget_key_for_agent("codex", pool_map=pool_map)
-        == "pool:openai-simon"
+        == "pool:openai-alex"
     )
     assert (
         cap.goalflight_rate_pressure.budget_key_for_agent("codex-acp", pool_map=pool_map)
@@ -1604,7 +1604,7 @@ def case_cross_pool_exhausted_does_not_hard_stop_other_pool(
     )
 
     for idx in range(3):
-        dispatch_id = f"pool-simon-codex-{idx}"
+        dispatch_id = f"pool-alex-codex-{idx}"
         (runs / f"{dispatch_id}.json").write_text(
             json.dumps(
                 {
@@ -1657,17 +1657,17 @@ def case_cross_pool_exhausted_does_not_hard_stop_other_pool(
             os.environ["GOALFLIGHT_STATE_DIR"] = old_state
 
     entries = {e["budget_key"]: e for e in pressure["providers_under_pressure"]}
-    assert "pool:openai-simon" in entries, entries
-    simon = entries["pool:openai-simon"]
-    assert simon["labels"] == ["codex"], simon
-    stuck_agents = {item.get("agent") for item in simon.get("stuck_workers") or []}
-    assert "codex-acp" not in stuck_agents, simon
-    assert simon.get("quota_hard_stop") is False, simon
+    assert "pool:openai-alex" in entries, entries
+    alex = entries["pool:openai-alex"]
+    assert alex["labels"] == ["codex"], alex
+    stuck_agents = {item.get("agent") for item in alex.get("stuck_workers") or []}
+    assert "codex-acp" not in stuck_agents, alex
+    assert alex.get("quota_hard_stop") is False, alex
 
     base_codex = cap.DEFAULT_AGENT_CAPS["codex"]
     expected_soft = max(1, base_codex // 2)
     codex_cap, codex_detail = cap.adaptive_agent_cap("codex", base_codex, pressure)
-    assert codex_cap == expected_soft, (codex_cap, codex_detail, simon)
+    assert codex_cap == expected_soft, (codex_cap, codex_detail, alex)
     assert codex_detail is not None and codex_detail.get("quota_hard_stop") is False, codex_detail
 
 
@@ -1694,7 +1694,7 @@ def case_matching_exhausted_tail_still_hard_stops_own_labels(
         "accounts": [
             {
                 "account_key": "000001",
-                "limit_pool_id": "openai-simon",
+                "limit_pool_id": "openai-alex",
                 "agent_labels": shared_labels,
             },
             {
@@ -1783,7 +1783,7 @@ def case_label_set_match_hard_stops_when_budget_key_path_unavailable() -> None:
         "accounts": [
             {
                 "account_key": "000001",
-                "limit_pool_id": "openai-simon",
+                "limit_pool_id": "openai-alex",
                 "agent_labels": shared_labels,
             },
             {

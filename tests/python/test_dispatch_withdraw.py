@@ -1670,13 +1670,21 @@ def test_withdraw_accepts_stale_nonterminal_never_launched_record(
     assert code == 0 and result["status"] == "withdrawn", result
 
 
-def test_withdraw_accepts_stale_waiting_capacity_without_status(prepared):
+@pytest.mark.parametrize("state", ["waiting_capacity", "starting"])
+@pytest.mark.parametrize(
+    "status_payload",
+    [None, {}, {"dispatch_id": "older-dispatch"}],
+    ids=["absent-status", "empty-status", "mismatched-status"],
+)
+def test_withdraw_accepts_stale_prelaunch_claimant_and_stale_status(
+    prepared, monkeypatch, state, status_payload
+):
     project, authority, attempt, carrier = prepared
     record = write_never_launched_record(prepared)
     stale_claimant = 2**30
     lease_id = "withdraw-never-launched-lease"
     record.update(
-        state="waiting_capacity",
+        state=state,
         attempt_id=attempt.attempt_id,
         launch_token=attempt.launch_token,
         launch_epoch=0,
@@ -1691,9 +1699,32 @@ def test_withdraw_accepts_stale_waiting_capacity_without_status(prepared):
         lease_id=lease_id,
         remote_lease_id=lease_id,
         stdout_path=str(project / "withdraw-test.tail"),
+        worker_cwd=str(project / "worktrees" / "s-89"),
+        worktree_path=str(project / "worktrees" / "s-89"),
+        worktree_base="89ad88ceb79c1d3843fca84de3734509db2c0788",
+        worktree_branch="worktree/withdraw-test",
+        worktree_head="89ad88ceb79c1d3843fca84de3734509db2c0788",
+        worktree_id="s-89",
+        worktree_reclaimed_dispatch_id="prior-dispatch",
+        worktree_seat="s-89",
         updated_at="2020-01-01T00:00:00Z",
     )
+    if status_payload is not None:
+        Path(record["status_path"]).write_text(
+            json.dumps(status_payload), encoding="utf-8"
+        )
     write_legacy_malformed_record(record)
+    monkeypatch.setattr(capacity, "_probe_pid_liveness", lambda _pid: False)
+    original_identity_status = dispatch._queue_claim_identity_status
+    monkeypatch.setattr(
+        dispatch,
+        "_queue_claim_identity_status",
+        lambda pid, identity, **kwargs: (
+            ("dead", "fixture-claimant-dead")
+            if pid == stale_claimant
+            else original_identity_status(pid, identity, **kwargs)
+        ),
+    )
     capacity.save_state(
         {
             "leases": {
@@ -1729,6 +1760,43 @@ def test_withdraw_accepts_stale_waiting_capacity_without_status(prepared):
 
     assert code == 0 and retry["status"] == "already withdrawn", retry
     assert snapshot(project) == after_withdrawal
+
+
+@pytest.mark.parametrize("claimant_state", ["live", "indeterminate"])
+def test_withdraw_refuses_stale_status_without_dead_claimant(
+    prepared, monkeypatch, claimant_state
+):
+    project, authority, attempt, _carrier = prepared
+    record = write_never_launched_record(prepared)
+    claimant_pid = 424242
+    record.update(
+        state="waiting_capacity",
+        attempt_id=attempt.attempt_id,
+        launch_token=attempt.launch_token,
+        launch_epoch=0,
+        claimant_pid=claimant_pid,
+        claimant_identity={"pid": claimant_pid, "start_token": "claimant-generation"},
+    )
+    Path(record["status_path"]).write_text("{}", encoding="utf-8")
+    ledger.write_record(record)
+    original_identity_status = dispatch._queue_claim_identity_status
+    monkeypatch.setattr(
+        dispatch,
+        "_queue_claim_identity_status",
+        lambda pid, identity, **kwargs: (
+            (claimant_state, "fixture-claimant-probe")
+            if pid == claimant_pid
+            else original_identity_status(pid, identity, **kwargs)
+        ),
+    )
+
+    code, result = withdraw("--controller-label", "owner")
+
+    assert code == 1, result
+    assert "ledger claimant worker" in result["reason"]
+    assert attempt_row(authority)["lifecycle_state"] == journal.ATTEMPT_PREPARED
+    assert ledger.read_record("withdraw-test")["terminal_state"] == "unknown"
+    assert Path(record["status_path"]).is_file()
 
 
 def test_withdraw_projects_matching_terminal_prelaunch_journal(prepared):

@@ -211,12 +211,12 @@ def test_ci_audit_reports_empty_controller_filter_without_attribution_warnings(
         }), encoding="utf-8")
     monkeypatch.setenv("GOALFLIGHT_REMOTE_CI_SPOOL_DIR", str(results.parent))
 
-    report = audit.analyze(project, now=NOW, controller_label="pm2-train")
+    report = audit.analyze(project, now=NOW, controller_label="ex2-train")
     output = audit._text(report)
 
     assert report["commands"] == []
     assert report["unattributed"] == {"runs": 0, "cpu_seconds": 0}
-    assert "no remote runs attributed to pm2-train in last 24h" in output
+    assert "no remote runs attributed to ex2-train in last 24h" in output
     assert "attribution unavailable" not in output
     assert "repeated identical runs unavailable" not in output
 
@@ -224,7 +224,7 @@ def test_ci_audit_reports_empty_controller_filter_without_attribution_warnings(
 def test_ci_audit_resolves_dispatch_labels_per_receipt_in_project_spool(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    project = tmp_path / "pm2"
+    project = tmp_path / "ex2"
     spool = project / "remote-ci" / "spool"
     results = spool / "results"
     requests = spool / "requests"
@@ -233,41 +233,41 @@ def test_ci_audit_resolves_dispatch_labels_per_receipt_in_project_spool(
     config = project / ".goal-flight"
     config.mkdir()
     (config / "remote-ci.json").write_text(json.dumps({
-        "repo": "sample/pm2",
+        "repo": "sample/ex2",
         "paths": {"queue_dir": str(requests), "result_dir": str(results)},
     }), encoding="utf-8")
     monkeypatch.delenv("GOALFLIGHT_REMOTE_CI_SPOOL_DIR", raising=False)
     monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(tmp_path / "state"))
     ledger_dir = tmp_path / "state" / "runs.d"
     _write_ledger_record(ledger_dir, {
-        "dispatch_id": "dispatch-new", "controller_label": "pm2-train",
+        "dispatch_id": "dispatch-new", "controller_label": "ex2-train",
         "project_root": str(project),
     })
     _write_ledger_record(ledger_dir, {
-        "dispatch_id": "dispatch-foreign", "controller_label": "pm2-train",
+        "dispatch_id": "dispatch-foreign", "controller_label": "ex2-train",
         "project_root": str(tmp_path / "another-project"),
     })
     for name, receipt in (
-        ("old", _receipt("suite", 10, 12, project_id="sample/pm2")),
+        ("old", _receipt("suite", 10, 12, project_id="sample/ex2")),
         ("new", _receipt(
-            "suite", 20, 24, project_id="sample/pm2",
+            "suite", 20, 24, project_id="sample/ex2",
             dispatch_id="dispatch-new", command_sha="sha-new",
         )),
         ("unknown", _receipt(
-            "suite", 30, 36, project_id="sample/pm2",
+            "suite", 30, 36, project_id="sample/ex2",
             dispatch_id="dispatch-missing",
         )),
         ("foreign", _receipt(
-            "suite", 15, 18, project_id="sample/pm2",
+            "suite", 15, 18, project_id="sample/ex2",
             dispatch_id="dispatch-foreign",
         )),
     ):
         (results / f"{name}.json").write_text(json.dumps({
-            "request_id": name, "project_id": "sample/pm2",
+            "request_id": name, "project_id": "sample/ex2",
             "finished_at": NOW.isoformat(), "receipt": receipt,
         }), encoding="utf-8")
 
-    report = audit.analyze(project, now=NOW, controller_label="pm2-train")
+    report = audit.analyze(project, now=NOW, controller_label="ex2-train")
 
     assert report["attribution"] == {
         "controller_label": "available", "dispatch_id": "available",
@@ -276,7 +276,7 @@ def test_ci_audit_resolves_dispatch_labels_per_receipt_in_project_spool(
         "command_id": "suite", "runs": 1, "cpu_seconds": 20.0,
         "wall_seconds": 24.0, "wall_cpu_ratio": 1.2,
         "local_fallbacks": 0, "median_wall_seconds": 24.0,
-        "p95_wall_seconds": 24.0, "controller_labels": ["pm2-train"],
+        "p95_wall_seconds": 24.0, "controller_labels": ["ex2-train"],
         "dispatch_ids": ["dispatch-new"],
     }]
     assert report["unattributed"] == {"runs": 3, "cpu_seconds": 55.0}
@@ -347,7 +347,7 @@ def test_ci_audit_does_not_report_no_runs_when_scan_is_incomplete(
         monkeypatch.setenv("GOALFLIGHT_REMOTE_CI_SPOOL_DIR", str(results.parent))
         monkeypatch.setattr(audit, "SCAN_TIME_BUDGET_SECONDS", 0)
 
-    report = audit.analyze(project, now=NOW, controller_label="pm2-train")
+    report = audit.analyze(project, now=NOW, controller_label="ex2-train")
     output = audit._text(report)
 
     assert "scan incomplete:" in output
@@ -413,7 +413,7 @@ def test_ci_audit_surfaces_repeated_codex_exec_wall_without_secrets(
     for _ in range(4):
         lines.extend([
             "exec",
-            '/bin/zsh -lc "TOKEN=private python3 --api-token SECRET_VALUE -m pytest tests/python/test_remote_ci.py --password hidden" in /Users/example-user/Repos/sample-project...',
+            '/bin/zsh -lc "TOKEN=private python3 --api-token SECRET_VALUE -m pytest tests/python/test_remote_ci.py --password hidden" in /Users/me/Repos/sample-tool-to...',
             "hook: PostToolUse",
             "hook: PostToolUse Completed",
             "hook: PostToolUse Completed",
@@ -421,12 +421,12 @@ def test_ci_audit_surfaces_repeated_codex_exec_wall_without_secrets(
         ])
     lines.extend([
         "exec",
-        '/bin/zsh -lc "python3 -m compileall scripts" in /Users/example-user/Repos/sample-project...',
+        '/bin/zsh -lc "python3 -m compileall scripts" in /Users/me/Repos/sample-tool-to...',
         "hook: PostToolUse",
         "hook: PostToolUse Completed",
         " exited -9 in 1250ms:",
         "exec",
-        '/bin/zsh -lc "python3 tools/unpaired-call.py" in /Users/example-user/Repos/sample-project...',
+        '/bin/zsh -lc "python3 tools/unpaired-call.py" in /Users/me/Repos/sample-tool-to...',
     ])
     for command in (
         "curl --auth AUTH_VALUE",
@@ -508,7 +508,7 @@ def test_multiline_codex_header_pairs_from_last_continuation_line():
     payload = b'''exec
 /bin/zsh -lc "python3 - <<'PY'
 import gzip, re
-p='/tmp/example/remote.log.gz'
+p='/Users/me/sample-tool-artifacts/remote-pytest/20261017T120842Z-120991f6-89814/remote.log.gz'
 s=gzip.open(p,'rt',errors='replace').read()
 blocks=re.split(r'(?m)(?="'^_{5,}.*_{5,} ?$")',s)
 for b in blocks:
@@ -524,7 +524,7 @@ for b in blocks:
                 errs.append(t)
     print(head[:140])
     for x in errs[-2:]: print('  '+x[:200])
-PY" in /workspace/example-project/worktrees/seat-13
+PY" in /Users/me/Repos/sample-tool-v2/worktrees/s-13
  succeeded in 0ms:'''
 
     calls, unpaired, stop = audit._tail_execs(payload)

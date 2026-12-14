@@ -16,7 +16,7 @@ budget without a backoff stamp, so the same dead letter was retried every
 pass and the healthy tail never started. Tests below lock that hole.
 
 Tests isolate state under pytest's tmp_path. They never touch the live shared
-queue under the test temporary directory.
+queue at /tmp/goal-flight-501/dispatch-queue.
 """
 
 from __future__ import annotations
@@ -1114,6 +1114,226 @@ def test_transient_local_pre_spawn_gate_does_not_spend_failure_budget(
     assert queued.get("launch_fail_reason") == (
         f"launch_refused_pre_spawn:{returncode}:{diagnostic}"
     ), queued
+
+
+@pytest.mark.parametrize("failure_count", [2, 3, "bounded", "remint"])
+def test_queued_seat_deadline_retries_and_replays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_count: int | str
+) -> None:
+    queue = _queue_dir(tmp_path)
+    project = tmp_path / "seat-replay-repo"
+    project.mkdir()
+    for args in (
+        ["init", "-b", "main"],
+        ["config", "user.name", "Goal Flight Test"],
+        ["config", "user.email", "goalflight-test@example.invalid"],
+        ["commit", "--allow-empty", "-m", "base"],
+    ):
+        _REAL_SUBPROCESS_RUN(["git", *args], cwd=project, check=True, capture_output=True)
+
+    monkeypatch.setenv("GOALFLIGHT_WORKTREES_PER_REPO", "2")
+    if failure_count == "remint":
+        monkeypatch.setenv("GOALFLIGHT_WORKTREES_PER_REPO", "1")
+        prior = seats.acquire_worktree_seat(project, "remint-prior-holder")
+        prior_path = prior.path
+        prior_branch = prior.branch
+        prior_head = seats._git(prior_path, "rev-parse", "HEAD")
+        prior.release()
+        ledger.write_record(
+            {
+                "dispatch_id": "remint-prior-holder",
+                "project_root": str(project),
+                "state": "complete",
+                "prelaunch_failure": True,
+            }
+        )
+        (project / "remint-target.txt").write_text("new base\n", encoding="utf-8")
+        _REAL_SUBPROCESS_RUN(
+            ["git", "add", "remint-target.txt"], cwd=project, check=True, capture_output=True
+        )
+        _REAL_SUBPROCESS_RUN(
+            ["git", "commit", "-m", "remint target"], cwd=project, check=True, capture_output=True
+        )
+    dispatch_id = "queued-seat-deadline-replay"
+    path = _write_entry(
+        queue,
+        dispatch_id,
+        project_root=project,
+        created_at="2026-01-01T00:00:00+00:00",
+        worker_code=f"print('!COMPLETE: {dispatch_id} — drain replay')",
+    )
+    entry = json.loads(path.read_text(encoding="utf-8"))
+    argv = entry["dispatch_argv"]
+    cwd_arg = argv.index("--cwd")
+    argv[cwd_arg:cwd_arg + 2] = ["--worktree", "HEAD"]
+    D._write_json_atomic(path, entry)
+    _write_queued_ledger(path)
+
+    lock_root = seats._seat_lock_root(project)
+    seat = seats.repository_worktree_root(project) / "s-1"
+    trace = tmp_path / "checkout-attempts.jsonl"
+    attempts: list[subprocess.CompletedProcess] = []
+    carried_deadline = None
+    first_finished = None
+    # Inject the deadline during checkout or after remint verification starts.
+    # Replay runs the regular dispatcher with the same claim and dispatch id.
+    timeout_launcher = """
+import json
+import subprocess
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv.pop(1))
+trace = Path(sys.argv.pop(1))
+failures = sys.argv.pop(1)
+import goalflight_dispatch
+import goalflight_worktree_pool as seats
+
+class Clock:
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def sleep(self, seconds):
+        if seconds not in (1, 3):
+            time.sleep(seconds)
+
+time = seats.time
+seats.time = Clock()
+seats._cow_prepare_outside_locks = lambda *a, **kw: (True, "no-template", "/*")
+git = seats._git
+run_with_deadline = seats.goalflight_subprocess.run_with_deadline
+attempts = 0
+
+def slow_checkout(argv, **kwargs):
+    if "checkout" in argv and "-f" in argv:
+        argv = [sys.executable, "-c", "import time; time.sleep(90)"]
+    return run_with_deadline(argv, **kwargs)
+
+if failures == "bounded":
+    seats.goalflight_subprocess.run_with_deadline = slow_checkout
+
+def fail_checkout(cwd, *args, **kwargs):
+    global attempts
+    if failures != "remint" and "checkout" in args and "-f" in args:
+        attempts += 1
+        with trace.open("a") as stream:
+            stream.write(json.dumps([str(cwd), kwargs["deadline"]]) + chr(10))
+        if failures != "bounded" and attempts <= int(failures):
+            raise subprocess.TimeoutExpired(["git", *args], 0.0)
+    return git(cwd, *args, **kwargs)
+
+seats._git = fail_checkout
+if failures == "remint":
+    import goalflight_seat_cow as cow
+
+    seats._cow_prepare_outside_locks = lambda *a, **kw: (True, None, "/*")
+    cow._attributes_changed = lambda *a, **kw: False
+
+    def no_template(*args, **kwargs):
+        raise cow.CowFallback("no-template")
+
+    cow.prime_sparse_worktree = no_template
+    remint = seats._remint_reused_seat
+    reminted = False
+
+    def record_remint(*args, **kwargs):
+        global reminted
+        result = remint(*args, **kwargs)
+        reminted = True
+        return result
+
+    def time_out_verification(path, *, branch, **kwargs):
+        assert reminted and git(path, "branch", "--show-current") == branch
+        with trace.open("a") as stream:
+            stream.write(json.dumps([str(path), seats._cap_seat_deadline()]) + chr(10))
+        raise subprocess.TimeoutExpired(["git", "rev-parse", "HEAD"], 0.0)
+
+    seats._remint_reused_seat = record_remint
+    seats._assert_seat_on_named_branch = time_out_verification
+
+raise SystemExit(goalflight_dispatch.main())
+"""
+
+    def launch(argv, *args, **kwargs):
+        nonlocal carried_deadline, first_finished
+        if not _is_drain_child(list(argv)):
+            return _REAL_SUBPROCESS_RUN(argv, *args, **kwargs)
+        assert "--from-queue" in argv
+        assert "--queue-launch-token" in argv
+        assert "--queue-claim-path" in argv
+        if not attempts:
+            carried_deadline = float(kwargs["env"][D.DRAIN_LAUNCH_DEADLINE_ENV])
+            argv = [
+                argv[0], "-c", timeout_launcher, str(ROOT / "scripts"),
+                str(trace), str(failure_count), *argv[2:],
+            ]
+        proc = _REAL_SUBPROCESS_RUN(argv, *args, **kwargs)
+        if not attempts:
+            first_finished = time.monotonic()
+        attempts.append(proc)
+        return proc
+
+    monkeypatch.setattr(D.subprocess, "run", launch)
+    drain_args = _drain_args(queue, **({"launch_budget_s": 35} if failure_count == "bounded" else {}))
+
+    first = D._drain_queue_once(drain_args)
+
+    checkouts = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert [path for path, _ in checkouts] == [str(seat)] * (1 if failure_count == "bounded" else 3)
+    assert all(deadline <= carried_deadline - 15 for _, deadline in checkouts)
+    if failure_count == "bounded":
+        assert first_finished < carried_deadline
+        assert str(seat) not in seats._git(project, "worktree", "list", "--porcelain")
+        assert seats._worktree_checking_out_branch(
+            project, seats.seat_branch_name(dispatch_id)
+        ) is None
+    if failure_count == 2:
+        assert attempts[0].returncode == 0, attempts[0]
+        assert first["launched"] == 1, first
+        assert seats._read_ring_hwm(lock_root) == 1
+    else:
+        assert attempts[0].returncode == 75, attempts[0]
+        refusal = next(
+            json.loads(line.removeprefix(D.DISPATCH_REFUSED_PREFIX))
+            for line in attempts[0].stdout.splitlines()
+            if line.startswith(D.DISPATCH_REFUSED_PREFIX)
+        )
+        assert refusal["permanent"] is False
+        if failure_count == "remint":
+            assert seat == prior_path
+            assert seats._git(seat, "branch", "--show-current") == prior_branch
+            assert seats._git(seat, "rev-parse", "HEAD") == prior_head
+            assert not (seat / "remint-target.txt").exists()
+            assert seats._worktree_checking_out_branch(
+                project, seats.seat_branch_name(dispatch_id)
+            ) is None
+        else:
+            assert not seat.exists()
+        with (lock_root / "s-1.lock").open("r+") as lock:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if failure_count == "remint":
+                assert json.load(lock)["dispatch_id"] == "remint-prior-holder"
+        queued = json.loads(path.read_text(encoding="utf-8"))
+        assert queued["state"] == "queued", queued
+        assert queued["launch_attempt_class"] == D.LAUNCH_ATTEMPT_CLASS_PROVEN_TRANSIENT
+        assert not queued.get("launch_pre_worker_failure_count"), queued
+
+        _clear_launch_backoff(path)
+        second = D._drain_queue_once(drain_args)
+
+        assert attempts[1].returncode == 0, attempts[1]
+        assert second["launched"] == 1, second
+    record = ledger.read_record(dispatch_id)
+    assert record and record.get("worker_pid"), record
+    launched_seat = seats._worktree_checking_out_branch(
+        project, seats.seat_branch_name(dispatch_id)
+    )
+    assert launched_seat == Path(record["worktree_path"])
+    assert (launched_seat / ".git").is_file()
+    if failure_count in (2, "remint"):
+        assert launched_seat == seat
+    assert not path.exists()
 
 
 def test_old_dispatcher_v2_carrier_emits_one_attention_and_backs_off(

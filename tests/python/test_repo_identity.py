@@ -26,10 +26,10 @@ import goalflight_task as task  # noqa: E402
 @pytest.mark.parametrize(
     "url,expected",
     [
-        ("https://github.com/sample-org/sample-tool-v2.git", "github.com/sample-org/sample-tool-v2"),
-        ("git@github.com:sample-org/sample-tool-v2.git", "github.com/sample-org/sample-tool-v2"),
-        ("ssh://git@github.com/sample-org/sample-tool-v2", "github.com/sample-org/sample-tool-v2"),
-        ("https://user@github.com/Sample-Org/Sample-Tool-V2/", "github.com/sample-org/sample-tool-v2"),
+        ("https://github.com/example/sample-tool-v2.git", "github.com/example/sample-tool-v2"),
+        ("git@github.com:example/sample-tool-v2.git", "github.com/example/sample-tool-v2"),
+        ("ssh://git@github.com/example/sample-tool-v2", "github.com/example/sample-tool-v2"),
+        ("https://user@github.com/example/Sample-Tool-V2/", "github.com/example/sample-tool-v2"),
         ("", None),
         (None, None),
         ("not-a-url", None),

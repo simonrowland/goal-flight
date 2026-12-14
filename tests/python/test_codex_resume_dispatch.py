@@ -418,7 +418,7 @@ def test_shared_home_harvest_uses_this_dispatch_banner_not_newest_rollout(
     tail.write_text(
         "OpenAI Codex v0.137.0\n"
         "--------\n"
-        "workdir: /Users/example-user/Repos/goal-flight\n"
+        "workdir: /Users/me/Repos/goal-flight\n"
         "model: gpt-5.5\n"
         "provider: openai\n"
         "approval: never\n"
@@ -520,7 +520,7 @@ def test_canonical_home_launch_harvests_handle_and_validates_resume(
     tail.write_text(
         "OpenAI Codex v0.137.0\n"
         "--------\n"
-        "workdir: /Users/example-user/Repos/goal-flight\n"
+        "workdir: /Users/me/Repos/goal-flight\n"
         "model: gpt-5.5\n"
         "provider: openai\n"
         "approval: never\n"

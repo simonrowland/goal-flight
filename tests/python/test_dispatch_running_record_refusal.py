@@ -379,18 +379,18 @@ def test_reparented_prelaunch_keeps_explicit_label_without_roster_fanout(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    project = tmp_path / "example-sim-engine"
+    project = tmp_path / "sample-sim-engine"
     project.mkdir()
     authority = J.open_or_create_journal(project)
-    for label in ("example-sim-physics", "example-sim-bugs", "example-sim-train"):
+    for label in ("sample-sim-physics", "sample-sim-bugs", "sample-sim-train"):
         claimed = authority.claim_or_renew_lease(
             label,
             principal={"pid": os.getpid(), "start_token": label},
         )
         assert claimed.committed
     args = _dispatch_args(project, "reparented-explicit-owner")
-    args.controller_label = "example-sim-engine"
-    args._requested_controller_label = "example-sim-engine"
+    args.controller_label = "sample-sim-engine"
+    args._requested_controller_label = "sample-sim-engine"
 
     def reparented_stamp(args, _root, *, allow_claim=True):
         # A nohup-reparented launcher cannot prove ancestry, but its explicit
@@ -409,18 +409,18 @@ def test_reparented_prelaunch_keeps_explicit_label_without_roster_fanout(
     )
 
     record = _ledger_record(args.dispatch_id)
-    assert record["controller_label"] == "example-sim-engine"
+    assert record["controller_label"] == "sample-sim-engine"
     delivery = authority.read_all(
         "SELECT recipient_label, event_type FROM delivery_events WHERE stream_id = ?",
         (args.dispatch_id,),
     )
     assert [(row["recipient_label"], row["event_type"]) for row in delivery] == [
-        ("example-sim-engine", "blocked")
+        ("sample-sim-engine", "blocked")
     ]
     envelope = json.loads(
         (tmp_path / "messages" / f"{args.dispatch_id}.jsonl").read_text().splitlines()[0]
     )
-    assert envelope["addressee"]["label"] == "example-sim-engine"
+    assert envelope["addressee"]["label"] == "sample-sim-engine"
     assert envelope["addressee"]["project_root"] == str(project.resolve())
 
 

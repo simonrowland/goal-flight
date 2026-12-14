@@ -3385,7 +3385,12 @@ def test_node_agent_upgrade_replaces_current_symlink_and_verifies_target(tmp_pat
     commands.mkdir()
     # Run the installer end-to-end against a local fake SSH host. Nothing can
     # contact a box or invoke launchctl outside this temporary HOME.
-    (commands / "ssh").write_text('#!/bin/sh\nshift\nexec /bin/sh -c "$*"\n')
+    (commands / "ssh").write_text(
+        '#!/bin/sh\nshift\n'
+        'if [ "$#" -eq 1 ] && [ "$1" = "hostname" ]; then '
+        'printf "fixture-host.local\\n"; exit 0; fi\n'
+        'exec /bin/sh -c "$*"\n'
+    )
     (commands / "scp").write_text(
         "#!" + sys.executable + "\nimport shutil,sys\n"
         "shutil.copyfile(sys.argv[1],sys.argv[2].split(':',1)[1])\n"
@@ -3397,7 +3402,8 @@ def test_node_agent_upgrade_replaces_current_symlink_and_verifies_target(tmp_pat
     config = tmp_path / "remote-ci.json"
     config.write_text(json.dumps({"boxes": {"local-fake": {
         "host": "local-fake", "python_interpreter": sys.executable,
-        "managed_run_directory": str(home / "managed"),
+        "expected_hostname": "fixture-host",
+        "managed_run_directory": "~/.goal-flight/remote-ci-managed",
     }}}))
     env = {**os.environ, "HOME": str(home), "TMPDIR": str(tmp_path),
            "PATH": str(commands) + os.pathsep + os.environ["PATH"],
@@ -3409,9 +3415,14 @@ def test_node_agent_upgrade_replaces_current_symlink_and_verifies_target(tmp_pat
             env=env, capture_output=True, text=True, timeout=60,
         )
         assert result.returncode == 0, result.stderr
+        assert "Remote hostname: fixture-host.local" in result.stdout
         assert current.is_symlink() and current.resolve() == node_root / commit
         assert f"Current checkout resolves to: {node_root / commit}" in result.stdout
         assert list(old.iterdir()) == [], "temporary link was moved inside the old directory"
+        plist = home / "Library" / "LaunchAgents" / "com.goalflight.remote-ci-node.plist"
+        plist_text = plist.read_text(encoding="utf-8")
+        assert f"<string>{home}/.goal-flight/remote-ci-managed</string>" in plist_text
+        assert f"{home}/~/" not in plist_text
 
 
 @pytest.mark.parametrize("release_ok", [False, True])

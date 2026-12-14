@@ -798,6 +798,7 @@ def _status_outbox_fixture(base: Path, dispatch_id: str) -> tuple[Path, Path, di
 
 def test_status_reconcile_drains_old_outbox_after_watcher_exit() -> None:
     import goalflight_journal
+    import goalflight_messages
 
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
@@ -805,20 +806,36 @@ def test_status_reconcile_drains_old_outbox_after_watcher_exit() -> None:
         project, _outbox, env, event_id = _status_outbox_fixture(base, dispatch_id)
         dead_watcher_pid = 2_147_483_647
         check("fixture watcher process has exited", not S.goalflight_compat.pid_alive(dead_watcher_pid))
+        project_kwargs: list[dict] = []
+        original_project = goalflight_messages.project_worker_journal_outbox
+
+        def capture_project(worker_id: str, **kwargs) -> int:
+            project_kwargs.append(kwargs)
+            return original_project(worker_id, **kwargs)
+
         with mock.patch.dict(os.environ, {**env, "GOALFLIGHT_DISPATCH_ID": ""}, clear=False):
-            reconciled = S.reconcile_fast_plane_record(
-                {
-                    "dispatch_id": dispatch_id,
-                    "state": "running",
-                    "classification": "expected_live",
-                    "watcher_pid": dead_watcher_pid,
-                }
-            )
+            with mock.patch.object(
+                goalflight_messages,
+                "project_worker_journal_outbox",
+                side_effect=capture_project,
+            ):
+                reconciled = S.reconcile_fast_plane_record(
+                    {
+                        "dispatch_id": dispatch_id,
+                        "state": "running",
+                        "classification": "expected_live",
+                        "watcher_pid": dead_watcher_pid,
+                    }
+                )
             rows = goalflight_journal.Journal(project).read_all(
                 "SELECT event_uuid, projected_at FROM delivery_events WHERE event_uuid = ?",
                 (event_id,),
             )
         check("status reconciliation retains the running row", reconciled["state"] == "running")
+        check(
+            "status uses the canonical outbox path without redundant path validation",
+            len(project_kwargs) == 1 and "outbox_dir" not in project_kwargs[0],
+        )
         check(
             "status poll drains an old outbox for a running row",
             len(rows) == 1 and rows[0]["projected_at"] is not None,

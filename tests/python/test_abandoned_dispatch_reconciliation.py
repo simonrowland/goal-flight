@@ -327,6 +327,176 @@ def test_stale_waiting_capacity_without_status_reconciles_as_inconclusive(
     assert C.load_state()["leases"][lease_id]["state"] == "inconclusive_no_final"
 
 
+@pytest.mark.parametrize("state", ["waiting_capacity", "starting"])
+@pytest.mark.parametrize(
+    "status_payload",
+    [None, {}, {"dispatch_id": "older-dispatch"}],
+    ids=["absent-status", "empty-status", "mismatched-status"],
+)
+def test_stale_dead_prelaunch_claimant_reconciles_with_stale_status(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    state: str,
+    status_payload: dict | None,
+) -> None:
+    dispatch_id = f"{state}-dead-claimant-stale-status"
+    lease_id = f"{dispatch_id}-lease"
+    record = _record(
+        tmp_path,
+        dispatch_id,
+        tail_text="",
+        state=state,
+        lease_id=lease_id,
+        **_gone_controller(),
+    )
+    record.pop("worker_cwd")
+    claimant_pid = 2**30
+    record.update(
+        claimant_pid=claimant_pid,
+        claimant_identity={"pid": claimant_pid, "start_token": "exited-claimant"},
+        updated_at=(dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)).isoformat(),
+    )
+    if status_payload is not None:
+        Path(str(record["status_path"])).write_text(
+            json.dumps(status_payload), encoding="utf-8"
+        )
+    else:
+        Path(str(record["status_path"])).unlink()
+    L.record_path(dispatch_id).write_text(json.dumps(record), encoding="utf-8")
+    authority = D.goalflight_journal.Journal.create(tmp_path)
+    prepared = authority.prepare_attempt(
+        dispatch_id, owner_controller_label="dead-controller"
+    )
+    assert prepared.committed and prepared.value is not None
+    record.update(
+        attempt_id=prepared.value.attempt_id,
+        launch_token=prepared.value.launch_token,
+        launch_epoch=0,
+    )
+    L.write_record(record)
+    _stub_controller_probe(
+        monkeypatch,
+        state="dead",
+        session=None,
+        expected_label="dead-controller",
+    )
+    monkeypatch.setattr(C, "_probe_pid_liveness", lambda _pid: False)
+    original_identity_status = D._queue_claim_identity_status
+    monkeypatch.setattr(
+        D,
+        "_queue_claim_identity_status",
+        lambda pid, identity, **kwargs: (
+            ("dead", "dead")
+            if pid == claimant_pid
+            else original_identity_status(pid, identity, **kwargs)
+        ),
+    )
+    assert D._record_proves_never_launched(
+        record, [], allow_prepared_attempt=True
+    ), {
+        "claimant_liveness": C._prelaunch_claimant_liveness(record, record),
+        "journal_attempt": dict(
+            authority.read_all(
+                "SELECT lifecycle_state, launch_epoch, worker_instance_json "
+                "FROM dispatch_attempts WHERE dispatch_id = ?",
+                (dispatch_id,),
+            )[0]
+        ),
+    }
+    C.save_state(
+        {
+            "schema": C.SCHEMA,
+            "machine_id": C.machine_id(),
+            "leases": {
+                lease_id: {
+                    "lease_id": lease_id,
+                    "dispatch_id": dispatch_id,
+                    "state": "active",
+                    "agent": "codex",
+                    "machine_id": C.machine_id(),
+                    "lease_schema": C.LEASE_SCHEMA,
+                    "launch_state": "reserved",
+                    "claimant_pid": claimant_pid,
+                    "project_root": str(tmp_path),
+                    "expires_at": C.iso(
+                        C.utc_now() + dt.timedelta(hours=1)
+                    ),
+                }
+            },
+            "cooldowns": {},
+        }
+    )
+
+    result = _run(tmp_path)
+    closed = _read(dispatch_id)
+
+    assert result["closed"] == 1, result
+    assert result["entries"][0]["never_launched"] is True
+    assert closed["state"] == closed["terminal_state"] == "inconclusive_no_final"
+    assert authority.attempt_for_dispatch(dispatch_id).lifecycle_state == (
+        D.goalflight_journal.ATTEMPT_TERMINAL
+    )
+    assert C.load_state()["leases"][lease_id]["state"] == "inconclusive_no_final"
+
+
+@pytest.mark.parametrize(
+    ("claimant_state", "probe_result", "current_token"),
+    [
+        ("live", True, "claimant-generation"),
+        ("unverifiable", None, None),
+    ],
+)
+def test_stale_status_does_not_retire_unproven_claimant(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    claimant_state: str,
+    probe_result: bool | None,
+    current_token: str | None,
+) -> None:
+    dispatch_id = f"waiting-capacity-{claimant_state}-stale-status"
+    record = _record(
+        tmp_path,
+        dispatch_id,
+        tail_text="",
+        state="waiting_capacity",
+        **_gone_controller(),
+    )
+    record.pop("worker_cwd")
+    claimant_pid = 424242
+    record.update(
+        claimant_pid=claimant_pid,
+        claimant_identity={"pid": claimant_pid, "start_token": "claimant-generation"},
+        updated_at=(dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)).isoformat(),
+    )
+    Path(str(record["status_path"])).write_text("{}", encoding="utf-8")
+    authority = D.goalflight_journal.Journal.create(tmp_path)
+    prepared = authority.prepare_attempt(
+        dispatch_id, owner_controller_label="dead-controller"
+    )
+    assert prepared.committed and prepared.value is not None
+    record.update(
+        attempt_id=prepared.value.attempt_id,
+        launch_token=prepared.value.launch_token,
+        launch_epoch=0,
+    )
+    L.write_record(record)
+    monkeypatch.setattr(C, "_probe_pid_liveness", lambda _pid: probe_result)
+    monkeypatch.setattr(
+        C,
+        "_process_start_identity",
+        lambda pid: (
+            {"pid": pid, "start_token": current_token}
+            if current_token is not None
+            else None
+        ),
+    )
+
+    result = _run(tmp_path)
+
+    assert result["closed"] == 0, result
+    assert _read(dispatch_id)["state"] == "waiting_capacity"
+
+
 def test_terminal_prelaunch_journal_projects_waiting_capacity_row(
     tmp_path: Path,
 ) -> None:

@@ -106,9 +106,43 @@ def test_prune_aborts_when_worktree_branches_cannot_be_determined() -> None:
         assert_true("stale ref remains", git(repo, "rev-parse", "--verify", "refs/heads/claude/stale").returncode == 0)
 
 
+def test_prune_aborts_when_remote_refs_cannot_be_determined() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td) / "repo"
+        repo.mkdir()
+        git_ok(repo, "init", "-q")
+        git_ok(repo, "config", "user.email", "test@example.com")
+        git_ok(repo, "config", "user.name", "Test User")
+        (repo / "README.md").write_text("x\n")
+        git_ok(repo, "add", "README.md")
+        git_ok(repo, "commit", "-q", "-m", "init")
+        git_ok(repo, "branch", "claude/stale")
+
+        real_git = cleanup._git
+
+        def fail_remote_refs(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+            if args == ["for-each-ref", "--format=%(refname)", "refs/remotes"]:
+                return subprocess.CompletedProcess(
+                    ["git", *args], 128, "", "remote refs unavailable",
+                )
+            return real_git(repo_root, args)
+
+        cleanup._git = fail_remote_refs
+        try:
+            result = cleanup.prune_dispatch_refs(repo)
+        finally:
+            cleanup._git = real_git
+
+        assert_true("prune aborted", result.get("aborted") is True)
+        assert_true("deleted nothing", result["deleted"] == [])
+        assert_true("clear error", result["errors"][0]["reason"] == "remote_refs_unavailable")
+        assert_true("stale ref remains", git(repo, "rev-parse", "--verify", "refs/heads/claude/stale").returncode == 0)
+
+
 def main() -> None:
     test_prune_stale_and_corrupt_claude_refs_preserves_checked_out_branch()
     test_prune_aborts_when_worktree_branches_cannot_be_determined()
+    test_prune_aborts_when_remote_refs_cannot_be_determined()
     print("OK: cleanup dispatch refs tests pass")
 
 

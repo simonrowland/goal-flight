@@ -65,11 +65,12 @@ def _for_each_claude_refs(repo_root: Path) -> set[str]:
     return {line.strip() for line in proc.stdout.splitlines() if line.strip().startswith(REF_PREFIX)}
 
 
-def _remote_refs(repo_root: Path) -> set[str]:
+def _remote_refs(repo_root: Path) -> tuple[set[str], str | None]:
     proc = _git(repo_root, ["for-each-ref", "--format=%(refname)", "refs/remotes"])
     if proc.returncode != 0:
-        return set()
-    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+        detail = (proc.stderr or proc.stdout).strip() or "remote refs unavailable"
+        return set(), detail
+    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}, None
 
 
 def _ref_is_valid_commit(repo_root: Path, ref: str) -> bool:
@@ -101,7 +102,7 @@ def prune_dispatch_refs(repo_root: Path, *, dry_run: bool = False) -> dict[str, 
     repo_root = repo_root.resolve()
     candidates = sorted(_for_each_claude_refs(repo_root) | _loose_claude_refs(repo_root))
     protected, protected_error = _worktree_branches(repo_root)
-    remotes = _remote_refs(repo_root)
+    remotes, remote_error = _remote_refs(repo_root)
     deleted: list[dict[str, str]] = []
     kept: list[dict[str, str]] = []
     errors: list[dict[str, str]] = []
@@ -112,6 +113,22 @@ def prune_dispatch_refs(repo_root: Path, *, dry_run: bool = False) -> dict[str, 
                 "ref": "<worktree-branches>",
                 "reason": "protected_branches_unavailable",
                 "error": protected_error,
+            }
+        )
+        return {
+            "repo_root": str(repo_root),
+            "candidate_count": len(candidates),
+            "deleted": deleted,
+            "kept": kept,
+            "errors": errors,
+            "aborted": True,
+        }
+    if remote_error:
+        errors.append(
+            {
+                "ref": "<remote-refs>",
+                "reason": "remote_refs_unavailable",
+                "error": remote_error,
             }
         )
         return {

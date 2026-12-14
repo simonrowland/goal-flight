@@ -123,12 +123,11 @@ Compose every judgment-bearing grok-executor Task prompt in this order:
 
 1. Open with `protocols/subagent-preamble.md` verbatim. Fill only
    repository path + north star. Repository path is the Mac checkout,
-   e.g. `$HOME/Repos/<project>`; resolve `$HOME` on the user's registered
-   computer before passing absolute paths to tools.
+   e.g. `/Users/me/Repos/<project>`.
 2. Immediately after the preamble, the grok-bot-only pin: executors
    default to the Grok Bot computer, **not** the user's Mac. Name
    `machineId` / "the user's registered computer" and absolute paths
-   under the user's `$HOME/Repos/...`. Every Read and Shell —
+   under `/Users/me/Repos/...`. Every Read and Shell —
    including the preamble's AGENTS.md / ORIENTATION.md reads — uses
    `machineId`. Do not clone the repo onto the box.
 3. Always pointer to `docs-private/rag/ORIENTATION.md` when present
@@ -297,7 +296,7 @@ The operator **is** allowed one wake-hygiene job, the same one Claude
 already has: after a host update or token-exhaustion pause, re-arm the
 listen doorbells (Claude re-arms Monitor / `supervise`). Surface that
 via roster fields already measured — `wake_armed`, `wake_covered`,
-`supervisor` absent — the same signal as a battery-engine
+`supervisor` absent — the same signal as a sample-tool-engine
 `wake unarmed` note. `goalflight_session_status.py` already prints
 `wake unarmed` / `wake unarmed with N non-terminal dispatches`. Do not
 invent a second reminder channel.
@@ -325,7 +324,7 @@ tell another session to check mail.
 
 SendToAgent (Grok Bot teammate DMs) is an optional extra ping among
 grok-bot agents. It is never the work inbox and never the bridge to
-Claude `battery-*` controllers.
+Claude `sample-tool-*` controllers.
 
 Deafness is re-arm listen, not user-as-mailman. A controller that is not
 seeing mail has an unarmed or dead doorbell (`wake unarmed`); re-arm

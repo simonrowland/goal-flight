@@ -21,9 +21,9 @@ if [ ! -x "$ACP_PY" ]; then
   exit 0
 fi
 
-if [ -f "$HOME/.config/opencode/litellm.env" ]; then
+if [ -f "$HOME/.config/goal-flight/litellm.env" ]; then
   # shellcheck disable=SC1090
-  source "$HOME/.config/opencode/litellm.env"
+  source "$HOME/.config/goal-flight/litellm.env"
 fi
 
 if [ -z "${LITELLM_API_KEY:-}" ] && [ -z "${LITELLM_MASTER_KEY:-}" ]; then

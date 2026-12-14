@@ -1,12 +1,10 @@
-"""lsof mount stat() warnings must not turn seat and scratch probes into "unknown".
+"""lsof mount stat() warnings must not turn cwd and scratch probes into "unknown".
 
 On 2026-10-27 smbfs volumes were mounted under /Volumes. From then on every
 lsof run printed a three-line "can't stat() smbfs file system" warning on
-stderr with exit status 0. Three callers treated any stderr as a failed probe:
-the seat cwd census (worker_cwd_unknown, so seats were never released or
-resumed), the seat open-handle probe (dedupe skipped every seat), and scratch
-retention (kept everything as lsof_error). Every other diagnostic must still
-fail closed.
+stderr with exit status 0. The cwd census and scratch retention must tolerate
+that warning family while every other diagnostic still fails closed. Seat
+open-handle checks use the native open-path snapshot.
 """
 from __future__ import annotations
 
@@ -20,7 +18,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 import goalflight_reap_dispatch_homes as reaper  # noqa: E402
-import goalflight_seat_dedupe as dedupe  # noqa: E402
 import goalflight_subprocess  # noqa: E402
 import goalflight_worktree_pool as pool  # noqa: E402
 
@@ -84,28 +81,11 @@ def test_cwd_census_exit_one_stays_unknown(monkeypatch, tmp_path: Path) -> None:
     assert pool._process_cwd_snapshot(timeout_s=5) is None
 
 
-def test_seat_open_handle_probe_survives_mount_warnings(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(
-        dedupe.goalflight_subprocess, "run_with_deadline",
-        _fake_run(1, b"", MOUNT_WARNINGS.encode()),
-    )
-    assert dedupe._seat_has_open_handles(tmp_path, 5) is False
-
-
-@pytest.mark.parametrize("stderr", OTHER_DIAGNOSTICS)
-def test_seat_open_handle_probe_other_diagnostics_raise(monkeypatch, tmp_path: Path, stderr: str) -> None:
-    monkeypatch.setattr(
-        dedupe.goalflight_subprocess, "run_with_deadline",
-        _fake_run(1, b"", stderr.encode()),
-    )
-    with pytest.raises(OSError):
-        dedupe._seat_has_open_handles(tmp_path, 5)
-
-
 def test_scratch_retention_snapshot_survives_mount_warnings(monkeypatch, tmp_path: Path) -> None:
     candidate = tmp_path / "old-owner"
     candidate.mkdir()
     output = "p123\0cPython\0\nf0\0tREG\0n/elsewhere/file\0\n"
+    monkeypatch.setattr(reaper, "_native_open_file_snapshot", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         reaper.goalflight_subprocess, "run_with_deadline", _fake_run(0, output, MOUNT_WARNINGS)
     )
@@ -118,6 +98,7 @@ def test_scratch_retention_snapshot_other_diagnostics_keep_all(monkeypatch, tmp_
     candidate = tmp_path / "old-owner"
     candidate.mkdir()
     output = "p123\0cPython\0\nf0\0tREG\0n/elsewhere/file\0\n"
+    monkeypatch.setattr(reaper, "_native_open_file_snapshot", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         reaper.goalflight_subprocess, "run_with_deadline", _fake_run(0, output, stderr)
     )
@@ -146,6 +127,7 @@ def test_scratch_retention_exit_one_keeps_all(monkeypatch, tmp_path: Path) -> No
     candidate = tmp_path / "old-owner"
     candidate.mkdir()
     output = "p123\0cPython\0\nf0\0tREG\0n/elsewhere/file\0\n"
+    monkeypatch.setattr(reaper, "_native_open_file_snapshot", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         reaper.goalflight_subprocess, "run_with_deadline", _fake_run(1, output, MOUNT_WARNINGS)
     )

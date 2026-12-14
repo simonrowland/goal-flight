@@ -627,23 +627,24 @@ rm -f "$TAIL" /tmp/watcher-out-marker-dead-$$.txt
 cleanup_pidfile "$PIDFILE_STEM"
 
 # ---- Case 1c: worker-dead final reconciliation sees bare COMPLETE before trailing prose ----
-TAIL="${TMPDIR:-/tmp}/test-watch-dead-reconcile-marker-$$.txt"
-PROMPT="${TMPDIR:-/tmp}/test-watch-dead-reconcile-marker-$$.prompt"
-OUT="${TMPDIR:-/tmp}/watcher-out-dead-reconcile-marker-$$.txt"
+TAIL=/tmp/test-watch-dead-reconcile-exampleone-$$.txt
+PROMPT=/tmp/test-watch-dead-reconcile-exampleone-$$.prompt
+OUT=/tmp/watcher-out-dead-reconcile-exampleone-$$.txt
 : > "$PROMPT"
 cat > "$TAIL" <<'EOF'
 
-RESULT: W-sample-task-2
-- The fixture contains a generic summary line.
-- A second line confirms this is synthetic parser input.
-- Follow-up review remains pending; no unsupported result is claimed.
+RESULT: W-exampleone-fixes-2
+- `short_dipole`: max_gain_dbi `1.7496324917822492`, directivity/gain linear `1.4961090471558036`
+- `half_wave_dipole`: max_gain_dbi `2.17743874914555`, directivity/gain linear `1.6509878413064911`
+- `small_loop_screen`: max_gain_dbi `1.7429620750016896`, gain linear `1.4938129068081143`
+- Grading remains honestly `BLOCKED(exampleone-source-unresolved)` / `REPORT_ONLY`; no literature numbers fabricated.
 
-COMPLETE: W-sample-task-2
+COMPLETE: W-exampleone-fixes-2
 
-Additional output after the marker does not change its result.
+No commit made. `GOALFLIGHT_STEER_FILE` was unset in this process, so no steer ack was possible.
 
 EOF
-run_dead_tail_case "case-1c dead reconcile bare COMPLETE" "$TAIL" "$PROMPT" "$OUT" "0" "W-sample-task-2"
+run_dead_tail_case "case-1c dead reconcile bare COMPLETE" "$TAIL" "$PROMPT" "$OUT" "0" "W-exampleone-fixes-2"
 if grep -q "terminal marker reconciled after worker exit" "$OUT"; then
   expect_eq "case-1c reconciliation summary emitted" "yes" "yes"
 else
@@ -652,51 +653,51 @@ fi
 rm -f "$TAIL" "$PROMPT" "$OUT"
 
 # ---- Case 1d: worker-dead final reconciliation sees STATUS: COMPLETE well before final prose ----
-TAIL="${TMPDIR:-/tmp}/test-watch-dead-reconcile-status-$$.txt"
-PROMPT="${TMPDIR:-/tmp}/test-watch-dead-reconcile-status-$$.prompt"
-OUT="${TMPDIR:-/tmp}/watcher-out-dead-reconcile-status-$$.txt"
+TAIL=/tmp/test-watch-dead-reconcile-rf-$$.txt
+PROMPT=/tmp/test-watch-dead-reconcile-rf-$$.prompt
+OUT=/tmp/watcher-out-dead-reconcile-rf-$$.txt
 : > "$PROMPT"
 {
-  echo "STATUS: COMPLETE: W-sample-task-3"
+  echo "STATUS: COMPLETE: W-sample-b5-round5"
   for idx in 1 2 3 4 5 6 7 8 9 10 11 12; do
     echo "post-marker summary line $idx"
   done
   cat <<'EOF'
-- [sample-report.md](docs/example/sample-report.md)
+- [example-report.md](/Users/me/Repos/sample-loop/docs-private/research/example-project/sample-b5/example-report.md)
 
 Verification:
-- `python3 -m pytest tests/example_parser.py -q`
-- `2 passed`
+- `PYTHONPATH=$PWD:$HOME/Repos python3 -m pytest templates/tests/test_example_configuration.py -q`
+- `48 passed, 11 skipped`
 - `git diff --check` clean
 
-Controller review can check the configured examples in sequence and report any missing input.
+Production controller should run production SAMPLE-B5 variants: base, half-ne, double-ne, double-b, flip-b, vacuum, then grade with `grade_example` in an environment with `h5py`.
 
-No source files outside the selected tests were touched; follow-up can confirm the shared parser rule.
+EXAMPLEAPP/ExampleOne files were not touched; EXAMPLEAPP P1 must align to this family Faraday sign convention in follow-up.
 
 EOF
 } > "$TAIL"
-run_dead_tail_case "case-1d dead reconcile STATUS COMPLETE" "$TAIL" "$PROMPT" "$OUT" "0" "W-sample-task-3"
+run_dead_tail_case "case-1d dead reconcile STATUS COMPLETE" "$TAIL" "$PROMPT" "$OUT" "0" "W-sample-b5-round5"
 rm -f "$TAIL" "$PROMPT" "$OUT"
 
 # ---- Case 1e: worker-dead final reconciliation sees markdown bullet/backtick COMPLETE ----
-TAIL="${TMPDIR:-/tmp}/test-watch-dead-reconcile-bullet-$$.txt"
-PROMPT="${TMPDIR:-/tmp}/test-watch-dead-reconcile-bullet-$$.prompt"
-OUT="${TMPDIR:-/tmp}/watcher-out-dead-reconcile-bullet-$$.txt"
+TAIL=/tmp/test-watch-dead-reconcile-exampletwo-$$.txt
+PROMPT=/tmp/test-watch-dead-reconcile-exampletwo-$$.prompt
+OUT=/tmp/watcher-out-dead-reconcile-exampletwo-$$.txt
 : > "$PROMPT"
 cat > "$TAIL" <<'EOF'
-- Environment-configuration coverage.
-- Missing-dependency fail-closed behavior.
+- Run-spec env coverage.
+- No-device fail-closed test without real `pyopencl`.
 
 Verification:
-- `python3 -m pytest tests/example_configuration.py -q` -> `3 passed`
+- `PYTHONPATH=$PWD:$HOME/Repos python3 -m pytest templates/tests/test_exampletwo_configuration.py -q` -> `12 passed in 0.75s`
 - `git diff --check` clean for target files.
-- `RESULT: W-sample-task-4 pytest exit=0`
-- `COMPLETE: W-sample-task-4 tests`
+- `RESULT: W-exampletwo-ctx pytest exit=0`
+- `COMPLETE: W-exampletwo-ctx tests`
 
-No external service was contacted.
+No live ExampleTwo run. No commit. `$GOALFLIGHT_STEER_FILE` was unset in tool env, so no steer messages to ack.
 
 EOF
-run_dead_tail_case "case-1e dead reconcile bullet backtick COMPLETE" "$TAIL" "$PROMPT" "$OUT" "0" "W-sample-task-4"
+run_dead_tail_case "case-1e dead reconcile bullet backtick COMPLETE" "$TAIL" "$PROMPT" "$OUT" "0" "W-exampletwo-ctx"
 rm -f "$TAIL" "$PROMPT" "$OUT"
 
 # ---- Case 1f: diff-context marker echo is not a terminal sign-off ----
@@ -747,7 +748,7 @@ EOF
   cat <<'EOF'
 OpenAI Codex v0.137.0
 --------
-workdir: /Users/example-user/Repos/goal-flight
+workdir: /Users/me/Repos/goal-flight
 model: gpt-5.5
 provider: openai
 approval: never
@@ -783,7 +784,7 @@ EOF
   cat <<'EOF'
 OpenAI Codex v0.137.0
 --------
-workdir: /Users/example-user/Repos/goal-flight
+workdir: /Users/me/Repos/goal-flight
 model: gpt-5.5
 provider: openai
 approval: never

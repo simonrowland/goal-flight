@@ -21,6 +21,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -108,6 +110,86 @@ def _git_identity_test_repo(tmp_path: Path) -> tuple[Path, Path, Path]:
     return project, operator_home, worker_home
 
 
+def test_apply_home_env_adds_git_auto_maintenance_config(tmp_path: Path) -> None:
+    env: dict[str, str] = {}
+
+    dispatch_mod._apply_home_env(env, tmp_path / "worker-home")
+
+    assert env["GIT_CONFIG_COUNT"] == "2"
+    assert env["GIT_CONFIG_KEY_0"] == "maintenance.auto"
+    assert env["GIT_CONFIG_VALUE_0"] == "false"
+    assert env["GIT_CONFIG_KEY_1"] == "gc.auto"
+    assert env["GIT_CONFIG_VALUE_1"] == "0"
+
+
+def test_apply_home_env_appends_git_auto_maintenance_config(tmp_path: Path) -> None:
+    env = {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "user.name",
+        "GIT_CONFIG_VALUE_0": "Worker Test",
+    }
+
+    dispatch_mod._apply_home_env(env, tmp_path / "worker-home")
+
+    assert env["GIT_CONFIG_COUNT"] == "3"
+    assert env["GIT_CONFIG_KEY_0"] == "user.name"
+    assert env["GIT_CONFIG_KEY_1"] == "maintenance.auto"
+    assert env["GIT_CONFIG_VALUE_1"] == "false"
+    assert env["GIT_CONFIG_KEY_2"] == "gc.auto"
+    assert env["GIT_CONFIG_VALUE_2"] == "0"
+
+
+def test_apply_home_env_preserves_existing_git_auto_maintenance_config(
+    tmp_path: Path,
+) -> None:
+    for present_key, present_value, missing_key, missing_value in (
+        ("maintenance.auto", "true", "gc.auto", "0"),
+        ("gc.auto", "5", "maintenance.auto", "false"),
+    ):
+        env = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": present_key,
+            "GIT_CONFIG_VALUE_0": present_value,
+        }
+
+        dispatch_mod._apply_home_env(env, tmp_path / "worker-home")
+
+        assert env["GIT_CONFIG_COUNT"] == "2"
+        assert env["GIT_CONFIG_KEY_0"] == present_key
+        assert env["GIT_CONFIG_VALUE_0"] == present_value
+        assert env["GIT_CONFIG_KEY_1"] == missing_key
+        assert env["GIT_CONFIG_VALUE_1"] == missing_value
+
+
+def test_apply_home_env_disables_git_auto_gc_in_real_repository(
+    tmp_path: Path,
+) -> None:
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = {"PATH": os.environ.get("PATH", "")}
+
+    dispatch_mod._apply_home_env(env, empty_home)
+    subprocess.run(
+        ["git", "init", str(repo)],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    result = subprocess.run(
+        ["git", "config", "--get", "gc.auto"],
+        cwd=repo,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.stdout.strip() == "0"
+
+
 def _assert_git_identity(
     cwd: Path, env: dict[str, str], *, name: str, email: str,
 ) -> None:
@@ -155,6 +237,10 @@ def test_worker_git_identity_survives_account_home_for_all_engine_shapes(
     monkeypatch.setenv("GOALFLIGHT_DISPATCH_DIR", str(tmp_path / "dispatch"))
     captured: dict[str, dict[str, str]] = {}
 
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "Inherited Worker Name")
+
     async def fake_run(cfg):
         captured[cfg.agent] = goalflight_acp_run._worker_spawn_env(cfg, None)
         return {
@@ -179,6 +265,13 @@ def test_worker_git_identity_survives_account_home_for_all_engine_shapes(
             ) == 0
         worker_env = captured[agent]
         assert worker_env["HOME"] == str(worker_home)
+        assert worker_env["GIT_CONFIG_COUNT"] == "3"
+        assert worker_env["GIT_CONFIG_KEY_0"] == "user.name"
+        assert worker_env["GIT_CONFIG_VALUE_0"] == "Inherited Worker Name"
+        assert worker_env["GIT_CONFIG_KEY_1"] == "maintenance.auto"
+        assert worker_env["GIT_CONFIG_VALUE_1"] == "false"
+        assert worker_env["GIT_CONFIG_KEY_2"] == "gc.auto"
+        assert worker_env["GIT_CONFIG_VALUE_2"] == "0"
         _assert_git_identity(
             project,
             worker_env,
@@ -893,39 +986,100 @@ def test_detached_acp_child_inherits_outer_seat_fd_and_cwd() -> None:
         assert args._worktree_seat is None
 
 
+@pytest.mark.parametrize("launch", ["permanent", "queued", "direct", "direct-slow-template"])
 def test_detached_acp_launcher_propagates_child_dispatch_refusal(
-    tmp_path: Path, monkeypatch, capsys
+    tmp_path: Path, monkeypatch, capsys, launch: str
 ) -> None:
+    slow_template = launch == "direct-slow-template"
+    deadline = launch in ("queued", "direct")
+    ready_after = 400 if slow_template else 21
     status_json = tmp_path / "resume.status.json"
-    reason = "resume source no longer exists"
+    reason = (
+        "seat preparation deadline exhausted: git checkout timed out"
+        if deadline else "resume source no longer exists"
+    )
     args = SimpleNamespace(
         _original_argv=["--agent", "claude", "--dispatch-id", "resume-child"],
         _worktree_seat=None,
         agent="claude",
         background_default_notice=False,
         dispatch_id="resume-child",
-        queue_launch_token="queue-token",
+        queue_launch_token="queue-token" if launch == "queued" else None,
+        in_place=launch == "permanent",
+        from_queue=launch == "queued",
     )
 
-    def spawn(_argv, **_kwargs):
+    def publish_status():
         status_json.write_text(
             json.dumps(
                 {
-                    "state": "failed_worktree",
-                    "dispatch_refused": True,
+                    "dispatch_id": args.dispatch_id,
+                    "state": "queued" if launch == "queued" else "failed_worktree",
+                    "status_launch_admission_deferred": launch == "queued",
+                    "dispatch_refused": not deadline,
                     "error": reason,
                 }
             ),
             encoding="utf-8",
         )
+
+    elapsed = 0.0
+    wall_start = time.time()
+    if launch == "queued":
+        args._queue_launch_deadline = 40.0
+    monkeypatch.setattr(dispatch_mod, "_inherited_seat_lock_present", lambda: False)
+    if slow_template:
+        import goalflight_seat_cow
+
+        flag = tmp_path / "remint-cow.flag"
+        flag.touch()
+        monkeypatch.setattr(goalflight_worktree_pool, "_remint_cow_flag_path", lambda: flag)
+        monkeypatch.setattr(goalflight_seat_cow, "time", SimpleNamespace(monotonic=lambda: elapsed))
+        monkeypatch.setenv(dispatch_mod.DRAIN_LAUNCH_DEADLINE_ENV, "300")
+
+    def spawn(_argv, **kwargs):
+        child_env = kwargs["env"]
+        if launch == "queued":
+            assert child_env[dispatch_mod.DRAIN_LAUNCH_DEADLINE_ENV] == "40.0"
+        else:
+            assert dispatch_mod.DRAIN_LAUNCH_DEADLINE_ENV not in child_env
+        if slow_template:
+            # The direct child starts with no carried deadline and uses the
+            # real flagged template budget. Its worker appears after the build.
+            assert goalflight_seat_cow._template_build_deadline(
+                tmp_path, "unused", overall_deadline=300.0
+            ) == 600.0
+        elif not deadline:
+            publish_status()
         return 424242
 
+    def tick(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        if deadline and elapsed >= ready_after and not status_json.exists():
+            publish_status()
+
+    def find_record(_dispatch_id):
+        if slow_template and elapsed >= ready_after:
+            return {"worker_pid": 424243, "queue_launch_token": None}
+        return None
+
+    monkeypatch.setattr(dispatch_mod, "_LAUNCH_MARKER_EMITTED", False)
     monkeypatch.setattr(dispatch_mod, "_spawn_daemonized_process", spawn)
     monkeypatch.setattr(dispatch_mod, "_apply_web_qa_env", lambda *_args: None)
-    monkeypatch.setattr(dispatch_mod, "_find_dispatch_record", lambda *_args: None)
+    monkeypatch.setattr(dispatch_mod, "_find_dispatch_record", find_record)
+    monkeypatch.setattr(dispatch_mod, "_commit_task_redispatch_and_release", lambda *_args: None)
+    monkeypatch.setattr(dispatch_mod, "_mark_queue_claim_worker_spawn_intent", lambda *_args: None)
+    monkeypatch.setattr(dispatch_mod, "_mark_queue_claim_worker_spawned", lambda *_args: None)
     monkeypatch.setattr(
-        dispatch_mod.goalflight_compat, "pid_alive", lambda _pid: False
+        dispatch_mod.goalflight_compat, "pid_alive",
+        lambda _pid: (deadline or slow_template) and elapsed < ready_after,
     )
+    if deadline or slow_template:
+        monkeypatch.setattr(
+            dispatch_mod, "time",
+            SimpleNamespace(monotonic=lambda: elapsed, time=lambda: wall_start + elapsed, sleep=tick),
+        )
     monkeypatch.setattr(
         dispatch_mod, "_release_worktree_occupancy_lock", lambda *_args, **_kwargs: None
     )
@@ -947,8 +1101,19 @@ def test_detached_acp_launcher_propagates_child_dispatch_refusal(
         capacity_wait_s=0,
     )
 
-    assert rc == 64
-    assert reason in capsys.readouterr().err
+    captured = capsys.readouterr()
+    if slow_template:
+        assert rc == 0
+        assert elapsed >= 400
+        assert "DISPATCH-LAUNCHED " in captured.out
+    elif deadline:
+        assert rc == 75
+        assert captured.out == dispatch_mod._dispatch_refusal_line(
+            args.dispatch_id, reason, permanent=False
+        )
+    else:
+        assert rc == 64
+        assert reason in captured.err
 
 
 def test_build_acp_cfg_injects_orientation_prompt_text(
@@ -3852,10 +4017,10 @@ def test_acp_worker_omits_remote_runner_without_project_config(tmp_path, monkeyp
 def test_acp_launch_uses_project_remote_ci_config_and_grants_its_spool(
     tmp_path, monkeypatch,
 ) -> None:
-    project_root = tmp_path / "pm2"
+    project_root = tmp_path / "ex2"
     worker_cwd = project_root / "worktrees" / "s-1"
     config_path = project_root / ".goal-flight" / "remote-ci.json"
-    spool = tmp_path / "state" / "remote-ci" / "projects" / "pm2" / "spool"
+    spool = tmp_path / "state" / "remote-ci" / "projects" / "ex2" / "spool"
     worker_cwd.mkdir(parents=True)
     config_path.parent.mkdir(parents=True)
     config_path.write_text(json.dumps({"paths": {

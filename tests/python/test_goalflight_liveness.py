@@ -585,7 +585,14 @@ def test_not_starved_zero_cpu_still_wedges_at_idle_timeout() -> None:
     ) == "wedged"
 
 
-def test_system_starved_darwin_low_power_low_idle() -> None:
+def test_system_starved_darwin_low_power_low_idle(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        goalflight_liveness.goalflight_compat,
+        "resolve_state_dir",
+        lambda: tmp_path,
+    )
+    monkeypatch.setattr(goalflight_liveness, "_DARWIN_LOW_POWER_CACHE", None)
+
     def fake_check_output(argv, **_kwargs):
         if argv == ["pmset", "-g"]:
             return "System-wide power settings:\n lowpowermode 1\n"
@@ -598,6 +605,72 @@ def test_system_starved_darwin_low_power_low_idle() -> None:
         raise AssertionError(argv)
 
     assert _system_starved_uncached(platform_name="darwin", check_output=fake_check_output) is True
+
+
+def test_darwin_low_power_mode_cache_hits_process_and_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        goalflight_liveness.goalflight_compat,
+        "resolve_state_dir",
+        lambda: tmp_path,
+    )
+    monkeypatch.setattr(goalflight_liveness, "_DARWIN_LOW_POWER_CACHE", None)
+    calls: list[list[str]] = []
+
+    def fake_check_output(argv, **_kwargs):
+        calls.append(argv)
+        return "System-wide power settings:\n lowpowermode 1\n"
+
+    assert goalflight_liveness._darwin_low_power_mode_enabled(fake_check_output) is True
+    assert goalflight_liveness._darwin_low_power_mode_enabled(fake_check_output) is True
+    assert calls == [["pmset", "-g"]]
+
+    # A second process has no in-memory value, but reuses the shared state-dir cache.
+    monkeypatch.setattr(goalflight_liveness, "_DARWIN_LOW_POWER_CACHE", None)
+    assert goalflight_liveness._darwin_low_power_mode_enabled(fake_check_output) is True
+    assert calls == [["pmset", "-g"]]
+
+
+def test_darwin_low_power_file_cache_preserves_remaining_ttl(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        goalflight_liveness.goalflight_compat,
+        "resolve_state_dir",
+        lambda: tmp_path,
+    )
+    wall_now = [1_800_000_000.0]
+    monotonic_now = [200.0]
+    monkeypatch.setattr(
+        goalflight_liveness,
+        "time",
+        SimpleNamespace(
+            time=lambda: wall_now[0],
+            monotonic=lambda: monotonic_now[0],
+        ),
+    )
+    monkeypatch.setattr(goalflight_liveness, "_DARWIN_LOW_POWER_CACHE", None)
+    (tmp_path / "liveness-low-power.json").write_text(
+        json.dumps({"captured_at": wall_now[0] - 55.0, "enabled": True}),
+        encoding="utf-8",
+    )
+    calls: list[list[str]] = []
+
+    def fake_check_output(argv, **_kwargs):
+        calls.append(argv)
+        return "System-wide power settings:\n lowpowermode 0\n"
+
+    assert goalflight_liveness._darwin_low_power_mode_enabled(fake_check_output) is True
+    monotonic_now[0] += 4.0
+    wall_now[0] += 4.0
+    assert goalflight_liveness._darwin_low_power_mode_enabled(fake_check_output) is True
+    assert calls == []
+
+    monotonic_now[0] += 2.0
+    wall_now[0] += 2.0
+    assert goalflight_liveness._darwin_low_power_mode_enabled(fake_check_output) is False
+    assert calls == [["pmset", "-g"]]
 
 
 def test_system_starved_failed_read_is_unknown_and_not_cached() -> None:
@@ -648,7 +721,16 @@ def test_system_starved_failed_read_is_unknown_and_not_cached() -> None:
             goalflight_liveness._SYSTEM_STARVED_CACHE = None
 
 
-def test_system_starved_darwin_missing_lowpowermode_is_unknown() -> None:
+def test_system_starved_darwin_missing_lowpowermode_is_unknown(
+    tmp_path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        goalflight_liveness.goalflight_compat,
+        "resolve_state_dir",
+        lambda: tmp_path,
+    )
+    monkeypatch.setattr(goalflight_liveness, "_DARWIN_LOW_POWER_CACHE", None)
+
     def fake_check_output(argv, **_kwargs):
         if argv == ["pmset", "-g"]:
             return "System-wide power settings:\n sleep 0\n"
@@ -659,7 +741,16 @@ def test_system_starved_darwin_missing_lowpowermode_is_unknown() -> None:
     ) is None
 
 
-def test_system_starved_darwin_low_power_off_is_not_starved() -> None:
+def test_system_starved_darwin_low_power_off_is_not_starved(
+    tmp_path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        goalflight_liveness.goalflight_compat,
+        "resolve_state_dir",
+        lambda: tmp_path,
+    )
+    monkeypatch.setattr(goalflight_liveness, "_DARWIN_LOW_POWER_CACHE", None)
+
     def fake_check_output(argv, **_kwargs):
         if argv == ["pmset", "-g"]:
             return "System-wide power settings:\n lowpowermode 0\n"

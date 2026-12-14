@@ -950,7 +950,7 @@ def _next_payload_key(record: dict[str, object]) -> str:
     four items -- and the projection state flips projected/stale on its own
     schedule.  Keying on the serialized payload made the repeat gate false on
     almost every beat, so the floor never engaged and every controller was
-    woken by the same frontier several times an hour (battery-perf, 2026-09-12).
+    woken by the same frontier several times an hour (sample-tool-perf, 2026-09-12).
     """
     payload = record.get("payload")
     source = payload if isinstance(payload, dict) else {}

@@ -911,7 +911,7 @@ def case_cursor_read_only_data_dir_is_dispatch_scoped() -> None:
     ) as other_raw:
         own = Path(own_raw)
         other = Path(other_raw)
-        nested = own / "projects" / "Users-simonrowland-Repos-example"
+        nested = own / "projects" / "Users-me-Repos-example"
         other_target = other / "forbidden.txt"
         worktree_target = ROOT / f".goalflight-cursor-sandbox-probe-{os.getpid()}"
         assert not worktree_target.exists()
@@ -939,7 +939,7 @@ def case_cursor_read_only_data_dir_is_dispatch_scoped() -> None:
             "from pathlib import Path\n"
             "import os\n"
             "own = Path(os.environ['CURSOR_DATA_DIR'])\n"
-            "nested = own / 'projects' / 'Users-simonrowland-Repos-example'\n"
+            "nested = own / 'projects' / 'Users-me-Repos-example'\n"
             "nested.mkdir(parents=True)\n"
             "(nested / 'mcp-disabled.json').write_text('[]\\n')\n"
             "for target, label in ((Path(os.environ['CURSOR_DATA_DIR']).parent "

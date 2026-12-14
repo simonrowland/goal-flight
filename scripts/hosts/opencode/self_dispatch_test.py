@@ -12,7 +12,7 @@ the orchestrator conversation (no raw worker logs).
 
 Usage:
 
-  source ~/.config/opencode/litellm.env   # when using litellm/* models
+  source ~/.config/goal-flight/litellm.env   # when using litellm/* models
   ./scripts/hosts/opencode/self_dispatch_test.py --json
 """
 
@@ -46,7 +46,7 @@ def _excerpt(text: str, limit: int = 1000) -> str:
 def _load_litellm_env() -> None:
     if os.environ.get("LITELLM_API_KEY") or os.environ.get("LITELLM_MASTER_KEY"):
         return
-    env_file = Path.home() / ".config/opencode/litellm.env"
+    env_file = Path.home() / ".config/goal-flight/litellm.env"
     if not env_file.is_file():
         return
     for line in env_file.read_text().splitlines():

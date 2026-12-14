@@ -21,6 +21,7 @@ import fcntl
 import gzip
 import getpass
 import hashlib
+import heapq
 import io
 import ipaddress
 import json
@@ -28,6 +29,7 @@ import logging
 import math
 import marshal
 import os
+import resource
 import posixpath
 from pathlib import Path, PurePosixPath
 import re
@@ -43,9 +45,10 @@ import time
 import uuid
 import zlib
 from dataclasses import dataclass, field, replace
-from typing import Any, BinaryIO, Callable, Mapping, MutableMapping, Sequence
+from typing import Any, BinaryIO, Callable, Iterator, Mapping, MutableMapping, Sequence
 
 import goalflight_compat
+import goalflight_cleanup_progress as cleanup_progress
 import goalflight_dispatch_paths
 import goalflight_ledger
 
@@ -90,6 +93,7 @@ MAX_RESULT_TAIL_KIB = 64
 MAX_RESULT_ARTIFACT_BYTES = 128 * 1024 * 1024
 MAX_RESULT_ARTIFACT_RUNS_PER_COMMAND = 5
 RESULT_ARTIFACT_LIMIT_ENV = "GOALFLIGHT_REMOTE_CI_MAX_RESULT_ARTIFACT_BYTES"
+NO_PROGRESS_TIMEOUT_ENV = "GOALFLIGHT_REMOTE_CI_NO_PROGRESS_TIMEOUT_SECONDS"
 SSH_CONTROL_PATH_LIMIT = 104
 SSH_MUX_CONTROL_COMMAND_TIMEOUT_SECONDS = 2.0
 # Keep a timed-out master bypassed for the configured ControlPersist=5m lifetime.
@@ -114,6 +118,7 @@ RESIDENT_COLLECTION_RETRY_WINDOW_SECONDS = 10 * 60.0
 RESIDENT_COLLECTION_RETRY_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 8.0)
 SNAPSHOT_SETUP_TIMEOUT_SECONDS = 120.0
 DAEMON_DRAIN_TIMEOUT_SECONDS = 1800.0
+DAEMON_METADATA_REFRESH_SECONDS = 10 * 60.0
 DRAIN_CLIENT_WAIT_TIMEOUT_SECONDS = 3 * 60 * 60
 DRAIN_SUBMIT_POLL_SECONDS = 7.0
 DRAIN_CHECK_INTERVAL_SECONDS = 30.0
@@ -145,6 +150,7 @@ REMOTE_ENV_ALLOWLIST = frozenset({
     "PYTHONPATH", "TZ",
 })
 RECEIPT_METADATA_FIELDS = frozenset({"dispatch_id", "controller_label"})
+PAIR_BASE_RESULT_SCAN_LIMIT = 64
 
 
 def _bundle_transfer_timeout_seconds(bundle_bytes: int) -> float:
@@ -153,6 +159,19 @@ def _bundle_transfer_timeout_seconds(bundle_bytes: int) -> float:
         BUNDLE_TRANSFER_FLOOR_SECONDS
         + bundle_bytes / BUNDLE_MINIMUM_THROUGHPUT_BYTES_PER_SECOND,
     )
+
+
+def _source_clock() -> tuple[float, float]:
+    # Child usage includes git and rsync. Overlapping daemon arms can make
+    # this process-level child usage an upper bound for an individual arm.
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return time.monotonic(), time.thread_time() + usage.ru_utime + usage.ru_stime
+
+
+def _source_elapsed(started: tuple[float, float]) -> dict[str, float]:
+    wall, cpu = _source_clock()
+    return {"source_prepare_wall_seconds": wall - started[0],
+            "source_prepare_cpu_seconds": cpu - started[1]}
 
 
 def _bundle_transfer_metrics(
@@ -426,6 +445,7 @@ def _gc_box_report(nodes: Mapping[str, Any], *, apply: bool) -> list[dict[str, A
             report.append(item)
         except (RemoteCIError, OSError, subprocess.SubprocessError) as exc:
             report.append({"box": name, "error": str(exc)})
+        cleanup_progress.advance()
     return report
 
 
@@ -469,6 +489,10 @@ class NoHealthyBox(RemoteCIError):
 
 class NoCapacityAvailable(NoHealthyBox):
     """Reached Studios are temporarily unavailable for placement."""
+
+
+class DrainWaitExpired(RemoteCIError):
+    """The deadline expired while fencing work against a project drain."""
 
 
 class HealthProbeUnknown(RemoteCIError):
@@ -724,6 +748,7 @@ class RunnerConfig:
     base_collection_option: str
     heavy_command_ids: frozenset[str]
     command_overrides: dict[str, "CommandOverride"]
+    command_profiles: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -734,6 +759,11 @@ class CommandOverride:
     pytest_args: tuple[str, ...] = ()
     wall_timeout_seconds: float | None = None
     exclusive_per_box: bool = False
+    command: tuple[str, ...] | None = None
+
+    @property
+    def exit_only(self) -> bool:
+        return self.command is not None
 
 
 @dataclass(frozen=True)
@@ -774,6 +804,7 @@ class DaemonConfig:
     fallback: str = "queue"
     repo_url: str | None = None
     git_push_transport: bool = False
+    rsync_source: bool = False
     environment: dict[str, Any] = field(default_factory=lambda: {
         "requirements_file": "requirements-test.txt",
     })
@@ -784,6 +815,7 @@ class DaemonConfig:
     profile_enabled: bool = False
     local_env: dict[str, str | None] = field(default_factory=dict)
     config_identity: ConfigIdentity | None = None
+    config_without_rsync: str | None = field(default=None, repr=False, compare=False)
     deny_boxes: frozenset[str] = field(default_factory=frozenset)
 
     @classmethod
@@ -799,7 +831,7 @@ class DaemonConfig:
                     )
                     if "retention" in normalized or "retainedoutput" in normalized:
                         raise ConfigError(
-                            "output retention is unsupported"
+                            "output retention is unsupported; use the hand-run store regen and score_store lanes"
                         )
                     pending.append(child)
             elif isinstance(value, list):
@@ -990,7 +1022,7 @@ class DaemonConfig:
             label = f"runner.command_overrides.{command_id}"
             override = _mapping(raw_override, label)
             unknown = override.keys() - {
-                "env_set", "env_unset", "whole_suite", "pytest_args",
+                "command", "env_set", "env_unset", "whole_suite", "pytest_args",
                 "wall_timeout_seconds", "exclusive_per_box",
             }
             if unknown:
@@ -998,12 +1030,9 @@ class DaemonConfig:
             env_set = _string_map(override.get("env_set", {}), f"{label}.env_set")
             invalid_env_names = sorted(name for name in env_set if not _ENV_RE.fullmatch(name))
             env_unset = _strings(override.get("env_unset", []), f"{label}.env_unset")
-            if (RESULT_ARTIFACT_LIMIT_ENV in env_set
-                    or RESULT_ARTIFACT_LIMIT_ENV in env_unset):
-                raise ConfigError(
-                    f"{label} cannot override {RESULT_ARTIFACT_LIMIT_ENV}; "
-                    "set it in runner.env"
-                )
+            for name in (*env_set, *env_unset):
+                if name.startswith("GOALFLIGHT_REMOTE_CI_"):
+                    raise ConfigError(f"{label} cannot override {name}")
             invalid_env_names.extend(name for name in env_unset if not _ENV_RE.fullmatch(name))
             if invalid_env_names:
                 raise ConfigError(f"{label} environment names must be valid variable names")
@@ -1026,13 +1055,67 @@ class DaemonConfig:
                 raise ConfigError(
                     f"{label}.wall_timeout_seconds is required for whole_suite commands"
                 )
+            command = (
+                _command(override["command"], f"{label}.command")
+                if "command" in override else None
+            )
+            if command is not None and (
+                "pytest" in posixpath.basename(command[0]).lower()
+                or _pytest_argument_index(command) is not None
+            ):
+                raise ConfigError(
+                    f"{label}.command cannot run pytest; use the normal pytest runner"
+                )
+            if command is not None and (whole_suite or pytest_args):
+                raise ConfigError(
+                    f"{label}.command cannot be combined with whole_suite or pytest_args"
+                )
+            if command is not None and {
+                "GOALFLIGHT_RUN_SHA", "GOALFLIGHT_CANDIDATE_SHA",
+                "GOALFLIGHT_BASE_SHA", "GOALFLIGHT_DEFAULT_BRANCH_SHA",
+            }.intersection((*env_set, *env_unset)):
+                raise ConfigError(
+                    f"{label} cannot override command revision environment variables"
+                )
             command_overrides[command_id] = CommandOverride(
                 env_set, env_unset, whole_suite, pytest_args,
-                wall_timeout_seconds, exclusive_per_box,
+                wall_timeout_seconds, exclusive_per_box, command,
             )
+
+        command_profiles: dict[str, tuple[str, ...]] = {}
+        raw_profiles = _mapping(
+            runner.get("command_profiles", {}), "runner.command_profiles",
+        )
+        for command_id, raw_prefix in raw_profiles.items():
+            label = f"runner.command_profiles.{command_id}"
+            try:
+                _safe_id(command_id, "runner.command_profiles command id")
+            except RemoteCIError as exc:
+                raise ConfigError(str(exc)) from exc
+            prefix = _strings(raw_prefix, label, nonempty=True)
+            if len(prefix) != 2 or not _is_python_interpreter(prefix[0]):
+                raise ConfigError(
+                    f"{label} must be a Python interpreter and one checkout-relative script path"
+                )
+            if prefix[1].startswith("-"):
+                raise ConfigError(f"{label} script path must be checkout-relative")
+            _profile_file_token(prefix[1], label=f"{label} script path", config=True)
+            command_profiles[command_id] = tuple(prefix)
+            override = command_overrides.get(command_id)
+            if override and (override.whole_suite or override.pytest_args):
+                raise ConfigError(
+                    f"{label} cannot also use whole_suite or pytest_args overrides"
+                )
 
         runner_env = _string_map(runner.get("env", {}), "runner.env")
         _result_artifact_limit_bytes(runner_env)
+        if NO_PROGRESS_TIMEOUT_ENV in runner_env:
+            label = f"runner.env.{NO_PROGRESS_TIMEOUT_ENV}"
+            try:
+                no_progress_timeout = float(runner_env[NO_PROGRESS_TIMEOUT_ENV])
+            except ValueError as exc:
+                raise ConfigError(f"{label} must be positive and finite") from exc
+            _positive_number(no_progress_timeout, label)
         runner_config = RunnerConfig(
             command=_command(runner.get("command"), "runner.command"),
             test_command=_command(runner.get("test_command"), "runner.test_command"),
@@ -1051,6 +1134,7 @@ class DaemonConfig:
                 _strings(runner.get("heavy_command_ids", []), "runner.heavy_command_ids")
             ),
             command_overrides=command_overrides,
+            command_profiles=command_profiles,
         )
 
         selection = _mapping(required("selection"), "selection")
@@ -1089,6 +1173,9 @@ class DaemonConfig:
         git_push_transport = raw.get("git_push_transport", False)
         if not isinstance(git_push_transport, bool):
             raise ConfigError("git_push_transport must be a boolean")
+        rsync_source = raw.get("rsync_source", False)
+        if not isinstance(rsync_source, bool):
+            raise ConfigError("rsync_source must be a boolean")
         if "environment" in raw and "test_requirements" in raw:
             raise ConfigError("use environment or legacy test_requirements, not both")
         raw_environment = raw.get("environment")
@@ -1346,6 +1433,7 @@ class DaemonConfig:
             fallback=fallback,
             repo_url=repo_url,
             git_push_transport=git_push_transport,
+            rsync_source=rsync_source,
             environment=environment,
             checkout_basename=checkout_basename,
             receipt_probes=receipt_probes,
@@ -1384,18 +1472,29 @@ def _read_config_identity(path: Path) -> ConfigIdentity:
     return _read_config_snapshot(path)[1]
 
 
-def load_config(path: str | os.PathLike[str]) -> DaemonConfig:
-    config_path = Path(path).expanduser().resolve()
-    contents, identity = _read_config_snapshot(config_path)
+def _decode_config(contents: bytes, path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(contents.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ConfigError(f"cannot read config {config_path}: {exc}") from exc
-    if not isinstance(raw, Mapping):
+        raise ConfigError(f"cannot read config {path}: {exc}") from exc
+    if not isinstance(raw, dict):
         raise ConfigError("config root must be an object")
+    return raw
+
+
+def _config_without_rsync(raw: Mapping[str, Any]) -> str:
+    return json.dumps({key: value for key, value in raw.items() if key != "rsync_source"},
+                      sort_keys=True)
+
+
+def load_config(path: str | os.PathLike[str]) -> DaemonConfig:
+    config_path = Path(path).expanduser().resolve()
+    contents, identity = _read_config_snapshot(config_path)
+    raw = _decode_config(contents, config_path)
     return replace(
         DaemonConfig.from_mapping(raw, path=config_path),
         config_identity=identity,
+        config_without_rsync=_config_without_rsync(raw),
     )
 
 
@@ -1996,12 +2095,38 @@ class RemoteNode:
             payload, bundle_path, operation="env-check", timeout=timeout,
         )
 
+    def rsync_source(
+        self, upload: Path, paths: Sequence[Path], *, timeout: float, manifest: Path | None = None,
+    ) -> int:
+        template = self._command_template(disable_multiplexing=True, require_pinned_host=True)
+        if (Path(template[0]).name != "ssh" or template[-2:] != ("{host}", "{script}")
+                or re.fullmatch(r"/[a-zA-Z0-9/._-]+", str(upload)) is None):
+            raise RemoteCIError("configured route cannot carry rsync")
+        host = self._host_template_value()
+        shell = shlex.join(expand_command(template[:-2], {"host": host, "box": self.box.name}))
+        target = upload / "checkout" if manifest is not None else upload
+        options = []
+        if manifest is not None:
+            options = ["--ignore-times", f"--files-from={manifest}", "--from0"]
+        result = self.executor(
+            ["rsync", "-a", "--stats", "-e", shell, f"--rsync-path={upload / 'receive'}",
+             *options, *(f"{path}/" if manifest is not None else str(path) for path in paths),
+             f"{host}:{target}/"],
+            {**os.environ, **self.box.env, "LC_ALL": "C"}, timeout,
+        )
+        if result.returncode or result.timed_out:
+            raise RemoteCIError(f"rsync transfer failed: {result.stderr.strip()}")
+        count = re.search(r"(?:Total sent|Total bytes sent):[ \t]*([\d,]+)", result.stdout, re.IGNORECASE)
+        if count is None:
+            raise RemoteCIError("rsync did not report bytes sent")
+        return int(count[1].replace(",", ""))
+
     def call(self, operation: str, *, _transport_timeout: float | None = None,
              _disable_multiplexing: bool = False, **values: Any) -> Any:
         bundle_path = None
         bundle_size = None
         bundle_transfer_budget = None
-        if operation in {"submit", "env-check"}:
+        if operation in {"env-check", "submit"} and "rsync_source_id" not in values:
             raw_bundle_path = values.pop("candidate_bundle_path", None)
             if raw_bundle_path is None:
                 raise RemoteCIError(
@@ -2040,10 +2165,10 @@ class RemoteNode:
                         or not math.isfinite(setup_timeout) or setup_timeout <= 0):
                     raise RemoteCIError("env-check timeout must be positive and finite")
                 _transport_timeout = (
-                    bundle_transfer_budget + setup_timeout
+                    (bundle_transfer_budget or 0) + setup_timeout
                     + REMOTE_TRANSPORT_ALLOWANCE_SECONDS
                 )
-            elif operation == "submit":
+            elif operation == "submit" and bundle_path is not None:
                 _transport_timeout = (
                     bundle_transfer_budget + REMOTE_TRANSPORT_ALLOWANCE_SECONDS
                 )
@@ -2091,7 +2216,7 @@ class RemoteNode:
         payload["protocol_version"] = NODE_PROTOCOL_VERSION
         payload["helper_sha256"] = hashlib.sha256(source).hexdigest()
         payload["helper_size_bytes"] = len(source)
-        if operation in {"submit", "env-check"}:
+        if bundle_path is not None:
             invoke_stream = (
                 self._invoke_streamed_submit if operation == "submit"
                 else self._invoke_streamed_env_check
@@ -2128,7 +2253,7 @@ class RemoteNode:
         if (result.returncode == NODE_HELPER_INSTALL_REQUIRED
                 and isinstance(parsed, dict)
                 and parsed.get("bootstrap") == "install-required"):
-            if operation == "env-check":
+            if operation == "env-check" and bundle_path is not None:
                 result, bundle_stream_prefix_size = self._invoke_streamed_env_check(
                     payload, bundle_path, timeout=remaining_timeout(),
                 )
@@ -2173,7 +2298,7 @@ class RemoteNode:
                 "received an unversioned legacy response; refusing legacy full-body behavior"
             )
         if result.timed_out:
-            if operation == "submit":
+            if operation == "submit" and bundle_path is not None:
                 raise RemoteTransportTimeoutError(
                     "bundle transfer deadline exceeded "
                     f"(bundle={bundle_size} bytes, elapsed={bundle_transfer_elapsed:.3f}s, "
@@ -2605,6 +2730,7 @@ def _pytest_argument_index(command: Sequence[str]) -> int | None:
 def _command_with_override(
     command: Sequence[str], override: CommandOverride | None, *,
     cwd_relative: str, profile_enabled: bool, pytest_workers_cap: int | None,
+    targeted: bool = False,
 ) -> tuple[str, ...]:
     if override is None or not (override.whole_suite or override.pytest_args):
         return tuple(command)
@@ -2617,7 +2743,7 @@ def _command_with_override(
             )
         raise RemoteCIError("pytest command configuration requires a pytest command")
     additions = list(override.pytest_args)
-    if override.whole_suite:
+    if override.whole_suite and not targeted:
         additions.append(posixpath.relpath("tests", cwd_relative or "."))
     configured = (*command[:start], *additions, *command[start:])
     if profile_enabled and pytest_workers_cap is not None:
@@ -2774,6 +2900,15 @@ def _profile_python_prefix(command: Sequence[str]) -> bool:
             and tuple(command[1:3]) == ("-m", "pytest"))
 
 
+def _validate_profiled_command_prefix(
+    command: Sequence[str], prefix: Sequence[str], *, command_id: str,
+) -> None:
+    if tuple(command[:len(prefix)]) != tuple(prefix):
+        raise RemoteCIError(
+            f"profiled command for {command_id!r} must begin with its configured argv prefix"
+        )
+
+
 def _cap_profile_worker_arguments(
     arguments: Sequence[str], cap: int, *, label: str, config: bool,
 ) -> tuple[str, ...]:
@@ -2849,7 +2984,13 @@ def _validate_profile_runner_template(command: Sequence[str], *, label: str) -> 
 
 def _profile_command_files(
     command: Sequence[str], *, label: str, generated_node_id: str | None = None,
+    command_profile: Sequence[str] | None = None, command_id: str | None = None,
 ) -> tuple[str, ...]:
+    if command_profile is not None:
+        _validate_profiled_command_prefix(
+            command, command_profile, command_id=command_id or label,
+        )
+        return ()
     if not _profile_python_prefix(command):
         if not command or not _is_python_interpreter(command[0]):
             rejected_token = command[0] if command else "<missing>"
@@ -2865,7 +3006,7 @@ def _profile_command_files(
         )
     arguments = list(command[3:])
     if generated_node_id is not None:
-        if not arguments or arguments[-1] != generated_node_id:
+        if generated_node_id not in arguments:
             rejected_token = arguments[-1] if arguments else "<missing>"
             _profile_grammar_error(
                 label,
@@ -2873,15 +3014,17 @@ def _profile_command_files(
                 f"rejected token {rejected_token!r}",
                 config=False,
             )
-        file_path, separator, test_selector = generated_node_id.partition("::")
-        if not separator or not test_selector:
-            _profile_grammar_error(
-                label,
-                f"has an invalid generated node selector; rejected token {generated_node_id!r}",
-                config=False,
-            )
-        _profile_file_token(file_path, label=label, config=False)
-        arguments[-1] = file_path
+        for index in range(arguments.index(generated_node_id), len(arguments)):
+            node_id = arguments[index]
+            file_path, separator, test_selector = node_id.partition("::")
+            if not separator or not test_selector:
+                _profile_grammar_error(
+                    label,
+                    f"has an invalid generated node selector; rejected token {node_id!r}",
+                    config=False,
+                )
+            _profile_file_token(file_path, label=label, config=False)
+            arguments[index] = file_path
     return _profile_parse_arguments(
         arguments, label=label, allow_files=True,
         require_files=True,
@@ -3061,6 +3204,10 @@ def validate_request(payload: Mapping[str, Any], config: DaemonConfig) -> dict[s
                 raise RemoteCIError("recheck must be a non-negative integer")
             if recheck > 5:
                 raise RemoteCIError("recheck must be at most 5")
+    if "fresh_base" in request and (
+        not isinstance(request["fresh_base"], bool) or request.get("base_sha") is None
+    ):
+        raise RemoteCIError("fresh_base must be a boolean on a paired request")
     for field in ("head_sha", "snapshot_sha"):
         value = request.get(field, request.get("candidate_sha"))
         if value is None and command is not None:
@@ -3109,10 +3256,32 @@ def validate_request(payload: Mapping[str, Any], config: DaemonConfig) -> dict[s
             raise RemoteCIError("command must be a non-empty argv list")
         request["command_id"] = _safe_id(request.get("command_id"), "command_id")
         command_override = config.runner.command_overrides.get(request["command_id"])
-        whole_suite = bool(command_override and command_override.whole_suite)
+        command_profile = config.runner.command_profiles.get(request["command_id"])
         test_file_args: tuple[str, ...] = ()
+        configured_command = (
+            command_override.command if command_override is not None else None
+        )
+        whole_suite = bool(command_override and command_override.whole_suite)
         validation_command = command
-        if whole_suite:
+        if configured_command is not None:
+            if request.get("test_files", []) != [] or request.get("selection", []) != []:
+                raise RemoteCIError(
+                    "configured commands cannot include caller test selection fields"
+                )
+            if request.get("base_sha") is not None:
+                # Fixed commands receive candidate and default-branch revisions
+                # that are absent from the recorded base fingerprint.
+                request["fresh_base"] = True
+            request["cwd_relative"] = ""
+            if tuple(command) != configured_command:
+                raise RemoteCIError("configured command must match exactly without caller selectors")
+        elif command_profile is not None:
+            _profile_command_files(
+                command, label="profiled command",
+                command_profile=command_profile,
+                command_id=request["command_id"],
+            )
+        elif whole_suite:
             pytest_start = _pytest_argument_index(command)
             if pytest_start is None:
                 raise RemoteCIError(
@@ -3125,19 +3294,19 @@ def validate_request(payload: Mapping[str, Any], config: DaemonConfig) -> dict[s
                     "whole-suite commands must leave pytest arguments and test paths "
                     "to runner.command_overrides"
                 )
-            if config.never_route:
-                raise ProfileIneligible(
-                    "whole-suite commands cannot run while never_route is configured",
-                    fallback_reason="never-route",
-                )
         else:
             validation_command = _command_with_override(
                 command, command_override, cwd_relative=cwd_relative,
                 profile_enabled=config.profile_enabled,
                 pytest_workers_cap=config.runner.pytest_workers_cap,
             )
-        if not whole_suite and config.profile_enabled:
-            if config.runner.pytest_workers_cap is not None:
+        if (configured_command is not None or whole_suite) and config.never_route:
+            raise ProfileIneligible(
+                "whole-suite commands cannot run while never_route is configured",
+                fallback_reason="never-route",
+            )
+        if configured_command is None and not whole_suite and config.profile_enabled:
+            if command_profile is None and config.runner.pytest_workers_cap is not None:
                 command = list(_cap_profile_pytest_workers(
                     command, config.runner.pytest_workers_cap,
                     label="profiled command", config=False,
@@ -3147,17 +3316,18 @@ def validate_request(payload: Mapping[str, Any], config: DaemonConfig) -> dict[s
                     validation_command, config.runner.pytest_workers_cap,
                     label="profiled command", config=False,
                 )
-            selected = _profile_command_files(
-                validation_command, label="profiled command",
-            )
-            test_file_args = tuple(
-                _profile_file_identity(
-                    path, repo_root=Path(request["repo_root"]),
-                    cwd_relative=cwd_relative, label="profile test selector",
+            if command_profile is None:
+                selected = _profile_command_files(
+                    validation_command, label="profiled command",
                 )
-                for path in selected
-            )
-        elif not whole_suite:
+                test_file_args = tuple(
+                    _profile_file_identity(
+                        path, repo_root=Path(request["repo_root"]),
+                        cwd_relative=cwd_relative, label="profile test selector",
+                    )
+                    for path in selected
+                )
+        elif configured_command is None and not whole_suite and command_profile is None:
             pytest_selection = _command_pytest_selection(
                 validation_command, config.selection, repo_root=request["repo_root"],
                 cwd_relative=cwd_relative,
@@ -3203,6 +3373,9 @@ def validate_request(payload: Mapping[str, Any], config: DaemonConfig) -> dict[s
             request.pop("snapshot_sha", None)
             request.pop("dirty", None)
     else:
+        override = config.runner.command_overrides.get(str(request.get("command_id")))
+        if override and override.command is not None:
+            raise RemoteCIError("configured commands cannot include caller test selection fields")
         test_files = request.get("test_files")
         if config.profile_enabled:
             if (not isinstance(test_files, list) or not test_files
@@ -3262,15 +3435,22 @@ def validate_request(payload: Mapping[str, Any], config: DaemonConfig) -> dict[s
                     fallback_reason="never-route",
                 )
     box_set_value = request.get("box_set")
+    denied_hosts = {
+        _safe_id(name, f"deny_hosts[{index}]")
+        for index, name in enumerate(_strings(request.get("deny_hosts", []), "deny_hosts"))
+    }
+    if denied_hosts and box_set_value is None:
+        box_set_value = sorted(config.boxes)
     box_set: tuple[str, ...] | None = None
     if box_set_value is not None:
         if (not isinstance(box_set_value, list)
                 or any(not isinstance(name, str) for name in box_set_value)):
             raise RemoteCIError("box_set must be a list of box names")
-        box_set = tuple(dict.fromkeys(
+        names = dict.fromkeys(
             _safe_id(name, f"box_set[{index}]")
             for index, name in enumerate(box_set_value)
-        ))
+        )
+        box_set = tuple(name for name in names if name not in denied_hosts)
         request["box_set"] = list(box_set)
         eligible_boxes = {
             name for name in box_set
@@ -3282,6 +3462,8 @@ def validate_request(payload: Mapping[str, Any], config: DaemonConfig) -> dict[s
             raise RemoteCIError(
                 "requested box set has no eligible boxes in the daemon pool "
                 "after deny_boxes and seat limits"
+                + (f" and request deny_hosts: {', '.join(sorted(denied_hosts))}"
+                   if denied_hosts else "")
             )
     requested_box = request.get("box")
     if requested_box is not None:
@@ -3796,6 +3978,9 @@ class RemoteReceipt:
     skipped: int = 0
     duration_seconds: float | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    has_test_counts: bool = True
+    # Local verdict policy comes from config, never from receipt contents.
+    exit_only: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -3803,14 +3988,17 @@ class RemoteReceipt:
             "hostname": self.hostname,
             "status": self.status,
             "returncode": self.returncode,
-            "passed": self.passed,
-            "failed": self.failed,
-            "skipped": self.skipped,
-            "errors": self.errors,
-            "failing_node_ids": list(self.failing_node_ids),
-            "collection_import_errors": list(self.collection_import_errors),
-            "first_error_lines": list(self.first_error_lines),
         }
+        if self.has_test_counts:
+            result.update({
+                "passed": self.passed,
+                "failed": self.failed,
+                "skipped": self.skipped,
+                "errors": self.errors,
+                "failing_node_ids": list(self.failing_node_ids),
+                "collection_import_errors": list(self.collection_import_errors),
+                "first_error_lines": list(self.first_error_lines),
+            })
         if self.duration_seconds is not None:
             result["duration_seconds"] = self.duration_seconds
         result.update(self.metadata)
@@ -3883,6 +4071,9 @@ def parse_receipt(value: Mapping[str, Any] | str | os.PathLike[str]) -> RemoteRe
         collection_import_errors=tuple(dict.fromkeys(collection_errors)),
         first_error_lines=_list_field(raw.get("first_error_lines"), "receipt first_error_lines"),
         duration_seconds=duration,
+        has_test_counts=any(
+            name in raw for name in ("passed", "failed", "skipped", "errors")
+        ),
         metadata={
             key: raw[key]
             for key in (
@@ -3895,10 +4086,14 @@ def parse_receipt(value: Mapping[str, Any] | str | os.PathLike[str]) -> RemoteRe
                 "profile", "project_id", "policy_outcome",
                 "head_sha", "snapshot_sha", "dirty",
                 "dispatch_id", "controller_label", "command_sha",
+                "cwd_relative", "caller_env_sha256", "box_env_sha256",
                 "daemon_config_sha256", "daemon_config_mtime_ns",
                 "daemon_config_size_bytes",
                 "failure_summary", "failure_excerpt", "failure_summary_complete",
-                "stdout_path",
+                "stdout_path", "stderr_path", "source_transport", "source_fallback_reason",
+                "source_rsync_bytes_sent", "source_bundle_bytes_sent",
+                "source_prepare_cpu_seconds", "source_prepare_wall_seconds",
+                "source_history_shallow",
             )
             if key in raw
         },
@@ -3908,6 +4103,7 @@ def parse_receipt(value: Mapping[str, Any] | str | os.PathLike[str]) -> RemoteRe
 def _execution_receipt_metadata(
     argv: Sequence[str], selection: Sequence[str], env: Mapping[str, str],
     receipt_metadata: Mapping[str, str] | None = None,
+    *, cwd_relative: str = "",
 ) -> dict[str, str]:
     normalized_argv = [str(value) for value in argv]
     normalized_selection = [str(value) for value in selection]
@@ -3917,6 +4113,8 @@ def _execution_receipt_metadata(
     ).encode("utf-8")
     metadata = {
         "command_sha": hashlib.sha256(digest_input).hexdigest(),
+        "cwd_relative": cwd_relative,
+        "caller_env_sha256": _environment_sha256(env),
     }
     for source, target in (
         ("GOALFLIGHT_DISPATCH_ID", "dispatch_id"),
@@ -3930,6 +4128,12 @@ def _execution_receipt_metadata(
         if isinstance(value, str) and value:
             metadata[key] = value
     return metadata
+
+
+def _environment_sha256(env: Mapping[str, str]) -> str:
+    return hashlib.sha256(
+        json.dumps(dict(env), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 def _daemon_config_receipt_metadata(config: DaemonConfig) -> dict[str, Any]:
@@ -3991,6 +4195,35 @@ class ArmSpec:
     generated_node_id: str | None = None
     spool_path: Path | None = None
     box_set: tuple[str, ...] | None = None
+    rsync_source: bool | None = None
+    base_sha: str | None = None
+    default_branch_sha: str | None = None
+
+
+def _default_branch_sha(root: Path) -> str:
+    for ref in ("refs/remotes/origin/HEAD", "refs/heads/main", "refs/heads/master"):
+        result = _run_git_process(root, ["rev-parse", "--verify", f"{ref}^{{commit}}"], timeout=30)
+        if result.returncode == 0:
+            return result.stdout.strip()
+    raise RemoteCIError("cannot resolve the project's default branch")
+
+
+def _command_revision_environment(
+    spec: ArmSpec, command_override: CommandOverride | None,
+) -> dict[str, str]:
+    if command_override is None or command_override.command is None:
+        return {}
+    if not spec.default_branch_sha:
+        raise RemoteCIError("configured command requires the default branch SHA")
+    environment = {
+        "GOALFLIGHT_RUN_SHA": spec.sha,
+        "GOALFLIGHT_CANDIDATE_SHA": spec.candidate_sha,
+        "GOALFLIGHT_DEFAULT_BRANCH_SHA": spec.default_branch_sha,
+        "GOALFLIGHT_REMOTE_CI_EXIT_ONLY": "1",
+    }
+    if spec.base_sha is not None:
+        environment["GOALFLIGHT_BASE_SHA"] = spec.base_sha
+    return environment
 
 
 @dataclass(frozen=True)
@@ -4008,6 +4241,7 @@ class ArmOutcome:
     setup_failure_type: str | None = None
     remote_ticket_accepted: bool | None = None
     bundle_transfer: dict[str, int | float | bool] | None = None
+    source_metrics: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         value: dict[str, Any] = {
@@ -4018,7 +4252,7 @@ class ArmOutcome:
             "cancelled": self.cancelled,
         }
         if self.receipt is not None:
-            value["receipt"] = self.receipt.to_dict()
+            value["receipt"] = {**self.receipt.to_dict(), **(self.source_metrics or {})}
         if self.identity is not None:
             value["remote_run"] = self.identity.to_dict()
         if self.lease is not None:
@@ -4029,6 +4263,8 @@ class ArmOutcome:
             value["bundle_transfer"] = self.bundle_transfer
         if self.error:
             value["error"] = self.error
+        if self.source_metrics is not None:
+            value.update(self.source_metrics)
         if self.setup_failure_type:
             value["setup_failure_type"] = self.setup_failure_type
         if self.remote_ticket_accepted is not None:
@@ -4111,9 +4347,21 @@ def _candidate_bundle_extra_refs(spec: ArmSpec) -> tuple[str, ...]:
 
 
 def _setup_failure_detail(outcome: ArmOutcome) -> str | None:
+    if outcome.status == "killed-by-deadline":
+        return outcome.error
     if outcome.status != "setup-failed":
         return None
     return outcome.error or "remote setup failed"
+
+
+def _deadline_error(completed: Mapping[str, Any]) -> str:
+    detail = completed.get("error")
+    label = detail if isinstance(detail, str) else "INCOMPLETE"
+    return (
+        f"{label}: killed-by-deadline/{completed.get('deadline_kind') or 'unknown'}: "
+        f"wall={completed.get('wall_seconds')}s cpu={completed.get('cpu_seconds')}s "
+        f"last_progress={completed.get('last_progress')} bytes"
+    )
 
 
 Executor = Callable[..., CommandResult]
@@ -4532,8 +4780,7 @@ class RemoteRunner:
     ) -> str | BoxPlacement:
         ranked: list[tuple[int, float, int, int, str, str, str]] = []
         excluded = set(excluding)
-        names = ([requested] if requested is not None and requested not in excluded
-                 else [] if requested is not None else
+        names = ([requested] if requested is not None else
                  [name for name in sorted(self.nodes) if name not in excluded])
         measured_boxes: list[tuple[str, float, int, bool, str, str | None]] = []
         skip_causes: dict[str, str] = {}
@@ -4774,7 +5021,8 @@ class RemoteRunner:
                             cpu_unknown_boxes.add(name)
                             skip_causes[name] = f"health-unknown (CPU sample: {exc})"
                         elif (_is_transient_health_probe_error(exc)
-                              and "connection refused" not in str(exc).lower()):
+                              and (requested is not None
+                                   or "connection refused" not in str(exc).lower())):
                             reached_boxes.add(name)
                             transient_probe_boxes.add(name)
                             skip_causes[name] = f"health-unknown (transient probe: {exc})"
@@ -4797,7 +5045,8 @@ class RemoteRunner:
             if reached_boxes:
                 unhealthy_boxes = {
                     name for name in reached_boxes
-                    if (getattr(self.config, "admission_mode", None) != "box"
+                    if ((requested is not None
+                         or getattr(self.config, "admission_mode", None) != "box")
                         and skip_causes.get(name, "").startswith("unhealthy ("))
                 }
                 temporary_unavailable = (
@@ -4867,27 +5116,68 @@ class RemoteRunner:
         eligible_boxes = self._eligible_box_names(box_set)
         if not eligible_boxes:
             if box_set is not None:
+                reasons = []
+                for name in box_set:
+                    if name not in configured_boxes:
+                        reason = "not configured"
+                    elif name in denied_boxes:
+                        reason = "denied by project policy"
+                    elif self.nodes[name].box.max_concurrent_seats <= 0:
+                        reason = "no seats configured"
+                    else:
+                        reason = "not eligible"
+                    reasons.append(f"{name}: {reason}")
                 raise NoHealthyBox(
                     "requested box set has no eligible boxes in the daemon pool "
-                    "after deny_boxes and seat limits"
+                    "after deny_boxes and seat limits; " + "; ".join(reasons)
                 )
             raise NoHealthyBox(
                 "no configured Studio is eligible after deny_boxes and seat limits"
             )
+        single_box_pin = box_set is not None and len(box_set) == 1
         if requested is not None and requested not in eligible_boxes:
+            if box_set is not None and requested in box_set and not single_box_pin:
+                raise NoHealthyBox(
+                    f"box {requested!r} is not eligible in this multi-box request"
+                )
             raise NoCapacityAvailable(
                 f"box {requested!r} is outside the request's eligible box set"
             )
         excluded = (
-            set(excluding) | drain_boxes | denied_boxes
+            (set(excluding) - {requested}) | drain_boxes | denied_boxes
             | (configured_boxes - eligible_boxes)
         )
         if requested is not None and requested in drain_boxes:
             raise NoCapacityAvailable(
                 f"box {requested} is unavailable while a project drain is held"
             )
-        if requested is None and drain_boxes and not (set(self.nodes) - excluded):
-            raise NoCapacityAvailable("all Studio placement is held by a project drain")
+        candidate_names = {requested} if requested is not None else eligible_boxes
+        remaining_names = candidate_names - excluded
+        if not remaining_names:
+            details = []
+            for name in sorted(candidate_names):
+                if name in drain_boxes:
+                    reason = "unavailable while a project drain is held"
+                elif name in denied_boxes:
+                    reason = "denied by project policy"
+                elif name in excluding:
+                    reason = "excluded after a previous placement attempt"
+                elif name not in eligible_boxes:
+                    reason = "not eligible in this request"
+                else:
+                    reason = "excluded from this placement attempt"
+                details.append(f"{name}: {reason}")
+            if candidate_names & drain_boxes:
+                raise NoCapacityAvailable(
+                    "no eligible Studio remains; " + "; ".join(details)
+                )
+            if single_box_pin and candidate_names & set(excluding):
+                raise NoCapacityAvailable(
+                    "no eligible Studio remains; " + "; ".join(details)
+                )
+            raise NoHealthyBox(
+                "no healthy Studio remains; " + "; ".join(details)
+            )
         chooser = (self._choose_box_local_r2
                    if getattr(self.config, "fallback", "local") != "queue"
                    else self._choose_box_queue)
@@ -4898,6 +5188,8 @@ class RemoteRunner:
                 _require_project_seat=_require_project_seat,
             )
         except NoCapacityAvailable as exc:
+            if requested is not None:
+                raise
             per_box_reasons = getattr(exc, "box_reasons", {})
             blocking_admission = getattr(self.config, "admission_mode", None) != "box"
             retryable_unhealthy = (
@@ -4945,8 +5237,7 @@ class RemoteRunner:
     ) -> str | BoxPlacement:
         ranked: list[tuple[int, float, int, int, str, str, str]] = []
         excluded = set(excluding)
-        names = ([requested] if requested is not None and requested not in excluded
-                 else [] if requested is not None else
+        names = ([requested] if requested is not None else
                  [name for name in sorted(self.nodes) if name not in excluded])
         measured_boxes: list[tuple[str, float, int, bool, str, str | None]] = []
         skip_causes: dict[str, str] = {}
@@ -5195,7 +5486,8 @@ class RemoteRunner:
                             cpu_unknown_boxes.add(name)
                             skip_causes[name] = f"health-unknown (CPU sample: {exc})"
                         elif (_is_transient_health_probe_error(exc)
-                              and "connection refused" not in str(exc).lower()):
+                              and (requested is not None
+                                   or "connection refused" not in str(exc).lower())):
                             reached_boxes.add(name)
                             transient_probe_boxes.add(name)
                             skip_causes[name] = f"health-unknown (transient probe: {exc})"
@@ -5218,7 +5510,8 @@ class RemoteRunner:
             if reached_boxes:
                 unhealthy_boxes = {
                     name for name in reached_boxes
-                    if (getattr(self.config, "admission_mode", None) != "box"
+                    if ((requested is not None
+                         or getattr(self.config, "admission_mode", None) != "box")
                         and skip_causes.get(name, "").startswith("unhealthy ("))
                 }
                 if (self.config.fallback == "queue"
@@ -5561,6 +5854,7 @@ class RemoteRunner:
 
     def _resident_command_spec(self, spec: ArmSpec, node: RemoteNode) -> dict[str, Any]:
         command_override = self.config.runner.command_overrides.get(spec.command_id or "")
+        command_profile = self.config.runner.command_profiles.get(spec.command_id or "")
         known = {
             "box": spec.box, "host": node.box.host, "arm": spec.arm,
             "sha": spec.sha, "tip_sha": spec.tip_sha,
@@ -5568,7 +5862,14 @@ class RemoteRunner:
             "overlay": "1" if spec.overlay else "0",
             "managed_run_directory": str(node.box.managed_run_directory),
         }
-        if spec.command is not None:
+        if command_override is not None and command_override.command is not None:
+            argv = _resident_template_argv(
+                command_override.command, known,
+                selection=(), test_files=(),
+                test_command=self.config.runner.test_command,
+            )
+            expand_template = True
+        elif spec.command is not None:
             argv = list(spec.command)
             expand_template = False
         elif self.config.profile_enabled:
@@ -5589,6 +5890,7 @@ class RemoteRunner:
             argv, command_override, cwd_relative=spec.cwd_relative,
             profile_enabled=self.config.profile_enabled,
             pytest_workers_cap=self.config.runner.pytest_workers_cap,
+            targeted=spec.generated_node_id is not None,
         ))
 
         env = _build_command_environment(
@@ -5601,6 +5903,7 @@ class RemoteRunner:
             )
         env.update({"GOALFLIGHT_REMOTE_CI_" + name.upper(): str(value)
                     for name, value in known.items()})
+        env.update(_command_revision_environment(spec, command_override))
         environment_recipe = _expanded_environment_recipe(self.config, node.box)
         base_overlays = _expanded_base_overlays(self.config, node.box)
         seat_sibling_links = _expanded_seat_sibling_links(self.config, node.box)
@@ -5667,6 +5970,8 @@ class RemoteRunner:
         command: dict[str, Any] = {
             "argv": argv,
             "env": env,
+            **({"command_profile_prefix": list(command_profile)}
+               if command_profile is not None else {}),
             "timeout": self.config.runner.timeout_seconds,
             "wall_timeout": (
                 command_override.wall_timeout_seconds
@@ -5746,6 +6051,7 @@ class RemoteRunner:
         self, spec: ArmSpec, node: RemoteNode, key: Mapping[str, str],
         record: Mapping[str, Any], *,
         collection_retry_started_at: float | None = None,
+        box_env_sha256: str | None = None,
     ) -> ArmOutcome | None:
         completed = record.get("result")
         if not isinstance(completed, Mapping):
@@ -5777,16 +6083,9 @@ class RemoteRunner:
                               None, identity, cancelled=True, lease=dict(record),
                               remote_ticket_accepted=True)
         if kind == "killed-by-deadline":
-            deadline_error = None
-            deadline_error = (
-                f"killed-by-deadline/{completed.get('deadline_kind') or 'unknown'}: "
-                f"wall={completed.get('wall_seconds')}s "
-                f"cpu={completed.get('cpu_seconds')}s "
-                f"last_progress={completed.get('last_progress')} bytes"
-            )
             return ArmOutcome(spec.arm, "killed-by-deadline", 124, None, identity,
                               timed_out=True, cancelled=True, lease=dict(record),
-                              error=deadline_error, remote_ticket_accepted=True)
+                              error=_deadline_error(completed), remote_ticket_accepted=True)
         if kind == "deadline" or completed.get("timed_out"):
             return ArmOutcome(spec.arm, "timeout", 124, None, identity,
                               timed_out=True, cancelled=True, lease=dict(record),
@@ -5909,20 +6208,23 @@ class RemoteRunner:
                     or self._normalize_hostname(receipt.hostname) != expected_hostname):
                 raise ReceiptError("receipt hostname differs from the measured node")
             receipt_valid = True
+            override = self.config.runner.command_overrides.get(spec.command_id or "")
             artifacts = self._fetch_command_artifacts(
                 spec, fetch_node, key, record,
                 retry_deadline=collection_retry_deadline,
             )
             receipt = replace(
                 receipt,
+                exit_only=bool(override and override.exit_only),
                 metadata={
                     **receipt.metadata,
                     **({"result_artifacts": artifacts} if artifacts else {}),
                     **_daemon_config_receipt_metadata(self.config),
                     **_execution_receipt_metadata(
                         execution_argv, spec.selection, spec.caller_env,
-                        spec.receipt_metadata,
+                        spec.receipt_metadata, cwd_relative=spec.cwd_relative,
                     ),
+                    "box_env_sha256": box_env_sha256,
                 },
             )
         except ReceiptError as exc:
@@ -6172,12 +6474,7 @@ class RemoteRunner:
             if time.monotonic() >= deadline:
                 raise NoCapacityAvailable("request deadline expired before remote work admission")
             destination_eligible = box_name in eligible_boxes
-            if destination_eligible:
-                node, arguments = prepare(current)
-                if node.box.name != box_name:
-                    raise RemoteCIError("work preparation selected a different box")
-            else:
-                node, arguments = None, {}
+            node, arguments = None, {}
             blocked = False
             callback_started = False
             call_started = False
@@ -6190,6 +6487,9 @@ class RemoteRunner:
                             or box_name in _drain_unavailable_boxes(self.config)):
                         blocked = True
                     else:
+                        node, arguments = prepare(current)
+                        if node.box.name != box_name:
+                            raise RemoteCIError("work preparation selected a different box")
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             raise NoCapacityAvailable(
@@ -6217,7 +6517,26 @@ class RemoteRunner:
                 raise
             if not blocked:
                 raise AssertionError("work admission exited without a result or drain block")
+            if len(eligible_boxes) == 1 and box_name in eligible_boxes:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise NoCapacityAvailable(
+                        f"box {box_name} is unavailable while a project drain is held"
+                    )
+                sleeper = getattr(self, "sleeper", None) or time.sleep
+                sleeper(min(max(self.config.poll_seconds, 0.005), remaining))
+                tried.clear()
+                if time.monotonic() >= deadline:
+                    raise NoCapacityAvailable(
+                        f"box {box_name} remained unavailable while a project drain was held"
+                    )
+                current = placement
+                continue
             tried.add(box_name)
+            if not (eligible_boxes - tried):
+                raise NoCapacityAvailable(
+                    f"box {box_name} is unavailable while a project drain is held"
+                )
             try:
                 current = self.choose_box(
                     excluding=tuple(sorted(tried)), deadline=deadline,
@@ -6228,6 +6547,267 @@ class RemoteRunner:
                 raise NoCapacityAvailable(
                     f"box {box_name} is unavailable while a project drain is held; {exc}"
                 ) from exc
+
+    @staticmethod
+    def _discard_rsync_source(node: RemoteNode, source_id: str | None) -> None:
+        if source_id is not None:
+            with contextlib.suppress(RemoteCIError, OSError):
+                node.call("rsync-discard", source_id=source_id)
+
+    def _rsync_enabled(self, spec: ArmSpec) -> bool:
+        return self.config.rsync_source if spec.rsync_source is None else spec.rsync_source
+
+    @staticmethod
+    def _legacy_source_required(metrics: Mapping[str, Any]) -> bool:
+        return metrics.get("source_fallback_reason") in {
+            "node does not advertise rsync source",
+            "node mirror has no confirmed rsync basis",
+            "no rsync snapshot route",
+            "node does not advertise rsync env-check",
+        }
+
+    def _try_rsync_source(
+        self, node: RemoteNode, spec: ArmSpec, *, deadline: float | None = None,
+    ) -> tuple[str | None, dict[str, Any]]:
+        source_id, metrics = self._stage_rsync_source(node, spec, deadline=deadline)
+        if (source_id is None and "confirmed rsync basis changed before mint"
+                in metrics.get("source_fallback_reason", "")
+                and (deadline is None or time.monotonic() < deadline)):
+            return self._stage_rsync_source(node, spec, deadline=deadline)
+        return source_id, metrics
+
+    def _stage_rsync_source(
+        self, node: RemoteNode, spec: ArmSpec, *, deadline: float | None,
+    ) -> tuple[str | None, dict[str, Any]]:
+        metrics: dict[str, Any] = {"source_transport": "bundle"}
+        if not self._rsync_enabled(spec):
+            metrics["source_fallback_reason"] = "disabled by project config"
+            return None, metrics
+        root = spec.snapshot_root
+        if (root is None or not isinstance(node, RemoteNode)
+                or Path(node.box.remote_exec[0]).name != "ssh"):
+            metrics["source_fallback_reason"] = "no rsync snapshot route"
+            return None, metrics
+        source_id = None
+        try:
+            def budget(seconds: float) -> float:
+                return _snapshot_timeout(deadline, seconds)
+
+            sha = spec.sha
+            env = _snapshot_git_environment()
+            offset = 0
+            while True:
+                offered = _git_output(
+                    root, ["rev-list", "--max-count=64", f"--skip={offset}", sha],
+                    env=env, timeout=budget(30),
+                ).splitlines()
+                if not offered:
+                    raise RemoteCIError("warm mirror has no shared rsync basis")
+                capability = node.call(
+                    "rsync-basis", repo=self.config.repo, basis_candidates=offered,
+                    _transport_timeout=budget(30),
+                )
+                if not isinstance(capability, Mapping) or capability.get("rsync_source") is not True:
+                    metrics["source_fallback_reason"] = "node does not advertise rsync source"
+                    return None, metrics
+                if spec.arm == "env-check" and capability.get("rsync_env_check") is not True:
+                    metrics["source_fallback_reason"] = "node does not advertise rsync env-check"
+                    return None, metrics
+                basis = capability.get("commit")
+                if capability.get("more_candidates") is not True:
+                    break
+                offset += len(offered)
+            manifest_supported = capability.get("rsync_manifest") == "delta-v1"
+            negotiated = capability.get("basis_negotiated") is True
+            if negotiated and basis not in offered:
+                raise RemoteCIError("node selected an unoffered rsync basis")
+            # Legacy helpers ignore the offer and may name another client's private tip.
+            if (not isinstance(basis, str) or not _SHA_RE.fullmatch(basis)
+                    or (not negotiated and basis not in offered and _run_git_process(
+                        root, ["cat-file", "-e", f"{basis}^{{commit}}"],
+                        env=env, timeout=budget(30),
+                    ).returncode)):
+                metrics["source_fallback_reason"] = "node mirror has no confirmed rsync basis"
+                return None, metrics
+
+            def git_bytes(*args: str, input_data: bytes | None = None) -> bytes:
+                return subprocess.run(
+                    ["git", "-C", str(root), *args], check=True, capture_output=True,
+                    env=env, timeout=budget(30), input=input_data,
+                ).stdout
+
+            tree = git_bytes("rev-parse", f"{sha}^{{tree}}").strip().decode("ascii")
+            changed, deleted, blobs, _links_changed = _snapshot_delta(
+                root, basis, tree, deadline=deadline,
+            )
+            changed_list = b"".join(path + b"\0" for path in changed)
+            sizes = git_bytes(
+                "cat-file", "--batch-check=%(objectsize)",
+                input_data=b"".join(blob + b"\n" for blob in blobs),
+            )
+            transfer_timeout = _bundle_transfer_timeout_seconds(
+                sum(int(size) for size in sizes.splitlines())
+            )
+            setup_timeout = BUNDLE_TRANSFER_TIMEOUT_SECONDS
+            with tempfile.TemporaryDirectory(prefix="goalflight-rsync-") as directory:
+                scratch = Path(directory)
+                if manifest_supported:
+                    changes = scratch / "delta-v1"
+                    changes.write_bytes(
+                        b"".join(b"D" + path + b"\0" for path in deleted)
+                        + b"".join(b"M" + path + b"\0" for path in changed)
+                    )
+                else:
+                    changes = scratch / "deletions"
+                    changes.write_bytes(b"".join(path + b"\0" for path in deleted))
+                commit = scratch / "commit"
+                commit_data = git_bytes("cat-file", "commit", sha)
+                commit.write_bytes(commit_data)
+                _headers, separator, _message = commit_data.partition(b"\n\n")
+                if not separator:
+                    raise RemoteCIError("rsync snapshot commit is malformed")
+                parent_shas = [
+                    line[7:].decode("ascii")
+                    for line in _headers.split(b"\n")
+                    if line.startswith(b"parent ")
+                ]
+                source = root
+                if changed and ((spec.dirty and spec.arm == "base")
+                                or (sha != spec.head_sha and not spec.dirty)):
+                    source = scratch / "historical"
+                    source.mkdir()
+                    env["GIT_INDEX_FILE"] = str(scratch / "index")
+                    env["GIT_WORK_TREE"] = str(source)
+                    git_bytes("read-tree", sha)
+                    git_bytes("checkout-index", "--stdin", "-z", f"--prefix={source}/",
+                              input_data=changed_list)
+                opened = node.call(
+                    "rsync-open", repo=self.config.repo, _transport_timeout=budget(30),
+                )
+                if (not isinstance(opened, Mapping)
+                        or not isinstance(opened.get("source_id"), str)
+                        or not isinstance(opened.get("directory"), str)):
+                    raise RemoteCIError("node did not return an rsync upload")
+                source_id = opened["source_id"]
+                upload = Path(opened["directory"])
+
+                def send_ancestry(commits: list[str]) -> None:
+                    ancestry_started = time.monotonic()
+                    ancestry_bundle = scratch / "ancestry.bundle"
+                    ancestry_refs = []
+                    ancestry_prefix = (
+                        "refs/goalflight/remote-ci/rsync-ancestry/"
+                        + uuid.uuid4().hex
+                    )
+                    bundle_deadline = time.monotonic() + BUNDLE_PREPARATION_TIMEOUT_SECONDS
+                    if deadline is not None:
+                        bundle_deadline = min(bundle_deadline, deadline)
+                    try:
+                        for index, parent_sha in enumerate(commits):
+                            parent_ref = f"{ancestry_prefix}/{index}"
+                            git_bytes(
+                                "update-ref", parent_ref, parent_sha,
+                                "0" * len(parent_sha),
+                            )
+                            ancestry_refs.append((parent_ref, parent_sha))
+                        _create_snapshot_bundle(
+                            root, ancestry_refs[0][0], ancestry_bundle,
+                            commits[0], basis,
+                            extra_refs=[ref for ref, _sha in ancestry_refs[1:]],
+                            deadline=bundle_deadline, require_basis=True,
+                        )
+                        ancestry_bytes = ancestry_bundle.stat().st_size
+                        if ancestry_bytes > MAX_SUBMIT_BUNDLE_BYTES:
+                            raise RemoteCIBundleTooLargeError(
+                                "rsync ancestry bundle exceeds the 512 MiB limit"
+                            )
+                        node.transfer_bundle(ancestry_bundle, str(upload))
+                    finally:
+                        for parent_ref, parent_sha in ancestry_refs:
+                            git_bytes(
+                                "update-ref", "-d", parent_ref, parent_sha,
+                            )
+                    ancestry_seconds = time.monotonic() - ancestry_started
+                    print(
+                        "remote-ci rsync ancestry bundle "
+                        f"request={spec.request_id} arm={spec.arm} "
+                        f"bytes={ancestry_bytes} elapsed_seconds={ancestry_seconds:.3f}",
+                        file=sys.stderr, flush=True,
+                    )
+
+                required = list(parent_shas)
+                if spec.overlay and spec.candidate_sha not in required:
+                    required.append(spec.candidate_sha)
+                if required and capability.get("rsync_prerequisites") is True:
+                    def ensure_objects():
+                        return node.call(
+                            "rsync-prerequisites", source_id=source_id, repo=self.config.repo,
+                            commits=required, repo_url=self.config.repo_url,
+                            source_timeout=budget(setup_timeout),
+                            _transport_timeout=budget(setup_timeout),
+                        )["missing"]
+
+                    missing = ensure_objects()
+                    if missing:
+                        if not isinstance(missing, list) or any(sha not in required for sha in missing):
+                            raise RemoteCIError("node requested unrelated rsync prerequisites")
+                        send_ancestry(missing)
+                        if ensure_objects():
+                            raise RemoteCIError("rsync prerequisites are still unavailable")
+                metrics["source_rsync_bytes_sent"] = node.rsync_source(
+                    upload, [changes, commit], timeout=budget(transfer_timeout),
+                )
+                minted = node.call(
+                    "rsync-mint", source_id=source_id, repo=self.config.repo,
+                    **({"basis_negotiated": True} if negotiated else {}),
+                    basis_commit=basis, overlay_sha=spec.candidate_sha if spec.overlay else None,
+                    source_timeout=budget(setup_timeout), _transport_timeout=budget(setup_timeout),
+                )
+                if not isinstance(minted, Mapping) or minted.get("basis_commit") != basis:
+                    raise RemoteCIError("node did not confirm the rsync mint basis")
+                if changed:
+                    manifest = scratch / "changed"
+                    manifest.write_bytes(changed_list)
+                    metrics["source_rsync_bytes_sent"] += node.rsync_source(
+                        upload, [source], manifest=manifest, timeout=budget(transfer_timeout),
+                    )
+                sealed = node.call(
+                    "rsync-seal", source_id=source_id, sha=sha, tree=tree,
+                    repo=self.config.repo, request_id=spec.request_id, arm=spec.arm,
+                    source_timeout=budget(setup_timeout), _transport_timeout=budget(setup_timeout),
+                )
+                if (not isinstance(sealed, Mapping)
+                        or sealed.get("source_id") != source_id
+                        or not isinstance(sealed.get("shallow"), bool)):
+                    raise RemoteCIError("node did not verify the rsync upload")
+                if sealed["shallow"]:
+                    if not parent_shas:
+                        raise RemoteCIError(
+                            "node reported missing ancestry for a root snapshot"
+                        )
+                    send_ancestry(parent_shas)
+                    sealed = node.call(
+                        "rsync-seal", source_id=source_id, sha=sha, tree=tree,
+                        repo=self.config.repo, request_id=spec.request_id, arm=spec.arm,
+                        source_timeout=budget(setup_timeout),
+                        _transport_timeout=budget(setup_timeout),
+                    )
+            if not isinstance(sealed, Mapping) or sealed.get("source_id") != source_id:
+                raise RemoteCIError("node did not verify the rsync upload")
+            if not isinstance(sealed.get("shallow"), bool):
+                raise RemoteCIError("node returned invalid rsync history status")
+            if sealed["shallow"]:
+                print(
+                    "WARNING: remote CI rsync snapshot history remains shallow; "
+                    f"parent commits are unavailable for {spec.request_id}/{spec.arm}",
+                    file=sys.stderr, flush=True,
+                )
+            metrics.update(source_transport="rsync", source_history_shallow=sealed["shallow"])
+            return source_id, metrics
+        except (RemoteCIError, OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+            metrics["source_fallback_reason"] = str(exc)
+            self._discard_rsync_source(node, source_id)
+            return None, metrics
 
     def _run_resident_arm(
         self, spec: ArmSpec, *, admission_deadline: float | None = None,
@@ -6461,6 +7041,7 @@ class RemoteRunner:
             phase = "accepted"
         if phase in {"preparing", "submitting"}:
             prepared: dict[str, tuple[ArmSpec, dict[str, Any]]] = {}
+            staged_sources: dict[str, tuple[RemoteNode, str]] = {}
             submit_started = False
             placement_deadline = (
                 admission_deadline if admission_deadline is not None
@@ -6485,6 +7066,8 @@ class RemoteRunner:
                     bundle_path_value = None
                     target_state.pop("basis_commit", None)
                     target_state.pop("command", None)
+                    target_state.pop("rsync_source_id", None)
+                    target_state.pop("source_metrics", None)
                 target_pin_required = (
                     isinstance(target_node, RemoteNode)
                     and Path(target_node.box.remote_exec[0]).name == "ssh"
@@ -6505,8 +7088,25 @@ class RemoteRunner:
                         raise RemoteCIError(
                             "resident submit placement is missing its measured host pin"
                         )
-                if isinstance(bundle_path_value, str):
-                    bundle_path = Path(bundle_path_value)
+                started_preparation = _source_clock() if self._rsync_enabled(target_spec) else None
+                source_id = None
+                if started_preparation is not None:
+                    source_id, metrics = self._try_rsync_source(
+                        target_node, target_spec, deadline=placement_deadline,
+                    )
+                    target_state["source_metrics"] = metrics
+                    if source_id is None and not self._legacy_source_required(metrics):
+                        # A rejected snapshot is a setup failure. Capacity
+                        # retries cannot make its reconstructed tree valid.
+                        raise ValueError(metrics["source_fallback_reason"])
+                if source_id is not None:
+                    staged_sources[target_box] = (target_node, source_id)
+                    target_state.pop("bundle_path", None)
+                    target_state.pop("basis_commit", None)
+                    target_state["rsync_source_id"] = source_id
+                    source_options = {"rsync_source_id": source_id}
+                elif isinstance(bundle_path_value, str):
+                    source_options = {"candidate_bundle_path": bundle_path_value}
                 else:
                     if (target_spec.snapshot_root is None or not target_spec.snapshot_ref
                             or target_spec.bundle_path is None):
@@ -6539,11 +7139,18 @@ class RemoteRunner:
                         basis_commit=basis.lower() if basis else None,
                         bundle_path=str(bundle_path),
                     )
+                    source_options = {"candidate_bundle_path": str(bundle_path)}
+                if started_preparation is not None and "source_metrics" in target_state:
+                    target_state["source_metrics"] = dict(target_state["source_metrics"])
+                    for key, elapsed in _source_elapsed(started_preparation).items():
+                        metrics = target_state["source_metrics"]
+                        metrics[key] = metrics.get(key, 0.0) + elapsed
                 if (not isinstance(target_state.get("command"), Mapping)
                         or target_box != box):
                     target_state["command"] = self._resident_command_spec(
                         target_spec, target_node,
                     )
+                    target_state["box_env_sha256"] = _environment_sha256(target_node.box.env)
                 target_override = self.config.runner.command_overrides.get(
                     target_spec.command_id or "",
                 )
@@ -6552,7 +7159,7 @@ class RemoteRunner:
                 )
                 prepared[target_box] = (target_spec, target_state)
                 return target_node, {
-                    "candidate_bundle_path": str(bundle_path),
+                    **source_options,
                     "request_id": target_spec.request_id,
                     "arm": target_spec.arm,
                     "owner": dict(owner),
@@ -6620,12 +7227,19 @@ class RemoteRunner:
 
             def submit_with_admission() -> Any:
                 nonlocal box, node, spec
-                selected_placement, selected_node, submitted = self._admit_new_work(
-                    box, "submit", with_host=pin_route_required,
-                    deadline=placement_deadline,
-                    prepare=prepare_submit, before_call=checkpoint_submit,
-                    box_set=spec.box_set,
-                )
+                try:
+                    selected_placement, selected_node, submitted = self._admit_new_work(
+                        box, "submit", with_host=pin_route_required,
+                        deadline=placement_deadline,
+                        prepare=prepare_submit, before_call=checkpoint_submit,
+                        box_set=spec.box_set,
+                    )
+                finally:
+                    # The submit either took the sealed checkout or can no
+                    # longer rely on it. A concurrent take holds its own lock.
+                    for staged_node, staged_source in staged_sources.values():
+                        self._discard_rsync_source(staged_node, staged_source)
+                    staged_sources.clear()
                 box = (
                     selected_placement.box_name
                     if isinstance(selected_placement, BoxPlacement)
@@ -6654,6 +7268,22 @@ class RemoteRunner:
                     remote_ticket_accepted=False,
                 )
             except RemoteSubmitRejectedError as exc:
+                if (state.get("rsync_source_id") is not None
+                        and "rsync source rejected before publication" in str(exc)):
+                    state.pop("rsync_source_id")
+                    # The rejected upload is discarded. Re-negotiate the
+                    # mirror basis before staging the same pinned snapshot.
+                    try:
+                        record = submit_with_admission()
+                    except RemoteSubmitRejectedError as retry_error:
+                        exc = retry_error
+                    except RemoteCIError as retry_error:
+                        return ArmOutcome(
+                            spec.arm, "submitted", 0, None,
+                            error=str(retry_error), remote_ticket_accepted=None,
+                        )
+                    else:
+                        exc = None
                 missing_basis = "basis commit is no longer available" in str(exc)
                 invalid_bundle = "candidate bundle verification failed" in str(exc)
                 # A resident ticket cannot pin its basis until submit arrives;
@@ -6789,8 +7419,15 @@ class RemoteRunner:
             if isinstance(bundle_basis, Mapping):
                 record["bundle_basis"] = dict(bundle_basis)
             bundle_bytes = None
-            with contextlib.suppress(OSError, TypeError):
-                bundle_bytes = Path(state["bundle_path"]).stat().st_size
+            if isinstance(state.get("bundle_path"), str):
+                with contextlib.suppress(OSError):
+                    bundle_bytes = Path(state["bundle_path"]).stat().st_size
+            source_metrics = state.get("source_metrics")
+            if source_metrics is not None and bundle_bytes is not None:
+                source_metrics["source_bundle_bytes_sent"] = (
+                    bundle_transfer.get("bytes_sent", bundle_bytes)
+                    if bundle_transfer is not None else bundle_bytes
+                )
             state.update(
                 phase="accepted",
                 ticket={
@@ -6809,18 +7446,17 @@ class RemoteRunner:
                 # this request safely because node submit is idempotent.
                 return ArmOutcome(spec.arm, "submitted", 0, None, error=str(exc),
                                   remote_ticket_accepted=None)
-            if not (spec.arm == "base" and spec.candidate_sha
-                    != (spec.snapshot_sha or spec.sha)
-                    and _SHA_RE.fullmatch(
-                        str(state.get("basis_commit", "")).lower(),
-                    )):
+            if isinstance(state.get("bundle_path"), str) and not (
+                spec.arm == "base" and spec.candidate_sha != (spec.snapshot_sha or spec.sha)
+                and _SHA_RE.fullmatch(str(state.get("basis_commit", "")).lower())
+            ):
                 _remove_request_spool_bundle(
                     self.config, Path(state["bundle_path"]),
                 )
             return ArmOutcome(spec.arm, "submitted", 0, None,
                               lease=dict(record), bundle_bytes=bundle_bytes,
                               remote_ticket_accepted=True,
-                              bundle_transfer=bundle_transfer)
+                              bundle_transfer=bundle_transfer, source_metrics=source_metrics)
 
         ticket = state.get("ticket")
         if not isinstance(ticket, Mapping):
@@ -6897,13 +7533,13 @@ class RemoteRunner:
                         if known_exit is not None:
                             return replace(
                                 known_exit, bundle_bytes=bundle_bytes,
-                                bundle_transfer=bundle_transfer,
+                                bundle_transfer=bundle_transfer, source_metrics=state.get("source_metrics"),
                             )
                     return ArmOutcome(
                         spec.arm, "missing-output", retry_returncode, None, retry_identity,
                         error=retry_error, lease=dict(record),
                         remote_ticket_accepted=True, bundle_bytes=bundle_bytes,
-                        bundle_transfer=bundle_transfer,
+                        bundle_transfer=bundle_transfer, source_metrics=state.get("source_metrics"),
                     )
                 if (isinstance(retry_at, (int, float))
                         and not isinstance(retry_at, bool) and retry_now < retry_at):
@@ -6911,7 +7547,7 @@ class RemoteRunner:
                         spec.arm, "submitted", 0, None, retry_identity,
                         error=retry_error, lease=dict(record),
                         remote_ticket_accepted=True, bundle_bytes=bundle_bytes,
-                        bundle_transfer=bundle_transfer,
+                        bundle_transfer=bundle_transfer, source_metrics=state.get("source_metrics"),
                     )
             prior_retry = state.get("collection_retry")
             retry_started_at = (
@@ -6924,6 +7560,7 @@ class RemoteRunner:
             outcome = self._resident_terminal_outcome(
                 spec, node, key, record,
                 collection_retry_started_at=retry_started_at,
+                box_env_sha256=state.get("box_env_sha256"),
             )
             if outcome is not None and outcome.status == "collection-pending":
                 now = time.time()
@@ -6959,17 +7596,17 @@ class RemoteRunner:
                         if known_exit is not None:
                             return replace(
                                 known_exit, bundle_bytes=bundle_bytes,
-                                bundle_transfer=bundle_transfer,
+                                bundle_transfer=bundle_transfer, source_metrics=state.get("source_metrics"),
                             )
                     return replace(
                         outcome, status="missing-output", bundle_bytes=bundle_bytes,
-                        bundle_transfer=bundle_transfer,
+                        bundle_transfer=bundle_transfer, source_metrics=state.get("source_metrics"),
                     )
                 return ArmOutcome(
                     spec.arm, "submitted", 0, None, outcome.identity,
                     error=outcome.error, lease=outcome.lease,
                     remote_ticket_accepted=True, bundle_bytes=bundle_bytes,
-                    bundle_transfer=bundle_transfer,
+                    bundle_transfer=bundle_transfer, source_metrics=state.get("source_metrics"),
                 )
             if outcome is not None:
                 if "collection_retry" in state:
@@ -6977,7 +7614,7 @@ class RemoteRunner:
                     _save_resident_arm(spec.spool_path, spec.arm, state)
                 return replace(
                     outcome, bundle_bytes=bundle_bytes,
-                    bundle_transfer=bundle_transfer,
+                    bundle_transfer=bundle_transfer, source_metrics=state.get("source_metrics"),
                 )
             if state.get("phase") != "collecting":
                 state["phase"] = "collecting"
@@ -7026,7 +7663,7 @@ class RemoteRunner:
                     if known_exit is not None:
                         return replace(
                             known_exit, bundle_bytes=bundle_bytes,
-                            bundle_transfer=bundle_transfer,
+                            bundle_transfer=bundle_transfer, source_metrics=state.get("source_metrics"),
                         )
             return ArmOutcome(spec.arm, "submitted", 0, None, error=str(exc),
                               remote_ticket_accepted=True,
@@ -7051,8 +7688,11 @@ class RemoteRunner:
             "submitting", "accepted", "collecting",
         }
         command_override = self.config.runner.command_overrides.get(spec.command_id or "")
+        command_profile = self.config.runner.command_profiles.get(spec.command_id or "")
         profile_enabled = self.config.profile_enabled
-        if self.config.profile_enabled and not collecting_accepted_ticket:
+        if ((self.config.profile_enabled or command_profile is not None)
+                and not collecting_accepted_ticket
+                and not (command_override and command_override.command is not None)):
             try:
                 snapshot_files = None
                 profile_root = _profile_root(self.config)
@@ -7062,7 +7702,22 @@ class RemoteRunner:
                         profile_root,
                         ["ls-tree", "-r", "--name-only", "-z", spec.snapshot_sha],
                     ).split("\0")))
-                if (spec.command is not None and command_override is not None
+                if command_profile is not None:
+                    if spec.command is None:
+                        raise RemoteCIError(
+                            "named command profile requires a command request"
+                        )
+                    _profile_command_files(
+                        spec.command, label="profiled command",
+                        command_profile=command_profile,
+                        command_id=spec.command_id or "",
+                    )
+                    _profile_file_identity(
+                        command_profile[1], repo_root=profile_root,
+                        cwd_relative="", label="profiled command script",
+                        snapshot_files=snapshot_files,
+                    )
+                elif (spec.command is not None and command_override is not None
                         and command_override.whole_suite):
                     if snapshot_files is not None:
                         has_tests = any(path.startswith("tests/") for path in snapshot_files)
@@ -7077,11 +7732,13 @@ class RemoteRunner:
                         spec.command, label="profiled command",
                         generated_node_id=spec.generated_node_id,
                     )
+                    cwd_relative = spec.cwd_relative
+                    label = "profile test selector"
                     for path in selected:
                         _profile_file_identity(
                             path, repo_root=profile_root,
-                            cwd_relative=spec.cwd_relative,
-                            label="profile test selector",
+                            cwd_relative=cwd_relative,
+                            label=label,
                             snapshot_files=snapshot_files,
                         )
                 else:
@@ -7129,6 +7786,9 @@ class RemoteRunner:
         record: Mapping[str, Any] = {}
         started = False
         expected_owner = self._owner()
+        source_id = None
+        source_metrics = None
+        source_node = node
         try:
             if _request_cancelled(self.config, spec.request_id, spec.caller_identity):
                 return ArmOutcome(spec.arm, "cancelled", 130, None, cancelled=True)
@@ -7200,6 +7860,7 @@ class RemoteRunner:
                 self._inflight.add((key["run_dir"], key["lease_token"]))
             finally:
                 self._pending_enqueues.discard(pending)
+            source_node = node
             # Admission is pinned to the health-checked peer. Later lease
             # operations follow the configured box alias so a saved route
             # cannot strand the run after the client leaves that network.
@@ -7260,6 +7921,22 @@ class RemoteRunner:
                     ))
                 record = self._status(node, key, phase="post-enqueue status")
             # Token ownership precedes rendering, checkout, push and test work.
+            rsync_enabled = self._rsync_enabled(spec)
+            if (rsync_enabled and record["state"] == "admitted"
+                    and not record.get("command_present")):
+                if _request_cancelled(self.config, spec.request_id, spec.caller_identity):
+                    return ArmOutcome(
+                        spec.arm, "cancelled", 130, None, cancelled=True, lease=record,
+                    )
+                started_preparation = _source_clock()
+                source_id, source_metrics = self._try_rsync_source(source_node, spec)
+                source_metrics.update(_source_elapsed(started_preparation))
+                if source_id is None and not self._legacy_source_required(source_metrics):
+                    return ArmOutcome(
+                        spec.arm, "setup-failed", 2, None, lease=record,
+                        error=source_metrics["source_fallback_reason"],
+                        source_metrics=source_metrics,
+                    )
             values = {
                 "box": spec.box, "host": node.box.host, "arm": spec.arm,
                 "sha": spec.sha, "tip_sha": spec.tip_sha, "candidate_sha": spec.candidate_sha,
@@ -7272,164 +7949,199 @@ class RemoteRunner:
                 "checkout_dir": str(record.get("checkout_dir") or record.get("slot") or ""),
             }
             source_checkout = None
-            if self.config.git_push_transport:
+            if not rsync_enabled and self.config.git_push_transport:
                 source_checkout = self._prepare_git_source(spec, node, key, record)
                 if source_checkout is not None:
                     record = {**record, "checkout_dir": source_checkout}
                     values["checkout_dir"] = source_checkout
-            command = (
-                list(spec.command)
-                if spec.command is not None
-                else ([*self.config.runner.command, *spec.selection]
-                      if profile_enabled
-                      else expand_command(
-                          self.config.runner.command, values,
-                          selection=spec.selection, test_files=spec.test_files,
-                          test_command=self.config.runner.test_command,
-                      ))
-            )
-            command = list(_command_with_override(
-                command, command_override, cwd_relative=spec.cwd_relative,
-                profile_enabled=profile_enabled,
-                pytest_workers_cap=self.config.runner.pytest_workers_cap,
-            ))
-            profile_env = {}
-            if profile_enabled and self.config.checkout_basename:
-                checkout_dir = Path(values["checkout_dir"])
-                profile_paths = [str(checkout_dir.parent)]
-                runner_pythonpath = self.config.runner.env.get("PYTHONPATH", "")
-                for entry in runner_pythonpath.split(os.pathsep):
-                    if entry:
-                        path = Path(entry)
-                        profile_paths.append(str(path if path.is_absolute() else checkout_dir / path))
-                box_pythonpath = node.box.env.get("PYTHONPATH", "")
-                if box_pythonpath:
-                    profile_paths.extend(part for part in box_pythonpath.split(os.pathsep) if part)
-                profile_env["PYTHONPATH"] = os.pathsep.join(profile_paths)
-            env = _build_command_environment(
-                spec.caller_env, self.config.runner.env, node.box.env,
-                profile_enabled=profile_enabled,
-                profile_env=profile_env,
-            )
-            if command_override and command_override.whole_suite:
-                env[RESULT_ARTIFACT_LIMIT_ENV] = str(
-                    _result_artifact_limit_bytes(self.config.runner.env)
+            if source_id is not None:
+                values["checkout_dir"] = str(
+                    Path(key["run_dir"]).parent.parent / "tmp" / record["lease_id"]
+                    / "source" / (self.config.checkout_basename or "checkout")
                 )
-            env.update({"GOALFLIGHT_REMOTE_CI_" + name.upper(): value for name, value in values.items()})
-            environment_recipe = _expanded_environment_recipe(self.config, node.box)
-            base_overlays = _expanded_base_overlays(self.config, node.box)
-            seat_sibling_links = _expanded_seat_sibling_links(
-                self.config, node.box,
-            )
-            env.update({
-                "GOALFLIGHT_REMOTE_CI_TEST_FILES_JSON": json.dumps(list(spec.test_files)),
-                "GOALFLIGHT_REMOTE_CI_OVERLAY_PATHS_JSON": json.dumps(
-                    list(self.config.selection.path_prefixes)),
-                "GOALFLIGHT_REMOTE_CI_SELECTION_JSON": json.dumps(list(spec.selection)),
-                "GOALFLIGHT_REMOTE_CI_TEST_COMMAND_JSON": json.dumps(list(self.config.runner.test_command)),
-                "GOALFLIGHT_REMOTE_CI_LEASE_RECORD_JSON": json.dumps(record),
-                self.config.runner.self_cap_env: str(min(self.config.runner.self_cap,
-                                                        record["sample"].get("self_cap", self.config.runner.self_cap))),
-                "GOALFLIGHT_REMOTE_CI_REPO_URL": self.config.repo_url or "",
-                "GOALFLIGHT_REMOTE_CI_ENVIRONMENT_JSON": json.dumps(environment_recipe),
-                "GOALFLIGHT_REMOTE_CI_PROFILE_ENABLED": (
-                    "1" if profile_enabled else "0"
-                ),
-                "GOALFLIGHT_REMOTE_CI_RECEIPT_PROBES_JSON": json.dumps({
-                    name: {
-                        **probe,
-                        "command": [
-                            _expand_profile_value(value, node.box.env,
-                                                  f"receipt_probes.{name}.command")
-                            for value in probe["command"]
-                        ],
-                        **({"expected": _expand_profile_value(
-                            probe["expected"], node.box.env,
-                            f"receipt_probes.{name}.expected",
-                        )} if "expected" in probe else {}),
-                    }
-                    for name, probe in self.config.receipt_probes.items()
-                }),
-                "GOALFLIGHT_REMOTE_CI_BASE_OVERLAYS_JSON": json.dumps(base_overlays),
-                "GOALFLIGHT_REMOTE_CI_SEAT_SIBLING_LINKS_JSON": json.dumps(
-                    seat_sibling_links),
-                "GOALFLIGHT_REMOTE_CI_PYTHON_INTERPRETER": node.box.python_interpreter,
-                "GOALFLIGHT_REMOTE_CI_CHECKOUT_BASENAME": self.config.checkout_basename,
-                "GOALFLIGHT_REMOTE_CI_EXPECTED_HOSTNAME": node.box.expected_hostname or "",
-                "GOALFLIGHT_REMOTE_CI_HEAD_SHA": spec.head_sha or spec.sha,
-                "GOALFLIGHT_REMOTE_CI_SNAPSHOT_SHA": spec.snapshot_sha or spec.sha,
-                "GOALFLIGHT_REMOTE_CI_DIRTY": "true" if spec.dirty else "false",
-                "GOALFLIGHT_REMOTE_CI_COMMAND_ID": spec.command_id or "",
-                **({"GOALFLIGHT_REMOTE_CI_COMMAND_OVERRIDE_ID": spec.command_id}
-                   if command_override is not None else {}),
-                "GOALFLIGHT_REMOTE_CI_ROUTE_REASON": spec.route_reason or "heavy-command",
-                "GOALFLIGHT_REMOTE_CI_EMIT_RECEIPT": (
-                    "1" if spec.command is not None or profile_enabled or command_override else "0"
-                ),
-                "GOALFLIGHT_REMOTE_CI_EMIT_REPORT_LOG": (
-                    "1" if command_override and command_override.whole_suite else "0"
-                ),
-                "GOALFLIGHT_REMOTE_CI_QUEUE_WAIT_SECONDS": str(self.config.admission.queue_wait_seconds),
-                "GOALFLIGHT_REMOTE_CI_PROJECT_ID": self.config.repo,
-                "GOALFLIGHT_REMOTE_CI_POLICY_OUTCOME": (
-                    "queued" if record.get("queue_waited") is True else "ran_remote"
-                ),
-            })
-            bundle_path = spec.bundle_path
+
+            def render_command() -> tuple[list[str], dict[str, str]]:
+                if command_override is not None and command_override.command is not None:
+                    command = expand_command(
+                        command_override.command, values,
+                        selection=(), test_files=(),
+                        test_command=self.config.runner.test_command,
+                    )
+                elif spec.command is not None:
+                    command = list(spec.command)
+                elif profile_enabled:
+                    command = [*self.config.runner.command, *spec.selection]
+                else:
+                    command = expand_command(
+                        self.config.runner.command, values,
+                        selection=spec.selection, test_files=spec.test_files,
+                        test_command=self.config.runner.test_command,
+                    )
+                command = list(_command_with_override(
+                    command, command_override, cwd_relative=spec.cwd_relative,
+                    profile_enabled=profile_enabled,
+                    pytest_workers_cap=self.config.runner.pytest_workers_cap,
+                    targeted=spec.generated_node_id is not None,
+                ))
+                profile_env = {}
+                if profile_enabled and self.config.checkout_basename:
+                    checkout_dir = Path(values["checkout_dir"])
+                    profile_paths = [str(checkout_dir.parent)]
+                    runner_pythonpath = self.config.runner.env.get("PYTHONPATH", "")
+                    for entry in runner_pythonpath.split(os.pathsep):
+                        if entry:
+                            path = Path(entry)
+                            profile_paths.append(str(path if path.is_absolute() else checkout_dir / path))
+                    box_pythonpath = node.box.env.get("PYTHONPATH", "")
+                    if box_pythonpath:
+                        profile_paths.extend(part for part in box_pythonpath.split(os.pathsep) if part)
+                    profile_env["PYTHONPATH"] = os.pathsep.join(profile_paths)
+                env = _build_command_environment(
+                    spec.caller_env, self.config.runner.env, node.box.env,
+                    profile_enabled=profile_enabled,
+                    profile_env=profile_env,
+                )
+                if command_override and command_override.whole_suite:
+                    env[RESULT_ARTIFACT_LIMIT_ENV] = str(
+                        _result_artifact_limit_bytes(self.config.runner.env)
+                    )
+                env.update({"GOALFLIGHT_REMOTE_CI_" + name.upper(): value
+                            for name, value in values.items() if name != "lease_token"})
+                env.update(_command_revision_environment(spec, command_override))
+                environment_recipe = _expanded_environment_recipe(self.config, node.box)
+                base_overlays = _expanded_base_overlays(self.config, node.box)
+                seat_sibling_links = _expanded_seat_sibling_links(
+                    self.config, node.box,
+                )
+                env.update({
+                    "GOALFLIGHT_REMOTE_CI_TEST_FILES_JSON": json.dumps(list(spec.test_files)),
+                    "GOALFLIGHT_REMOTE_CI_OVERLAY_PATHS_JSON": json.dumps(
+                        list(self.config.selection.path_prefixes)),
+                    "GOALFLIGHT_REMOTE_CI_SELECTION_JSON": json.dumps(list(spec.selection)),
+                    "GOALFLIGHT_REMOTE_CI_TEST_COMMAND_JSON": json.dumps(list(self.config.runner.test_command)),
+                    self.config.runner.self_cap_env: str(min(self.config.runner.self_cap,
+                                                            record["sample"].get("self_cap", self.config.runner.self_cap))),
+                    "GOALFLIGHT_REMOTE_CI_REPO_URL": self.config.repo_url or "",
+                    "GOALFLIGHT_REMOTE_CI_ENVIRONMENT_JSON": json.dumps(environment_recipe),
+                    "GOALFLIGHT_REMOTE_CI_PROFILE_ENABLED": (
+                        "1" if profile_enabled else "0"
+                    ),
+                    "GOALFLIGHT_REMOTE_CI_RECEIPT_PROBES_JSON": json.dumps({
+                        name: {
+                            **probe,
+                            "command": [
+                                _expand_profile_value(value, node.box.env,
+                                                      f"receipt_probes.{name}.command")
+                                for value in probe["command"]
+                            ],
+                            **({"expected": _expand_profile_value(
+                                probe["expected"], node.box.env,
+                                f"receipt_probes.{name}.expected",
+                            )} if "expected" in probe else {}),
+                        }
+                        for name, probe in self.config.receipt_probes.items()
+                    }),
+                    "GOALFLIGHT_REMOTE_CI_BASE_OVERLAYS_JSON": json.dumps(base_overlays),
+                    "GOALFLIGHT_REMOTE_CI_SEAT_SIBLING_LINKS_JSON": json.dumps(
+                        seat_sibling_links),
+                    "GOALFLIGHT_REMOTE_CI_PYTHON_INTERPRETER": node.box.python_interpreter,
+                    "GOALFLIGHT_REMOTE_CI_CHECKOUT_BASENAME": self.config.checkout_basename,
+                    "GOALFLIGHT_REMOTE_CI_EXPECTED_HOSTNAME": node.box.expected_hostname or "",
+                    "GOALFLIGHT_REMOTE_CI_HEAD_SHA": spec.head_sha or spec.sha,
+                    "GOALFLIGHT_REMOTE_CI_SNAPSHOT_SHA": spec.snapshot_sha or spec.sha,
+                    "GOALFLIGHT_REMOTE_CI_DIRTY": "true" if spec.dirty else "false",
+                    "GOALFLIGHT_REMOTE_CI_COMMAND_ID": spec.command_id or "",
+                    **({"GOALFLIGHT_REMOTE_CI_COMMAND_OVERRIDE_ID": spec.command_id}
+                       if command_override is not None else {}),
+                    "GOALFLIGHT_REMOTE_CI_ROUTE_REASON": spec.route_reason or "heavy-command",
+                    "GOALFLIGHT_REMOTE_CI_EMIT_RECEIPT": (
+                        "1" if spec.command is not None or profile_enabled or command_override else "0"
+                    ),
+                    "GOALFLIGHT_REMOTE_CI_EMIT_REPORT_LOG": (
+                        "1" if command_override and command_override.whole_suite else "0"
+                    ),
+                    "GOALFLIGHT_REMOTE_CI_QUEUE_WAIT_SECONDS": str(self.config.admission.queue_wait_seconds),
+                    "GOALFLIGHT_REMOTE_CI_PROJECT_ID": self.config.repo,
+                    "GOALFLIGHT_REMOTE_CI_POLICY_OUTCOME": (
+                        "queued" if record.get("queue_waited") is True else "ran_remote"
+                    ),
+                })
+                return command, env
+
+            command, env = render_command()
+            bundle_bytes = None
             bundle_transfer = None
             bundle_basis_record = None
-            if (source_checkout is None
-                    and spec.snapshot_root is not None and spec.snapshot_ref
-                    and spec.bundle_path is not None):
-                bundle_path, _basis = self._prepare_request_bundle_with_basis(
-                    spec, node, record,
-                    transport_timeout=BUNDLE_BASIS_TIMEOUT_SECONDS,
-                    admission_deadline=None,
-                    lease_id=record["lease_id"],
-                    lease_token=record["lease_token"],
-                )
-                bundle_basis_record = record.get("bundle_basis")
-            env.pop("GOALFLIGHT_REMOTE_CI_JOB_CHECKOUT", None)
-            if source_checkout is not None:
-                bundle_bytes = 0
-            elif bundle_path is not None:
-                try:
-                    bundle_bytes = bundle_path.stat().st_size
-                except OSError:
-                    bundle_bytes = None
-                try:
-                    transfer_started = time.monotonic()
-                    transfer_node = (
-                        self._fresh_pinned_node(node, record)
-                        if Path(node.box.remote_exec[0]).name == "ssh"
-                        else node
+
+            def prepare_bundle() -> ArmOutcome | None:
+                nonlocal bundle_bytes, bundle_transfer, bundle_basis_record
+                preparation_clock = _source_clock() if source_metrics is not None else None
+                bundle_path = spec.bundle_path
+                bundle_transfer = None
+                bundle_basis_record = None
+                if (source_checkout is None
+                        and spec.snapshot_root is not None and spec.snapshot_ref
+                        and spec.bundle_path is not None):
+                    bundle_path, _basis = self._prepare_request_bundle_with_basis(
+                        spec, node, record,
+                        transport_timeout=BUNDLE_BASIS_TIMEOUT_SECONDS,
+                        admission_deadline=None,
+                        lease_id=record["lease_id"],
+                        lease_token=record["lease_token"],
                     )
-                    remote_bundle = transfer_node.transfer_bundle(
-                        bundle_path, key["run_dir"],
-                    )
-                    if not _candidate_bundle_extra_refs(spec):
-                        _remove_request_spool_bundle(self.config, bundle_path)
-                except RemoteCIError as exc:
-                    bundle_transfer = exc.bundle_transfer
-                    if (not isinstance(bundle_transfer, dict)
-                            and bundle_bytes is not None):
+                    bundle_basis_record = record.get("bundle_basis")
+                env.pop("GOALFLIGHT_REMOTE_CI_JOB_CHECKOUT", None)
+                if source_checkout is not None:
+                    bundle_bytes = 0
+                elif bundle_path is not None:
+                    try:
+                        bundle_bytes = bundle_path.stat().st_size
+                    except OSError:
+                        bundle_bytes = None
+                    try:
+                        transfer_started = time.monotonic()
+                        transfer_node = (
+                            self._fresh_pinned_node(node, record)
+                            if Path(node.box.remote_exec[0]).name == "ssh"
+                            else node
+                        )
+                        remote_bundle = transfer_node.transfer_bundle(
+                            bundle_path, key["run_dir"],
+                        )
+                        if not _candidate_bundle_extra_refs(spec):
+                            _remove_request_spool_bundle(self.config, bundle_path)
+                    except RemoteCIError as exc:
+                        bundle_transfer = exc.bundle_transfer
+                        if (not isinstance(bundle_transfer, dict)
+                                and bundle_bytes is not None):
+                            bundle_transfer = _bundle_transfer_metrics(
+                                0, time.monotonic() - transfer_started, False,
+                                bundle_bytes=bundle_bytes,
+                            )
+                        return ArmOutcome(spec.arm, "setup-failed", 2, None,
+                                          error=str(exc), lease=record,
+                                          bundle_bytes=bundle_bytes,
+                                          bundle_transfer=bundle_transfer)
+                    if bundle_bytes is not None:
                         bundle_transfer = _bundle_transfer_metrics(
-                            0, time.monotonic() - transfer_started, False,
+                            bundle_bytes, time.monotonic() - transfer_started, True,
                             bundle_bytes=bundle_bytes,
                         )
-                    return ArmOutcome(spec.arm, "setup-failed", 2, None,
-                                      error=str(exc), lease=record,
-                                      bundle_bytes=bundle_bytes,
-                                      bundle_transfer=bundle_transfer)
-                if bundle_bytes is not None:
-                    bundle_transfer = _bundle_transfer_metrics(
-                        bundle_bytes, time.monotonic() - transfer_started, True,
-                        bundle_bytes=bundle_bytes,
-                    )
-                env["GOALFLIGHT_REMOTE_CI_SOURCE_BUNDLE"] = remote_bundle
-            else:
-                bundle_bytes = 0
-                bundle_transfer = None
+                    env["GOALFLIGHT_REMOTE_CI_SOURCE_BUNDLE"] = remote_bundle
+                else:
+                    bundle_bytes = 0
+                    bundle_transfer = None
+                if preparation_clock is not None:
+                    for timing, elapsed in _source_elapsed(preparation_clock).items():
+                        source_metrics[timing] += elapsed
+                    if bundle_transfer is not None:
+                        source_metrics["source_bundle_bytes_sent"] = bundle_bytes
+                return None
+
+            if source_id is None:
+                failure = prepare_bundle()
+                if failure is not None:
+                    return failure
             if not record.get("command_present"):
                 self._node_for_lease(node, record)
                 if _request_cancelled(self.config, spec.request_id, spec.caller_identity):
@@ -7441,6 +8153,8 @@ class RemoteRunner:
                 cwd = checkout / spec.cwd_relative if spec.cwd_relative else checkout
                 command_spec = {
                     "argv": command, "env": env,
+                    **({"command_profile_prefix": list(command_profile)}
+                       if command_profile is not None else {}),
                     "timeout": self.config.runner.timeout_seconds,
                     "wall_timeout": (
                         command_override.wall_timeout_seconds
@@ -7454,7 +8168,26 @@ class RemoteRunner:
                 if command_override is not None:
                     command_spec["env_set"] = command_override.env_set
                     command_spec["env_unset"] = list(command_override.env_unset)
-                node.call("start", **key, command=command_spec)
+                if source_id is None:
+                    node.call("start", **key, command=command_spec)
+                else:
+                    response = source_node.call(
+                        "start", **key, command=command_spec, rsync_source_id=source_id,
+                    )
+                    status = response.get("status") if isinstance(response, Mapping) else None
+                    if status == "start-unavailable":
+                        started = False
+                        return ArmOutcome(
+                            spec.arm, "setup-failed", 2, None, lease=record,
+                            error=str(response.get("reason")), source_metrics=source_metrics,
+                        )
+                    if status == "source-rejected":
+                        started = False
+                        return ArmOutcome(
+                            spec.arm, "setup-failed", 2, None, lease=record,
+                            error=str(response.get("reason")), source_metrics=source_metrics,
+                        )
+                    source_id = None
             else:
                 started = True
             outcome = self._watch(spec, node, key, expected_owner)
@@ -7465,7 +8198,7 @@ class RemoteRunner:
                 outcome = replace(outcome, lease=outcome_lease)
             return replace(
                 outcome, bundle_bytes=bundle_bytes,
-                bundle_transfer=bundle_transfer,
+                bundle_transfer=bundle_transfer, source_metrics=source_metrics,
             )
         except BaseException as exc:
             if isinstance(exc, RemoteCIError):
@@ -7483,6 +8216,7 @@ class RemoteRunner:
                 ) from exc
             raise
         finally:
+            self._discard_rsync_source(source_node, source_id)
             if key is not None:
                 try:
                     if not started:
@@ -7626,6 +8360,7 @@ class RemoteRunner:
                 return collect_after_deadline()
 
         while True:
+            previous_record = last_record
             try:
                 record = collect_status()
             except RemoteTransportTimeoutError:
@@ -7675,6 +8410,23 @@ class RemoteRunner:
             else:
                 last_record = record
                 status_force_no_multiplexing = False
+            phase_deadline_epoch = record.get("phase_deadline_epoch")
+            previous_phase_deadline_epoch = (
+                previous_record.get("phase_deadline_epoch")
+                if isinstance(previous_record, Mapping) else None
+            )
+            execution_progressed = (
+                record.get("phase") == "execution"
+                and isinstance(phase_deadline_epoch, (int, float))
+                and not isinstance(phase_deadline_epoch, bool)
+                and math.isfinite(phase_deadline_epoch)
+                and isinstance(previous_record, Mapping)
+                and previous_record.get("phase") == "execution"
+                and isinstance(previous_phase_deadline_epoch, (int, float))
+                and not isinstance(previous_phase_deadline_epoch, bool)
+                and math.isfinite(previous_phase_deadline_epoch)
+                and phase_deadline_epoch > previous_phase_deadline_epoch + 0.25
+            )
             raw_identity = record.get("remote_run")
             identity = (RemoteRunIdentity.from_mapping(raw_identity)
                         if isinstance(raw_identity, Mapping) else None)
@@ -7699,6 +8451,9 @@ class RemoteRunner:
                 self.sleeper(self.config.poll_seconds)
                 continue
             completed = record.get("result")
+            if (phase == "execution" and heartbeat_is_fresh(record)
+                    and (execution_progressed or "phase_deadline_epoch" not in record)):
+                post_deadline_collection_attempted = False
             if post_deadline_collection_attempted and completed is None:
                 if not cancel_requested and not execution_timed_out:
                     if identity is None:
@@ -7755,16 +8510,9 @@ class RemoteRunner:
                                       None, identity, cancelled=True,
                                       lease=record)
                 if kind == "killed-by-deadline":
-                    deadline_kind = completed.get("deadline_kind")
-                    deadline_error = (
-                        f"killed-by-deadline/{deadline_kind or 'unknown'}: "
-                        f"wall={completed.get('wall_seconds')}s "
-                        f"cpu={completed.get('cpu_seconds')}s "
-                        f"last_progress={completed.get('last_progress')} bytes"
-                    )
                     return ArmOutcome(spec.arm, "killed-by-deadline", 124, None, identity,
                                       timed_out=True, cancelled=True, lease=record,
-                                      error=deadline_error)
+                                      error=_deadline_error(completed))
                 if kind == "deadline" or completed.get("timed_out"):
                     return ArmOutcome(spec.arm, "timeout", 124, None, identity,
                                       timed_out=True, cancelled=True,
@@ -7848,11 +8596,13 @@ class RemoteRunner:
                             != self._normalize_hostname(receipt.hostname)):
                         raise ReceiptError("receipt hostname differs from the measured node")
                     receipt_valid = True
+                    override = self.config.runner.command_overrides.get(spec.command_id or "")
                     artifacts = self._fetch_command_artifacts(
                         spec, node, key, record,
                     )
                     receipt = replace(
                         receipt,
+                        exit_only=bool(override and override.exit_only),
                         metadata={
                             **receipt.metadata,
                             **({"result_artifacts": artifacts} if artifacts else {}),
@@ -7862,8 +8612,9 @@ class RemoteRunner:
                             **_daemon_config_receipt_metadata(self.config),
                             **_execution_receipt_metadata(
                                 execution_argv, spec.selection, spec.caller_env,
-                                spec.receipt_metadata,
+                                spec.receipt_metadata, cwd_relative=spec.cwd_relative,
                             ),
+                            "box_env_sha256": _environment_sha256(node.box.env),
                         },
                     )
                 except ResultArtifactUnavailableError as exc:
@@ -7930,6 +8681,25 @@ class RemoteRunner:
                     overall_result_deadline,
                     phase_deadline + phase_budgets["finalization"],
                 )
+            if (phase == "execution" and heartbeat_fresh
+                    and (execution_progressed or "phase_deadline_epoch" not in record)):
+                if execution_progressed:
+                    progress_deadline = now + max(
+                        0.0, phase_deadline_epoch - time.time(),
+                    )
+                    phase_deadline = max(phase_deadline, progress_deadline)
+                else:
+                    # Older helpers expose liveness but not a progress deadline;
+                    # they still enforce their own wall deadline.
+                    heartbeat_deadline = (
+                        now + record["heartbeat_at"] - time.time()
+                        + _remote_heartbeat_stale_seconds(self.config)
+                    )
+                    phase_deadline = max(phase_deadline, heartbeat_deadline)
+                overall_result_deadline = max(
+                    overall_result_deadline,
+                    phase_deadline + phase_budgets["finalization"],
+                )
             if state in {"draining", "released"} and phase != "finalization":
                 phase = "finalization"
                 phase_deadline = now + phase_budgets[phase]
@@ -7969,8 +8739,7 @@ class RemoteRunner:
                 raise RemoteCIError("node holder died without a result; remote identity is unknown")
             if phase == "setup" and now >= phase_deadline:
                 raise AmbiguousRemoteError("remote setup exceeded its 300 second deadline")
-            if (phase == "execution" and now >= phase_deadline
-                    and not heartbeat_fresh):
+            if phase == "execution" and now >= phase_deadline:
                 result = node.call("cancel", **key, identity=identity.to_dict(),
                                    expected_owner=dict(expected_owner))
                 timeout_cancelled = result["status"] in {"cancelled", "finished"}
@@ -8055,6 +8824,8 @@ class RemoteRunner:
 def _receipt_has_test_nodes(receipt: RemoteReceipt) -> bool:
     # Node counts come from the runner's per-run JUnit file; stdout summaries
     # remain diagnostics and cannot make echoed or stale output look green.
+    if not receipt.has_test_counts:
+        return False
     if receipt.collection_import_errors:
         return False
     return bool(
@@ -8062,7 +8833,18 @@ def _receipt_has_test_nodes(receipt: RemoteReceipt) -> bool:
     )
 
 
-def _receipt_is_green(receipt: RemoteReceipt) -> bool:
+def _receipt_is_green(receipt: RemoteReceipt, *, exit_only: bool = False) -> bool:
+    if exit_only or receipt.exit_only:
+        return receipt.returncode == 0 and receipt.status.lower() in {"pass", "passed", "green"}
+    if not receipt.has_test_counts:
+        return (
+            receipt.status.lower() in {"pass", "passed", "green"}
+            and receipt.returncode == 0
+            and isinstance(receipt.metadata.get("stdout_path"), str)
+            and bool(receipt.metadata["stdout_path"])
+            and isinstance(receipt.metadata.get("stderr_path"), str)
+            and bool(receipt.metadata["stderr_path"])
+        )
     return (
         receipt.status.lower() in {"pass", "passed", "green"}
         and receipt.failed == 0
@@ -8136,19 +8918,39 @@ def matched_pair_verdict(base: ArmOutcome | Mapping[str, Any], candidate: ArmOut
         candidate_failures = set()
     base_dict = base.to_dict() if isinstance(base, ArmOutcome) else dict(base)
     candidate_dict = candidate.to_dict() if isinstance(candidate, ArmOutcome) else dict(candidate)
+    base_hostname = _outcome_hostname(base)
+    candidate_hostname = _outcome_hostname(candidate)
+    hostname_mismatch = (
+        base_hostname is not None and candidate_hostname is not None
+        and base_hostname != candidate_hostname
+    )
+    base_box = _outcome_box_id(base)
+    candidate_box = _outcome_box_id(candidate)
+    box_id = base_box if base_box is not None and base_box == candidate_box else None
+    invalid_evidence_reason = (
+        f"matched-pair hostnames differ: base={base_hostname}, "
+        f"candidate={candidate_hostname}"
+        if hostname_mismatch else None
+    )
     return {
         "schema": RESULT_SCHEMA,
-        "status": "RED" if base_red or candidate_red else "GREEN",
+        "status": (
+            "INVALID_EVIDENCE" if hostname_mismatch
+            else "RED" if base_red or candidate_red else "GREEN"
+        ),
         "base": base_dict,
         "candidate": candidate_dict,
         "base_red": base_red,
         "candidate_red": candidate_red,
         "new_failure_node_ids": sorted(candidate_failures - base_failures),
         "fixed_failure_node_ids": sorted(base_failures - candidate_failures),
+        "box_id": box_id,
         "measured_hostnames": {
-            "base": _outcome_hostname(base),
-            "candidate": _outcome_hostname(candidate),
+            "base": base_hostname,
+            "candidate": candidate_hostname,
         },
+        **({"invalid_evidence_reason": invalid_evidence_reason}
+           if invalid_evidence_reason else {}),
     }
 
 
@@ -8160,6 +8962,64 @@ def _outcome_hostname(value: ArmOutcome | Mapping[str, Any]) -> str | None:
         hostname = receipt.get("hostname")
         return hostname if isinstance(hostname, str) and hostname else None
     return None
+
+
+def _outcome_box_id(value: ArmOutcome | Mapping[str, Any]) -> str | None:
+    if isinstance(value, ArmOutcome):
+        receipt = value.receipt
+        lease = value.lease
+    else:
+        receipt = value.get("receipt")
+        lease = value.get("lease")
+    if isinstance(receipt, RemoteReceipt):
+        box_id = receipt.metadata.get("box_id")
+    elif isinstance(receipt, Mapping):
+        box_id = receipt.get("box_id")
+    else:
+        box_id = None
+    if not isinstance(box_id, str) or not box_id:
+        box_id = (
+            lease.get("box") or lease.get("box_id")
+            if isinstance(lease, Mapping) else None
+        )
+    return box_id if isinstance(box_id, str) and box_id else None
+
+
+def _pair_box_lost(value: Any) -> bool:
+    if isinstance(value, NoCapacityAvailable):
+        return False
+    if isinstance(value, HealthProbeUnknown):
+        return True
+    if isinstance(value, NoHealthyBox) and not isinstance(value, NoCapacityAvailable):
+        return True
+    if isinstance(value, ArmOutcome):
+        if value.status == "capacity":
+            message = (value.error or "").lower()
+            return value.remote_ticket_accepted is not True and any(
+                signature in message for signature in _TRANSIENT_HEALTH_PROBE_SIGNATURES
+            )
+        details = [value.status, value.error or ""]
+        if isinstance(value.lease, Mapping):
+            details.append(str(value.lease.get("release_reason", "")))
+            result = value.lease.get("result")
+            if isinstance(result, Mapping):
+                details.append(str(result.get("reason", "")))
+    elif isinstance(value, Mapping):
+        details = [str(value.get("status", "")), str(value.get("error", ""))]
+        lease = value.get("lease")
+        if isinstance(lease, Mapping):
+            details.append(str(lease.get("release_reason", "")))
+            result = lease.get("result")
+            if isinstance(result, Mapping):
+                details.append(str(result.get("reason", "")))
+    else:
+        details = [str(value)]
+    message = " ".join(details).lower()
+    return any(marker in message for marker in (
+        "cordon", "drain", "offline", "unhealthy", "hostname-mismatch",
+        "connection refused", "connection reset", "connection timed out",
+        "unreachable", "peer is unreachable",
+    ))
 
 
 def build_pair_specs(request: Mapping[str, Any], config: DaemonConfig) -> tuple[ArmSpec, ArmSpec]:
@@ -8186,6 +9046,10 @@ def build_pair_specs(request: Mapping[str, Any], config: DaemonConfig) -> tuple[
         "box": box,
         "command": command,
         "command_id": command_id,
+        "default_branch_sha": request.get("_default_branch_sha"),
+        "base_sha": (
+            str(request["base_sha"]) if request.get("base_sha") is not None else None
+        ),
         "route_reason": route_reason,
         "head_sha": str(request.get("head_sha", request["candidate_sha"])),
         "dirty": bool(request.get("dirty", False)),
@@ -8195,6 +9059,7 @@ def build_pair_specs(request: Mapping[str, Any], config: DaemonConfig) -> tuple[
         "caller_identity": request.get("caller_identity"),
         "spool_path": Path(request["_spool_path"]) if request.get("_spool_path") else None,
         "box_set": tuple(request["box_set"]) if request.get("box_set") is not None else None,
+        "rsync_source": request.get("_rsync_source"),
     }
     snapshot_root = Path(request["snapshot_root"]) if request.get("snapshot_root") else None
     if (config.admission_mode != "box"
@@ -8288,7 +9153,7 @@ def _pin_request_box(
         timeout = getattr(getattr(runner.config, "runner", None), "timeout_seconds", 1.0)
         deadline = time.monotonic() + timeout
     pinned_box = selected.get("box")
-    if isinstance(pinned_box, str) and pinned_box not in excluding:
+    if isinstance(pinned_box, str):
         return selected
     box_set = selected.get("box_set")
     placement = runner.choose_box(
@@ -8304,17 +9169,44 @@ def _pin_request_box(
 def _run_arm_with_placement_retries(
     request: Mapping[str, Any], runner: RemoteRunner, spec: ArmSpec, *,
     deadline: float, pinned_at_entry: bool | None = None,
+    fixed_pair_box: bool = False, explicit_pair_pin: bool = False,
+    excluding_boxes: Sequence[str] = (),
 ) -> ArmOutcome:
     started = request.get("_admission_started_at", time.monotonic())
     selected = dict(request)
     boxes = set(getattr(runner.config, "boxes", {}))
+    if request.get("box_set") is not None:
+        boxes.intersection_update(request["box_set"])
     tried: set[str] = set()
     latest_error: RemoteCIError | None = None
     capacity_seen = False
+    reported_error: str | None = None
     retry_delay = max(0.005, getattr(runner.config, "poll_seconds", 0.05))
 
-    def wait_for_capacity() -> None:
-        nonlocal retry_delay
+    def single_box_pin() -> bool:
+        box_set = selected.get("box_set")
+        return isinstance(box_set, (list, tuple)) and len(box_set) == 1
+
+    def include_box(error: RemoteCIError) -> RemoteCIError:
+        box = selected.get("box")
+        if not isinstance(box, str) and single_box_pin():
+            box = selected["box_set"][0]
+        if isinstance(box, str) and box not in str(error):
+            return type(error)(f"box {box}: {error}")
+        return error
+
+    def wait_for_capacity(*, report_placement: bool = False) -> None:
+        nonlocal reported_error, retry_delay
+        if report_placement and explicit_pair_pin and spec.spool_path is not None:
+            error = str(latest_error)
+            if error != reported_error:
+                with contextlib.suppress(OSError, RemoteCIError):
+                    _publish_request_result(runner.config, spec.spool_path, {
+                        "schema": RESULT_SCHEMA, "request_id": spec.request_id,
+                        "status": "SUBMITTED", "box_id": spec.box, "error": error,
+                        "remote_ticket_accepted": False,
+                    }, deadline=deadline)
+                    reported_error = error
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             waited = max(0.0, time.monotonic() - started)
@@ -8333,13 +9225,21 @@ def _run_arm_with_placement_retries(
             wait_for_capacity()
         current = spec
         try:
-            if not recovering:
+            if fixed_pair_box:
+                if not isinstance(selected.get("box"), str):
+                    raise RemoteCIError("matched arm has no committed pair box")
+            elif not recovering:
                 selected = _pin_request_box(
-                    selected, runner, excluding=tuple(sorted(tried)), deadline=deadline,
+                    selected, runner,
+                    excluding=tuple(sorted(set(excluding_boxes) | tried)),
+                    deadline=deadline,
                 )
             box = selected.get("box")
             if isinstance(box, str):
-                current = replace(spec, box=box)
+                current = replace(
+                    spec, box=box,
+                    box_set=(box,) if fixed_pair_box else spec.box_set,
+                )
                 if isinstance(request, MutableMapping):
                     request["box"] = box
             if (recovering
@@ -8349,6 +9249,25 @@ def _run_arm_with_placement_retries(
                 outcome = runner.run_arm(current, admission_deadline=deadline)
             queue_expired = _expired_queue_without_execution({"candidate": outcome.to_dict()})
             if outcome.status not in {"capacity", "expired"} and not queue_expired:
+                if (outcome.status == "setup-failed" and single_box_pin()
+                        and not fixed_pair_box
+                        and outcome.remote_ticket_accepted is not True):
+                    box = selected.get("box")
+                    if not isinstance(box, str):
+                        box = current.box
+                    detail = outcome.error or "setup failed without a reported cause"
+                    latest_error = NoCapacityAvailable(
+                        f"box {box}: setup failed: {detail}"
+                    )
+                    capacity_seen = True
+                    if spec.spool_path is not None:
+                        _save_resident_arm(spec.spool_path, spec.arm, {})
+                        resident = dict(selected.get("_resident") or {})
+                        arms = dict(resident.get("arms") or {})
+                        arms.pop(spec.arm, None)
+                        selected["_resident"] = {**resident, "arms": arms}
+                    wait_for_capacity()
+                    continue
                 return outcome
             if queue_expired:
                 # Expiry before execution releases the ticket; placement may try
@@ -8360,17 +9279,30 @@ def _run_arm_with_placement_retries(
                 selected["_resident"] = {**resident, "arms": arms}
                 recovering = False
                 pinned_at_entry = False
-            latest_error = NoCapacityAvailable(
+            latest_error = include_box(NoCapacityAvailable(
                 f"admission reason: {outcome.error or 'capacity remained unavailable'}"
-            )
+            ))
             capacity_seen = True
             if outcome.remote_ticket_accepted is True and not queue_expired:
                 # A resident ticket owns its box until collected or withdrawn.
                 wait_for_capacity()
                 continue
+            if fixed_pair_box:
+                if not explicit_pair_pin and _pair_box_lost(outcome):
+                    return outcome
+                wait_for_capacity(report_placement=not recovering)
+                continue
         except (NoCapacityAvailable, HealthProbeUnknown) as exc:
-            latest_error = exc
+            latest_error = include_box(exc)
             capacity_seen = True
+            if fixed_pair_box:
+                if not explicit_pair_pin and _pair_box_lost(exc):
+                    raise
+                wait_for_capacity(report_placement=not recovering)
+                continue
+            if pinned_at_entry:
+                wait_for_capacity()
+                continue
             if (isinstance(exc, HealthProbeUnknown)
                     and getattr(runner.config, "fallback", None) == "queue"
                     and not pinned_at_entry and not recovering):
@@ -8380,13 +9312,19 @@ def _run_arm_with_placement_retries(
                 wait_for_capacity()
                 continue
         except NoHealthyBox as exc:
-            latest_error = exc
-            if not selected.get("box") or pinned_at_entry:
+            latest_error = include_box(exc)
+            single_pin_probe_failure = (
+                single_box_pin() and "probe-error" in str(exc).casefold()
+            )
+            if fixed_pair_box:
+                raise
+            if ((not selected.get("box") or pinned_at_entry)
+                    and not single_pin_probe_failure):
                 raise
 
         failed_box = selected.get("box")
-        if pinned_at_entry or recovering or not isinstance(failed_box, str):
-            wait_for_capacity()
+        if single_box_pin() or pinned_at_entry or recovering or not isinstance(failed_box, str):
+            wait_for_capacity(report_placement=not recovering)
             continue
         repeated_box = failed_box in tried
         tried.add(failed_box)
@@ -8426,79 +9364,639 @@ def _arm_acceptance(*outcomes: ArmOutcome) -> bool | None:
     return False
 
 
-def _submitted_response(request_id: str, **arms: ArmOutcome) -> dict[str, Any]:
+def _submitted_response(
+    request_id: str, *, box_id: str | None = None, **arms: ArmOutcome,
+) -> dict[str, Any]:
     return {
         "schema": RESULT_SCHEMA,
         "request_id": request_id,
         "status": "SUBMITTED",
+        **({"box_id": box_id} if box_id is not None else {}),
         **{name: outcome.to_dict() for name, outcome in arms.items()},
         "remote_ticket_accepted": _arm_acceptance(*arms.values()),
     }
 
 
+def _complete_pytest_receipt(receipt: RemoteReceipt) -> bool:
+    if not receipt.has_test_counts:
+        return False
+    if receipt.returncode == 0:
+        return _receipt_is_green(receipt)
+    return (
+        receipt.returncode == 1 and receipt.status == "fail"
+        and not receipt.collection_import_errors
+        and receipt.metadata.get("failure_summary_complete") is True
+        and all("::" in node and not node.startswith(("-", "@"))
+                for node in receipt.failing_node_ids)
+        and len(set(receipt.failing_node_ids)) == receipt.failed + receipt.errors > 0
+    )
+
+
+def _recent_pair_results(result_dir: Path) -> list[Path]:
+    def entries() -> Iterator[tuple[int, Path]]:
+        try:
+            with os.scandir(result_dir) as directory:
+                for entry in directory:
+                    if not entry.name.endswith(".json"):
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(info.st_mode):
+                        yield info.st_mtime_ns, Path(entry.path)
+        except OSError:
+            return
+
+    # Enumerate directory metadata, then open only the newest result bodies.
+    return [path for _, path in heapq.nlargest(PAIR_BASE_RESULT_SCAN_LIMIT, entries())]
+
+
+def _recorded_pair_bases(
+    request: Mapping[str, Any], config: DaemonConfig, base: ArmSpec,
+) -> Iterator[tuple[str, ArmOutcome]]:
+    # Only command pairs have receipts for the unmodified base tree.
+    if (request.get("fresh_base") or base.command is None
+            or _pytest_argument_index(base.command) is None):
+        return
+    if not request.get("_pair_base_record") and _load_resident_arm(base.spool_path, "base"):
+        return
+    override = config.runner.command_overrides.get(base.command_id or "")
+    # Overrides are outside the historical command fingerprint. Require the
+    # same config snapshot when an override can change what pytest selects.
+    config_sha = None
+    if override is not None:
+        if config.config_identity is None:
+            return
+        config_sha = config.config_identity.sha256
+    if any(
+        arg in {"-x", "--exitfirst", "--stepwise", "--sw", "--last-failed", "--lf"}
+        or arg.startswith("--maxfail")
+        for arg in (*base.command, *(override.pytest_args if override else ()))
+    ):
+        return
+    execution_key = _execution_receipt_metadata(
+        base.command, base.selection, base.caller_env, cwd_relative=base.cwd_relative,
+    )
+    pinned_record = request.get("_pair_base_record")
+    paths = (
+        [config.result_dir / f"{pinned_record}.json"]
+        if isinstance(pinned_record, str) and _ID_RE.fullmatch(pinned_record)
+        else _recent_pair_results(config.result_dir)
+    )
+    for path in paths:
+        if path.stem == base.request_id:
+            continue
+        try:
+            result = json.loads(path.read_text(encoding="utf-8"))
+            if (not isinstance(result, dict) or result.get("schema") != RESULT_SCHEMA
+                    or result.get("project_id") != config.repo
+                    or result.get("request_id") != path.stem
+                    or result.get("status") not in {"GREEN", "RED"}
+                    or not isinstance(result.get("finished_at"), str)
+                    or _request_cancelled(config, path.stem)):
+                continue
+            arm = result.get("base")
+            if (not isinstance(arm, dict) or arm.get("status") not in {"green", "red"}
+                    or arm.get("timed_out") is not False or arm.get("cancelled") is not False
+                    or arm.get("error") or arm.get("recorded_request_id")):
+                continue
+            raw = arm.get("receipt")
+            if (not isinstance(raw, dict)
+                    or any(key not in raw for key in (
+                        "status", "returncode", "passed", "failed", "skipped",
+                        "errors", "failing_node_ids", "collection_import_errors",
+                    ))
+                    or raw.get("tip_sha") != base.sha or raw.get("snapshot_sha") != base.sha
+                    or raw.get("command_id") != base.command_id
+                    or any(raw.get(key) != value for key, value in execution_key.items())
+                    or (config_sha is None and raw.get("command_override_id"))
+                    or (config_sha is not None and raw.get("daemon_config_sha256") != config_sha)
+                    or not isinstance(raw.get("box_id"), str)
+                    or raw["box_id"] not in config.boxes
+                    or not isinstance(raw.get("box_env_sha256"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", raw["box_env_sha256"])
+                    or not isinstance(raw.get("requirements_sha256"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", raw["requirements_sha256"])):
+                continue
+            receipt = parse_receipt(raw)
+        except (OSError, UnicodeError, json.JSONDecodeError, ReceiptError):
+            continue
+        if (not _complete_pytest_receipt(receipt)
+                or arm.get("returncode") != receipt.returncode
+                or (arm["status"] == "green") != (receipt.returncode == 0)):
+            continue
+        yield path.stem, ArmOutcome("base", arm["status"], receipt.returncode, receipt)
+
+
+def _base_record_matches_candidate(
+    record: RemoteReceipt, candidate: ArmOutcome, config: DaemonConfig,
+) -> bool:
+    receipt = candidate.receipt
+    if (receipt is None or candidate.status not in {"green", "red"}
+            or candidate.cancelled or candidate.timed_out or candidate.returncode != receipt.returncode
+            or not _complete_pytest_receipt(receipt)
+            or receipt.metadata.get("requirements_sha256") != record.metadata["requirements_sha256"]):
+        return False
+    box_id = receipt.metadata.get("box_id")
+    if not isinstance(box_id, str):
+        return False
+    measured_box = config.boxes.get(box_id)
+    recorded_box = config.boxes[record.metadata["box_id"]]
+    return (
+        measured_box is not None
+        and RemoteRunner._normalize_hostname(receipt.hostname)
+        == RemoteRunner._normalize_hostname(measured_box.expected_hostname)
+        and RemoteRunner._normalize_hostname(record.hostname)
+        == RemoteRunner._normalize_hostname(recorded_box.expected_hostname)
+        and RemoteRunner._normalize_hostname(record.hostname)
+        == RemoteRunner._normalize_hostname(receipt.hostname)
+        and record.metadata.get("source_history_shallow", True)
+        == receipt.metadata.get("source_history_shallow", True)
+        and measured_box.p_cores == recorded_box.p_cores
+        and measured_box.python_interpreter == recorded_box.python_interpreter
+        and isinstance(record.metadata.get("box_env_sha256"), str)
+        and record.metadata["box_env_sha256"] == receipt.metadata.get("box_env_sha256")
+        and _environment_sha256(measured_box.env) == receipt.metadata["box_env_sha256"]
+    )
+
+
+def _recheck_recorded_base(
+    request: MutableMapping[str, Any], runner: RemoteRunner, base: ArmSpec,
+    candidate: ArmOutcome, verdict: dict[str, Any], record_id: str, *, deadline: float,
+    explicit_pair_pin: bool,
+) -> dict[str, Any] | None:
+    node_ids = tuple(verdict["new_failure_node_ids"])
+    box = candidate.receipt.metadata["box_id"]
+    request["box"] = box
+    if base.spool_path is not None and not request.get("_pair_base_record"):
+        # A resident recheck can span daemon passes. Keep its source fixed while
+        # the targeted ticket is outstanding, even if a newer result arrives.
+        saved = _daemon_request_from_disk(json.loads(base.spool_path.read_text(encoding="utf-8")))
+        saved["_pair_base_record"] = record_id
+        _persist_daemon_request(base.spool_path, saved)
+    spec = replace(
+        base, box=box, box_set=(box,),
+        command=(*_command_for_node(
+            base, node_ids[0], runner.config.selection, repo_root=str(request["repo_root"]),
+        ), *node_ids[1:]),
+        generated_node_id=node_ids[0],
+    )
+    recheck = _run_arm_with_placement_retries(
+        request, runner, spec, deadline=deadline, pinned_at_entry=True,
+        fixed_pair_box=True,
+        explicit_pair_pin=explicit_pair_pin,
+    )
+    verdict["base_recheck"] = recheck.to_dict()
+    if recheck.status == "submitted":
+        result = _submitted_response(str(request["request_id"]), candidate=candidate)
+        result.update(base=verdict["base"], base_recheck=verdict["base_recheck"])
+        return result
+    if (recheck.returncode in {4, 5} and len(node_ids) == 1
+            and recheck.receipt is not None and not _receipt_has_test_nodes(recheck.receipt)
+            and recheck.receipt.has_test_counts
+            and not recheck.receipt.collection_import_errors
+            and recheck.receipt.metadata.get("box_id") == box):
+        verdict["rechecks"] = {node_ids[0]: {"classification": "absent-at-base"}}
+        verdict["absent_at_base_node_ids"] = list(node_ids)
+        verdict["new_failure_node_ids"] = []
+        return None
+    if (_outcome_has_memory_limit(recheck) or recheck.status not in {"green", "red"}
+            or recheck.receipt is None
+            or not _base_record_matches_candidate(recheck.receipt, candidate, runner.config)
+            or recheck.receipt.metadata["box_id"] != box
+            or recheck.returncode != recheck.receipt.returncode
+            or not _complete_pytest_receipt(recheck.receipt)
+            or sum((recheck.receipt.passed, recheck.receipt.failed,
+                    recheck.receipt.errors, recheck.receipt.skipped)) != len(node_ids)
+            or not set(recheck.receipt.failing_node_ids).issubset(node_ids)):
+        verdict.update(
+            status="ERROR", error=_setup_failure_detail(recheck)
+            or "targeted base recheck did not produce a complete result on the candidate box",
+        )
+        return None
+    repeated = set(recheck.receipt.failing_node_ids)
+    verdict["new_failure_node_ids"] = sorted(set(node_ids) - repeated)
+    verdict["rechecks"] = {
+        node_id: {"classification": "base-failing" if node_id in repeated else "regression"}
+        for node_id in node_ids
+    }
+    return None
+
+
 def run_matched_pair(request: Mapping[str, Any], runner: RemoteRunner) -> dict[str, Any]:
     admission_deadline = _request_admission_deadline(request, runner)
     resident_recovery = _request_has_resident_ticket_checkpoint(request)
-    if (runner.config.admission_mode != "box" and not resident_recovery
-            and admission_deadline <= time.monotonic()):
-        return {
+    queue_wait_seconds = _request_admission_wait_seconds(request, runner.config)
+    resident = request.get("_resident")
+    resident_arms = resident.get("arms") if isinstance(resident, Mapping) else None
+    resident_checkpoints = []
+    if isinstance(resident_arms, Mapping):
+        resident_checkpoints = [
+            (arm, state)
+            for arm, state in resident_arms.items()
+            if isinstance(state, Mapping)
+            and state.get("phase") in {"submitting", "accepted", "collecting"}
+        ]
+    resident_cancel_outcomes: dict[str, ArmOutcome] = {}
+
+    def pair_not_placed(box_id: str | None, detail: Any = None) -> dict[str, Any]:
+        error = (
+            f"pair not placed: no box could admit both arms within "
+            f"{queue_wait_seconds:g} s"
+        )
+        if detail:
+            error += f"; last placement reason: {detail}"
+        if resident_recovery:
+            for arm_name, state in resident_checkpoints:
+                checkpoint_box = state.get("box")
+                if not isinstance(checkpoint_box, str):
+                    error += f"; accepted {arm_name} checkpoint has no box"
+                    continue
+                error += f"; accepted {arm_name} checkpoint remains on box {checkpoint_box}"
+                if box_id is not None and checkpoint_box != box_id:
+                    error += (
+                        f"; refusing to resume across boxes {checkpoint_box} and {box_id}"
+                    )
+                elif box_id is not None:
+                    box_set = request.get("box_set")
+                    allowed_boxes = (
+                        set(box_set) if isinstance(box_set, (list, tuple))
+                        else set(runner.config.boxes)
+                    )
+                    alternatives = sorted(
+                        (allowed_boxes & set(runner.config.boxes))
+                        - set(getattr(runner.config, "deny_boxes", ()))
+                        - {checkpoint_box}
+                    )
+                    if alternatives:
+                        error += (
+                            f"; moving to configured box(es) {', '.join(alternatives)} "
+                            f"would split the pair"
+                        )
+        result = {
             "schema": RESULT_SCHEMA, "request_id": request["request_id"],
-            "status": "ERROR",
-            "error": "remote request timed out waiting for Studio admission",
+            "status": "ERROR", "fallback_reason": "pair-not-placed",
+            "error": error,
+            **({"returncode": 75} if isinstance(detail, NoCapacityAvailable) else {}),
+            **({"box_id": box_id} if box_id is not None else {}),
         }
+        result.update({
+            arm: outcome.to_dict()
+            for arm, outcome in resident_cancel_outcomes.items()
+        })
+        return result
 
     selected_request = dict(request)
     requested_box = selected_request.get("box")
-    box_was_pinned = (
+    allowed = selected_request.get("box_set")
+    if requested_box is None and allowed is not None and len(allowed) == 1:
+        requested_box = selected_request["box"] = allowed[0]
+    requested_box_is_valid = (
         isinstance(requested_box, str) and requested_box in runner.config.boxes
     )
+    explicit_pair_pin = requested_box_is_valid
+    if requested_box is not None and not requested_box_is_valid:
+        selected_request.pop("box", None)
     spec_box = (
-        requested_box if isinstance(requested_box, str)
-        and requested_box in runner.config.boxes
-        else next(iter(runner.config.boxes))
+        requested_box if requested_box_is_valid else next(iter(runner.config.boxes))
     )
     specs_request = {**selected_request, "box": spec_box}
     base, candidate = build_pair_specs(specs_request, runner.config)
-    base_outcome = _run_arm_with_placement_retries(
-        selected_request, runner, base, deadline=admission_deadline,
-        pinned_at_entry=box_was_pinned,
+    requested_box_set = selected_request.get("box_set")
+    box_was_pinned = (
+        requested_box_is_valid
+        or isinstance(requested_box_set, (list, tuple))
+        and len(requested_box_set) == 1
     )
-    if _outcome_has_memory_limit(base_outcome):
-        return _memory_limit_pair_result(
-            str(request["request_id"]), base=base_outcome,
-        )
-    if base_outcome.status == "submitted":
-        return _submitted_response(str(request["request_id"]), base=base_outcome)
-    if base_outcome.status not in {"green", "red", "missing-output"}:
-        result = {
-            "schema": RESULT_SCHEMA, "request_id": request["request_id"],
-            "status": "LOCAL_FALLBACK_REQUIRED",
-            "fallback_reason": f"base-{base_outcome.status}",
-            "base": base_outcome.to_dict(),
-        }
-        if runner.config.admission_mode == "box" or resident_recovery:
-            result["remote_ticket_accepted"] = _arm_acceptance(base_outcome)
-        error = _setup_failure_detail(base_outcome)
-        result["error"] = error or (
-            f"remote base arm ended with status {base_outcome.status}"
-        )
-        return result
 
-    candidate = replace(
-        candidate, box=str(selected_request.get("box") or base.box),
-    )
-    candidate_outcome = _run_arm_with_placement_retries(
-        selected_request, runner, candidate, deadline=admission_deadline,
-        pinned_at_entry=box_was_pinned,
-    )
+    pair_box = selected_request.get("box")
+
+    def reject_resident_pair(box_id: str | None, detail: Any) -> dict[str, Any]:
+        _mark_request_cancelled(
+            runner.config, str(request["request_id"]),
+            "matched-pair-resident-box-mismatch",
+        )
+        spool_path = (
+            Path(selected_request["_spool_path"])
+            if selected_request.get("_spool_path") else None
+        )
+        specs = {"base": base, "candidate": candidate}
+        pending = {
+            arm for arm, state in resident_checkpoints
+            if state.get("cancel_acknowledged") is not True
+        }
+        for arm in tuple(pending):
+            state = (
+                _load_resident_arm(spool_path, arm)
+                if spool_path is not None
+                else dict(next(value for name, value in resident_checkpoints if name == arm))
+            )
+            if state.get("cancel_acknowledged") is True:
+                pending.remove(arm)
+                continue
+            checkpoint_box = state.get("box")
+            arm_spec = specs[arm]
+            if isinstance(checkpoint_box, str) and checkpoint_box in runner.config.boxes:
+                arm_spec = replace(arm_spec, box=checkpoint_box)
+            outcome = runner._run_resident_arm(
+                arm_spec, admission_deadline=admission_deadline,
+            )
+            resident_cancel_outcomes[arm] = outcome
+            state = (
+                _load_resident_arm(spool_path, arm)
+                if spool_path is not None else state
+            )
+            lease_result = (
+                outcome.lease.get("result")
+                if isinstance(outcome.lease, Mapping) else None
+            )
+            if (state.get("cancel_acknowledged") is True
+                    or isinstance(lease_result, Mapping)):
+                pending.remove(arm)
+        if pending:
+            result = pair_not_placed(box_id, detail)
+            result["status"] = "SUBMITTED"
+            result["remote_ticket_accepted"] = True
+            return result
+        return pair_not_placed(box_id, detail)
+
+    if resident_recovery:
+        checkpoint_boxes = {
+            state.get("box") for _arm, state in resident_checkpoints
+            if isinstance(state.get("box"), str)
+        }
+        if len(checkpoint_boxes) > 1:
+            details = ", ".join(
+                f"{arm} on {state.get('box') or 'an unknown box'}"
+                for arm, state in resident_checkpoints
+            )
+            return reject_resident_pair(
+                pair_box if isinstance(pair_box, str) else None,
+                f"resident pair checkpoints disagree: {details}",
+            )
+        if not isinstance(pair_box, str) and checkpoint_boxes:
+            pair_box = next(iter(checkpoint_boxes))
+        if not isinstance(pair_box, str):
+            return reject_resident_pair(None, "resident pair has no committed pair box")
+        box_set = selected_request.get("box_set")
+        allowed_boxes = (
+            set(box_set) if isinstance(box_set, (list, tuple))
+            else set(runner.config.boxes)
+        )
+        if (pair_box not in runner.config.boxes
+                or pair_box not in allowed_boxes
+                or pair_box in getattr(runner.config, "deny_boxes", ())):
+            return reject_resident_pair(
+                pair_box,
+                f"resident checkpoint box {pair_box} is outside pair placement constraints",
+            )
+        for arm_name, state in resident_checkpoints:
+            checkpoint_box = state.get("box")
+            if checkpoint_box != pair_box:
+                return reject_resident_pair(
+                    pair_box,
+                    f"resident {arm_name} checkpoint is on box {checkpoint_box or 'unknown'}, "
+                    f"but the matched pair is pinned to box {pair_box}",
+                )
+        try:
+            spool_path = (
+                Path(selected_request["_spool_path"])
+                if selected_request.get("_spool_path") else None
+            )
+            _persist_request_box(spool_path, pair_box)
+        except RemoteCIError as exc:
+            return reject_resident_pair(pair_box, exc)
+        selected_request["box"] = pair_box
+        base, candidate = build_pair_specs(selected_request, runner.config)
+
+    candidate_outcome: ArmOutcome | None = None
+    candidate_box: str | None = None
+    records = _recorded_pair_bases(request, runner.config, base)
+    recorded = next(records, None)
+    if recorded is not None:
+        try:
+            candidate_outcome = _run_arm_with_placement_retries(
+                selected_request, runner, candidate, deadline=admission_deadline,
+                pinned_at_entry=box_was_pinned,
+                explicit_pair_pin=explicit_pair_pin,
+            )
+        except NoCapacityAvailable as exc:
+            return pair_not_placed(selected_request.get("box"), exc)
+        if candidate_outcome.status == "submitted":
+            return _submitted_response(
+                str(request["request_id"]), candidate=candidate_outcome,
+            )
+        if _outcome_has_memory_limit(candidate_outcome):
+            return _memory_limit_pair_result(
+                str(request["request_id"]), candidate=candidate_outcome,
+            )
+        while recorded is not None and not _base_record_matches_candidate(
+            recorded[1].receipt, candidate_outcome, runner.config,
+        ):
+            recorded = next(records, None)
+        if recorded is not None:
+            record_id, recorded_outcome = recorded
+            verdict = matched_pair_verdict(recorded_outcome, candidate_outcome)
+            # Generated node ids may be relative to pytest's rootdir. The
+            # existing targeted rerun assumes pytest ran at the repo root.
+            if not verdict["new_failure_node_ids"] or not (
+                request.get("recheck") or base.cwd_relative
+            ):
+                verdict["base"]["recorded_request_id"] = record_id
+                if verdict["new_failure_node_ids"]:
+                    recheck_result = _recheck_recorded_base(
+                        selected_request, runner, base, candidate_outcome, verdict,
+                        record_id, deadline=admission_deadline,
+                        explicit_pair_pin=explicit_pair_pin,
+                    )
+                    if recheck_result is not None:
+                        return recheck_result
+                if runner.config.admission_mode == "box" or resident_recovery:
+                    verdict["remote_ticket_accepted"] = _arm_acceptance(
+                        candidate_outcome,
+                    )
+                return verdict
+        if request.get("_pair_base_record"):
+            raise RemoteCIError(
+                "recorded base recheck lost its matching candidate receipt"
+            )
+        if candidate_outcome.receipt is not None:
+            measured_box = candidate_outcome.receipt.metadata.get("box_id")
+            if isinstance(measured_box, str) and measured_box in runner.config.boxes:
+                candidate_box = measured_box
+                selected_request["box"] = measured_box
+                box_was_pinned = True
+        if candidate_box is None:
+            candidate_outcome = None
+    elif request.get("_pair_base_record"):
+        raise RemoteCIError("recorded base recheck lost its source receipt")
+
+    placement_exclusions: set[str] = set()
+
+    def select_replacement(current_box: str | None) -> tuple[dict[str, Any] | None, Any]:
+        if explicit_pair_pin:
+            return None, None
+        if current_box is None:
+            return None, "the previous pair box is unknown"
+        placement_exclusions.add(current_box)
+        if allowed is not None and not (set(allowed) - placement_exclusions):
+            return None, None
+        spool_path = (
+            Path(selected_request["_spool_path"])
+            if selected_request.get("_spool_path") else None
+        )
+        _abandon_request_box(selected_request, spool_path, current_box)
+        if time.monotonic() >= admission_deadline:
+            return None, "pair queue wait expired"
+        try:
+            replacement = _pin_request_box(
+                selected_request, runner,
+                excluding=tuple(sorted(placement_exclusions)),
+                deadline=admission_deadline,
+            )
+        except (NoCapacityAvailable, NoHealthyBox, HealthProbeUnknown) as exc:
+            return None, exc
+        replacement_box = replacement.get("box")
+        if (not isinstance(replacement_box, str)
+                or replacement_box in placement_exclusions):
+            return None, "no different box is eligible for the pair"
+        return replacement, None
+
+    if (runner.config.admission_mode != "box" and not resident_recovery
+            and admission_deadline <= time.monotonic()):
+        return pair_not_placed(None, NoCapacityAvailable("timed out before placement"))
+
+    pair_box = selected_request.get("box")
+    if isinstance(pair_box, str) and pair_box not in runner.config.boxes:
+        return pair_not_placed(
+            pair_box,
+            "no valid matched-pair box was selected",
+        )
+
+    while True:
+        pair_box = selected_request.get("box")
+        pair_box = pair_box if isinstance(pair_box, str) else None
+        base, candidate = build_pair_specs(
+            {**selected_request, "box": pair_box or base.box}, runner.config,
+        )
+        try:
+            base_outcome = _run_arm_with_placement_retries(
+                selected_request, runner, base, deadline=admission_deadline,
+                pinned_at_entry=box_was_pinned,
+                fixed_pair_box=pair_box is not None,
+                explicit_pair_pin=explicit_pair_pin,
+                excluding_boxes=tuple(sorted(placement_exclusions)),
+            )
+        except (NoCapacityAvailable, NoHealthyBox, HealthProbeUnknown) as exc:
+            if (_pair_box_lost(exc) and not resident_recovery and pair_box is not None
+                    and time.monotonic() < admission_deadline):
+                replacement, placement_error = select_replacement(pair_box)
+                if replacement is not None:
+                    selected_request = replacement
+                    candidate_outcome = None
+                    candidate_box = None
+                    continue
+                exc = placement_error or exc
+            return pair_not_placed(pair_box, exc)
+
+        pair_box_value = _outcome_box_id(base_outcome)
+        if not isinstance(pair_box_value, str):
+            pair_box_value = selected_request.get("box")
+        pair_box = pair_box_value if isinstance(pair_box_value, str) else base.box
+        selected_request["box"] = pair_box
+        base, candidate = build_pair_specs(
+            {**selected_request, "box": pair_box or base.box}, runner.config,
+        )
+        if _pair_box_lost(base_outcome) and not resident_recovery:
+            if pair_box is not None and time.monotonic() < admission_deadline:
+                replacement, placement_error = select_replacement(pair_box)
+                if replacement is not None:
+                    selected_request = replacement
+                    candidate_outcome = None
+                    candidate_box = None
+                    continue
+                return pair_not_placed(pair_box, placement_error or base_outcome.error)
+            return pair_not_placed(
+                pair_box, base_outcome.error or "the selected box was lost",
+            )
+        if base_outcome.status in {"capacity", "expired"}:
+            return pair_not_placed(pair_box, base_outcome.error)
+        if _outcome_has_memory_limit(base_outcome):
+            result = _memory_limit_pair_result(
+                str(request["request_id"]), base=base_outcome,
+            )
+            if pair_box is not None:
+                result["box_id"] = pair_box
+            return result
+        if base_outcome.status == "submitted":
+            return _submitted_response(
+                str(request["request_id"]), box_id=pair_box, base=base_outcome,
+            )
+        if base_outcome.status not in {"green", "red", "missing-output"}:
+            result = {
+                "schema": RESULT_SCHEMA, "request_id": request["request_id"],
+                "status": "LOCAL_FALLBACK_REQUIRED",
+                "fallback_reason": f"base-{base_outcome.status}",
+                "base": base_outcome.to_dict(),
+                **({"box_id": pair_box} if pair_box is not None else {}),
+            }
+            if runner.config.admission_mode == "box" or resident_recovery:
+                result["remote_ticket_accepted"] = _arm_acceptance(base_outcome)
+            error = _setup_failure_detail(base_outcome)
+            result["error"] = error or (
+                f"remote base arm ended with status {base_outcome.status}"
+            )
+            return result
+
+        candidate = replace(candidate, box=str(pair_box or base.box))
+        if candidate_outcome is None or candidate_box != pair_box:
+            try:
+                candidate_outcome = _run_arm_with_placement_retries(
+                    selected_request, runner, candidate, deadline=admission_deadline,
+                    pinned_at_entry=True, fixed_pair_box=True,
+                    explicit_pair_pin=explicit_pair_pin,
+                )
+            except (NoCapacityAvailable, NoHealthyBox, HealthProbeUnknown) as exc:
+                if (_pair_box_lost(exc) and not resident_recovery
+                        and pair_box is not None
+                        and time.monotonic() < admission_deadline):
+                    replacement, placement_error = select_replacement(pair_box)
+                    if replacement is not None:
+                        selected_request = replacement
+                        candidate_outcome = None
+                        candidate_box = None
+                        continue
+                    exc = placement_error or exc
+                return pair_not_placed(pair_box, exc)
+        candidate_box = pair_box
+        if _pair_box_lost(candidate_outcome) and not resident_recovery:
+            if pair_box is not None and time.monotonic() < admission_deadline:
+                replacement, placement_error = select_replacement(pair_box)
+                if replacement is not None:
+                    selected_request = replacement
+                    candidate_outcome = None
+                    candidate_box = None
+                    continue
+                return pair_not_placed(pair_box, placement_error or candidate_outcome.error)
+            return pair_not_placed(
+                pair_box, candidate_outcome.error or "the selected box was lost",
+            )
+        if candidate_outcome.status in {"capacity", "expired"}:
+            return pair_not_placed(pair_box, candidate_outcome.error)
+        break
+
     if _outcome_has_memory_limit(candidate_outcome):
-        return _memory_limit_pair_result(
+        result = _memory_limit_pair_result(
             str(request["request_id"]), base=base_outcome,
             candidate=candidate_outcome,
         )
+        if pair_box is not None:
+            result["box_id"] = pair_box
+        return result
     if candidate_outcome.status == "submitted":
         return _submitted_response(
-            str(request["request_id"]), base=base_outcome,
+            str(request["request_id"]), box_id=pair_box, base=base_outcome,
             candidate=candidate_outcome,
         )
     if candidate_outcome.status not in {"green", "red", "missing-output"}:
@@ -8511,6 +10009,7 @@ def run_matched_pair(request: Mapping[str, Any], runner: RemoteRunner) -> dict[s
             ),
             "base": base_outcome.to_dict(),
             "candidate": candidate_outcome.to_dict(),
+            **({"box_id": pair_box} if pair_box is not None else {}),
         }
         if runner.config.admission_mode == "box" or resident_recovery:
             result["remote_ticket_accepted"] = _arm_acceptance(
@@ -8530,6 +10029,7 @@ def run_matched_pair(request: Mapping[str, Any], runner: RemoteRunner) -> dict[s
             "fallback_reason": "missing-output",
             "base": base_outcome.to_dict(),
             "candidate": candidate_outcome.to_dict(),
+            **({"box_id": pair_box} if pair_box is not None else {}),
             "error": "; ".join(
                 outcome.error or "missing output"
                 for outcome in (base_outcome, candidate_outcome)
@@ -8543,6 +10043,10 @@ def run_matched_pair(request: Mapping[str, Any], runner: RemoteRunner) -> dict[s
         return result
 
     verdict = matched_pair_verdict(base_outcome, candidate_outcome)
+    if pair_box is not None:
+        verdict["box_id"] = pair_box
+    if verdict.get("status") == "INVALID_EVIDENCE":
+        verdict["error"] = verdict.get("invalid_evidence_reason")
     recheck_count = int(request.get("recheck", 0))
     if recheck_count and verdict["new_failure_node_ids"]:
         _publish_pair_recheck_count(request, runner, len(verdict["new_failure_node_ids"]))
@@ -8561,14 +10065,21 @@ def run_matched_pair(request: Mapping[str, Any], runner: RemoteRunner) -> dict[s
                         if template.command is not None
                         else replace(template, selection=(node_id,))
                     )
-                    outcome = _run_arm_with_placement_retries(
-                        selected_request, runner, spec, deadline=admission_deadline,
-                    )
+                    try:
+                        outcome = _run_arm_with_placement_retries(
+                            selected_request, runner, spec, deadline=admission_deadline,
+                            fixed_pair_box=True,
+                            explicit_pair_pin=explicit_pair_pin,
+                        )
+                    except (NoCapacityAvailable, NoHealthyBox, HealthProbeUnknown) as exc:
+                        return pair_not_placed(pair_box, exc)
                     if _outcome_has_memory_limit(outcome):
                         result = _memory_limit_pair_result(
                             str(request["request_id"]), base=base_outcome,
                             candidate=candidate_outcome,
                         )
+                        if pair_box is not None:
+                            result["box_id"] = pair_box
                         result.update(
                             memory_limit=outcome.to_dict(), rechecks=classifications,
                         )
@@ -8580,6 +10091,7 @@ def run_matched_pair(request: Mapping[str, Any], runner: RemoteRunner) -> dict[s
                             "base": base_outcome.to_dict(),
                             "candidate": candidate_outcome.to_dict(),
                             "rechecks": classifications,
+                            **({"box_id": pair_box} if pair_box is not None else {}),
                         }
                         if runner.config.admission_mode == "box" or resident_recovery:
                             result["remote_ticket_accepted"] = _arm_acceptance(
@@ -8594,7 +10106,8 @@ def run_matched_pair(request: Mapping[str, Any], runner: RemoteRunner) -> dict[s
                     is_absent_at_base = (
                         spec.arm == "base" and outcome.status == "red"
                         and outcome.returncode in {4, 5}
-                        and receipt is not None and receipt.passed == 0
+                        and receipt is not None and receipt.has_test_counts
+                        and receipt.passed == 0
                         and receipt.failed == 0 and receipt.errors == 0
                     )
                     if is_absent_at_base:
@@ -8630,14 +10143,16 @@ def run_matched_pair(request: Mapping[str, Any], runner: RemoteRunner) -> dict[s
                 | set(candidate_receipt.collection_import_errors)
                 if candidate_receipt is not None else set()
             )
-            if (candidate_receipt is not None and candidate_failures
+            if (candidate_receipt is not None and candidate_receipt.has_test_counts
+                    and candidate_failures
                     and candidate_failures.issubset(absent_ids)
                     and candidate_receipt.failed == len(candidate_failures)
                     and candidate_receipt.errors == 0
                     and not candidate_receipt.collection_import_errors):
                 verdict["candidate_red"] = False
             base_receipt = base_outcome.receipt
-            if (base_receipt is not None and base_outcome.returncode in {4, 5}
+            if (base_receipt is not None and base_receipt.has_test_counts
+                    and base_outcome.returncode in {4, 5}
                     and base_receipt.failed == 0 and base_receipt.errors == 0
                     and not base_receipt.collection_import_errors):
                 verdict["base_red"] = False
@@ -8687,6 +10202,7 @@ def run_targeted(request: Mapping[str, Any], runner: RemoteRunner) -> dict[str, 
         caller_identity=request.get("caller_identity"),
         spool_path=Path(request["_spool_path"]) if request.get("_spool_path") else None,
         box_set=tuple(request["box_set"]) if request.get("box_set") is not None else None,
+        rsync_source=request.get("_rsync_source"),
     )
     outcome = _run_arm_with_placement_retries(request, runner, spec, deadline=admission_deadline)
     if outcome.status == "submitted":
@@ -8743,6 +10259,7 @@ def run_remote_command(request: Mapping[str, Any], runner: RemoteRunner) -> dict
         overlay=False,
         command=tuple(str(value) for value in request["command"]),
         command_id=str(request["command_id"]),
+        default_branch_sha=request.get("_default_branch_sha"),
         route_reason=str(request.get("route_reason") or "heavy-command"),
         head_sha=str(request.get("head_sha", request["candidate_sha"])),
         snapshot_sha=str(request.get("snapshot_sha", request["candidate_sha"])),
@@ -8756,6 +10273,7 @@ def run_remote_command(request: Mapping[str, Any], runner: RemoteRunner) -> dict
         caller_identity=request.get("caller_identity"),
         spool_path=Path(request["_spool_path"]) if request.get("_spool_path") else None,
         box_set=tuple(request["box_set"]) if request.get("box_set") is not None else None,
+        rsync_source=request.get("_rsync_source"),
     )
     outcome = _run_arm_with_placement_retries(request, runner, spec, deadline=admission_deadline)
     if outcome.status == "submitted":
@@ -9008,6 +10526,10 @@ def submit_request(source: Path, config: DaemonConfig) -> Path:
         payload = dict(payload)
         payload["box_set"] = sorted(config.boxes)
     request = validate_request(payload, config)
+    if request.get("command") is not None:
+        override = config.runner.command_overrides.get(request["command_id"])
+        if override and override.command is not None:
+            request["_default_branch_sha"] = _default_branch_sha(Path(request["repo_root"]))
     request.setdefault("attempt_id", uuid.uuid4().hex)
     # A client-side hold works while the daemon still runs older deployed code.
     destination = config.queue_dir / f"{request['request_id']}.json"
@@ -9112,7 +10634,7 @@ def _drain_file_lock(
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise RemoteCIError(timeout_message)
+                    raise DrainWaitExpired(timeout_message)
             try:
                 fcntl.flock(descriptor, operation)
                 break
@@ -9121,7 +10643,7 @@ def _drain_file_lock(
                     deadline = time.monotonic() + DRAIN_CLIENT_WAIT_TIMEOUT_SECONDS
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise RemoteCIError(timeout_message)
+                    raise DrainWaitExpired(timeout_message)
                 time.sleep(min(DRAIN_LOCK_POLL_SECONDS, remaining))
         yield deadline
     finally:
@@ -9186,7 +10708,7 @@ def _wait_for_client_drain(
                 "goalflight-remote-ci: drain wait expired; refusing remote publication",
                 file=sys.stderr,
             )
-            raise RemoteCIError("drain wait expired before request publication")
+            raise DrainWaitExpired("drain wait expired before request publication")
         sleeper(min(poll, remaining))
 
 
@@ -9701,7 +11223,7 @@ def drain_remote_ci(
             raise RemoteCIError("staged config names a different set of boxes")
         transport_fields = {"host", "remote_exec", "env", "expected_hostname"}
         for field_name in config.__dataclass_fields__:
-            if field_name in {"path", "config_identity", "boxes"}:
+            if field_name in {"path", "config_identity", "config_without_rsync", "boxes"}:
                 continue
             if getattr(staged_config, field_name) != getattr(config, field_name):
                 raise RemoteCIError(f"staged config changes non-transport field {field_name}")
@@ -9867,7 +11389,7 @@ def drain_remote_ci(
                     print(
                         "goalflight-remote-ci: drain holding "
                         f"{len(held_pids)} submitter(s); "
-                        f"in-flight report: {json.dumps(report, sort_keys=True)}",
+                        f"in-flight report: {json.dumps(_redact_secrets(report), sort_keys=True)}",
                         file=sys.stderr,
                     )
                     last_visibility = now
@@ -10204,10 +11726,11 @@ def _publish_request_result(
     abandon_reason: str | None = None,
     cancel_confirmed_box: str | None = None,
     operator_risk_boxes: Sequence[str] = (),
+    deadline: float | None = None,
 ) -> bool:
     """Publish request state under the lock shared with client abandonment."""
     request_id = request_path.stem
-    with _drain_file_lock(config, exclusive=True):
+    with _drain_file_lock(config, exclusive=True, deadline=deadline):
         try:
             loaded = json.loads(request_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -10857,11 +12380,48 @@ class DaemonLock:
             self.handle = None
 
 
+@dataclass
+class _QueuedRequest:
+    started_at: float
+    rsync_source: bool | None = None
+
+
 class GateDaemon:
     def __init__(self, config: DaemonConfig, *, runner: RemoteRunner | None = None) -> None:
         self.config = config
         self.runner = runner or RemoteRunner(config)
-        self._queue_started: dict[str, float] = {}
+        self._queued_requests: dict[str, _QueuedRequest] = {}
+        self._source_config = (config.config_identity, config.rsync_source)
+        self._warned_invalid_rsync_source = False
+
+    def _refresh_source_config(self) -> bool:
+        """Accept a live rsync toggle while keeping the rest of the config pinned."""
+        contents, identity = _read_config_snapshot(self.config.path)
+        accepted_identity, accepted_rsync = self._source_config
+        if identity == accepted_identity:
+            return True
+        if identity == self.config.config_identity:
+            self._source_config = (identity, self.config.rsync_source)
+            self._warned_invalid_rsync_source = False
+            return True
+        raw = _decode_config(contents, self.config.path)
+        rsync_source = raw.get("rsync_source", False)
+        if not isinstance(rsync_source, bool):
+            if not self._warned_invalid_rsync_source:
+                _LOG.warning(
+                    "ignoring non-boolean rsync_source in %s; retaining the last good value",
+                    self.config.path,
+                )
+                self._warned_invalid_rsync_source = True
+            if _config_without_rsync(raw) == self.config.config_without_rsync:
+                self._source_config = (identity, accepted_rsync)
+                return True
+            return False
+        if _config_without_rsync(raw) == self.config.config_without_rsync:
+            self._source_config = (identity, rsync_source)
+            self._warned_invalid_rsync_source = False
+            return True
+        return False
 
     def _new_admission_refusal(self, request_path: Path) -> dict[str, Any] | None:
         # Only queue entries with no active future or resident ticket are
@@ -10876,15 +12436,14 @@ class GateDaemon:
             )
         else:
             try:
-                current_identity = _read_config_identity(self.config.path)
-            except ConfigError as exc:
-                reason = "daemon-config-unreadable-restart-required"
-                error = (
-                    f"cannot verify daemon config {self.config.path}: {exc}; "
-                    "restart the remote-CI daemon after restoring the config"
-                )
+                config_matches = self._refresh_source_config()
+            except ConfigError:
+                # The startup config is the last known good source decision.
+                # Keep admitting with it through a torn atomic replacement or
+                # temporarily invalid config contents.
+                return None
             else:
-                if current_identity == self.config.config_identity:
+                if config_matches:
                     return None
                 try:
                     request = json.loads(request_path.read_text(encoding="utf-8"))
@@ -10925,7 +12484,7 @@ class GateDaemon:
             self._release_request_snapshots(request_path)
             removed = _delete_request_checkpoint_files(self.config, request_path)
             if removed:
-                self._queue_started.pop(request_path.stem, None)
+                self._queued_requests.pop(request_path.stem, None)
             return {
                 "request_id": request_path.stem,
                 "_abandoned_request": True,
@@ -10945,7 +12504,7 @@ class GateDaemon:
             self._release_request_snapshots(request_path)
             removed = _delete_request_checkpoint_files(self.config, request_path)
             if removed:
-                self._queue_started.pop(request_path.stem, None)
+                self._queued_requests.pop(request_path.stem, None)
         return {
             "request_id": request_path.stem,
             "_abandoned_request": True,
@@ -10977,7 +12536,8 @@ class GateDaemon:
         # A restart grants a fresh queue window. Never reconstruct awake time
         # from wall-clock file age, which includes laptop sleep.
         now = time.monotonic()
-        return max(0.0, now - self._queue_started.setdefault(request_id, now))
+        queued = self._queued_requests.setdefault(request_id, _QueuedRequest(now))
+        return max(0.0, now - queued.started_at)
 
     def pending_paths(self) -> list[Path]:
         self.config.queue_dir.mkdir(parents=True, exist_ok=True)
@@ -11376,6 +12936,18 @@ class GateDaemon:
                     validation_payload.pop("box", None)
                 request = validate_request(validation_payload, self.config)
             request["_spool_path"] = str(request_path)
+            # Keep the same choice for both arms and across resident polls.
+            queued = self._queued_requests[request_id]
+            if queued.rsync_source is None:
+                if resident_checkpointed or preparing_recovery:
+                    persisted_source = request.get("_rsync_source")
+                    queued.rsync_source = (
+                        persisted_source if isinstance(persisted_source, bool)
+                        else self.config.rsync_source
+                    )
+                else:
+                    queued.rsync_source = self._source_config[1]
+            request["_rsync_source"] = queued.rsync_source
             request_queue_wait = _request_admission_wait_seconds(request, self.config)
             request_queue_deadline = (
                 time.monotonic() + max(0.0, request_queue_wait - waited)
@@ -11643,7 +13215,7 @@ class GateDaemon:
                 self._release_request_snapshots(request_path)
                 if not _delete_request_checkpoint_files(self.config, request_path):
                     return None
-                self._queue_started.pop(request_id, None)
+                self._queued_requests.pop(request_id, None)
                 return prior
             result = self._new_admission_refusal(request_path)
             if result is None:
@@ -11661,7 +13233,7 @@ class GateDaemon:
             deleted = _delete_request_checkpoint_files(self.config, request_path)
             if not deleted:
                 return result
-            self._queue_started.pop(request_id, None)
+            self._queued_requests.pop(request_id, None)
             return result
         return None
 
@@ -11725,6 +13297,7 @@ class GateDaemon:
         status_path = self.config.state_dir / "daemon.status.json"
         started_at = _utc_now()
         status_started = False
+        published_config_identity: ConfigIdentity | None = None
         draining_since: float | None = None
         drain_started_at: str | None = None
         drain_timeout_reported = False
@@ -11748,7 +13321,8 @@ class GateDaemon:
             return exists and (target_pid is None or target_pid == process_pid)
 
         def publish_status(status: str, **details: Any) -> None:
-            identity = self.config.config_identity
+            nonlocal published_config_identity
+            identity = self._source_config[0]
             _atomic_write_json(status_path, {
                 "pid": os.getpid(),
                 "started_at": started_at,
@@ -11759,6 +13333,7 @@ class GateDaemon:
                                     if identity is not None else None),
                 **details,
             })
+            published_config_identity = identity
 
         def begin_draining() -> None:
             nonlocal draining_since, drain_started_at
@@ -11801,11 +13376,35 @@ class GateDaemon:
                 worker_count = max(
                     1, sum(box.max_concurrent_seats for box in self.config.boxes.values())
                 )
+                last_metadata_refresh = time.monotonic()
                 with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
                     while True:
+                        now = time.monotonic()
+                        if now - last_metadata_refresh >= DAEMON_METADATA_REFRESH_SECONDS:
+                            last_metadata_refresh = now
+                            for metadata_path in (
+                                self.config.pid_file, self.config.lock_file, status_path,
+                            ):
+                                if metadata_path is None:
+                                    continue
+                                try:
+                                    os.utime(metadata_path, None)
+                                except OSError as exc:
+                                    print(
+                                        "goalflight-remote-ci: cannot refresh daemon "
+                                        f"metadata timestamp for {metadata_path}: {exc}",
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
                         self._reap_orphaned()
                         if draining_since is None and drain_requested():
                             begin_draining()
+                        if draining_since is None:
+                            with contextlib.suppress(ConfigError):
+                                self._refresh_source_config()
+                            if self._source_config[0] != published_config_identity:
+                                with contextlib.suppress(OSError):
+                                    publish_status("running")
                         for request_id, (path, future) in list(active.items()):
                             if not future.done():
                                 if (self.config.admission_mode != "box"
@@ -11834,7 +13433,7 @@ class GateDaemon:
                                             continue
                                         self._publish_final_result(path, result)
                                         if _delete_request_checkpoint_files(self.config, path):
-                                            self._queue_started.pop(request_id, None)
+                                            self._queued_requests.pop(request_id, None)
                                         active.pop(request_id, None)
                                 continue
                             try:
@@ -11893,7 +13492,7 @@ class GateDaemon:
                                 continue
                             self._publish_final_result(path, result)
                             if _delete_request_checkpoint_files(self.config, path):
-                                self._queue_started.pop(request_id, None)
+                                self._queued_requests.pop(request_id, None)
                             active.pop(request_id, None)
                         if draining_since is None:
                             for path in self.pending_paths():
@@ -11918,7 +13517,7 @@ class GateDaemon:
                                 if self._external_result_is_final(request_id):
                                     self._release_request_snapshots(path)
                                     if _delete_request_checkpoint_files(self.config, path):
-                                        self._queue_started.pop(request_id, None)
+                                        self._queued_requests.pop(request_id, None)
                                     else:
                                         poll_after[request_id] = (
                                             time.monotonic() + self.config.poll_seconds
@@ -11933,7 +13532,7 @@ class GateDaemon:
                                         continue
                                     self._publish_final_result(path, result)
                                     if _delete_request_checkpoint_files(self.config, path):
-                                        self._queue_started.pop(request_id, None)
+                                        self._queued_requests.pop(request_id, None)
                                     continue
                                 active[request_id] = (
                                     path,
@@ -12173,7 +13772,56 @@ def _resolve_wrapper_config(
     raise ConfigError(_remote_config_choice_message(detail))
 
 
+_SECRET_OUTPUT_KEY = re.compile(
+    r"(?:[\w-]*[_-])?(?:token|secret|credentials?|password|passwd)", re.IGNORECASE,
+)
+
+
+def _redact_secrets(value: Any, source: Any = None) -> Any:
+    """Collect credentials before projecting or printing any part of a result."""
+    secrets: set[str] = set()
+
+    def collect(record: Any) -> None:
+        if isinstance(record, Mapping):
+            for key, child in record.items():
+                if (isinstance(key, str) and _SECRET_OUTPUT_KEY.fullmatch(key)
+                        and isinstance(child, str) and len(child) >= 8):
+                    secrets.add(child)
+                else:
+                    collect(child)
+        elif isinstance(record, (list, tuple)):
+            for child in record:
+                collect(child)
+
+    collect(value)
+    collect(source)
+    ordered = sorted(secrets, key=len, reverse=True)
+
+    def scrub(item: Any) -> Any:
+        if isinstance(item, str):
+            for secret in ordered:
+                item = item.replace(secret, "<redacted>")
+            return item
+        if isinstance(item, (list, tuple)):
+            return [scrub(child) for child in item]
+        if isinstance(item, Mapping):
+            safe = {scrub(key): scrub(child) for key, child in item.items()
+                    if key != "bytes_base64"}
+            # The display text may have lost invalid UTF-8 or contained a credential.
+            if "bytes_base64" in item and isinstance(safe.get("text"), str):
+                safe["bytes_base64"] = base64.b64encode(safe["text"].encode()).decode("ascii")
+            tail = safe.get("tail")
+            if "sha256" in safe and isinstance(tail, Mapping) and "bytes_base64" in tail:
+                safe["sha256"] = hashlib.sha256(tail["text"].encode()).hexdigest()
+            return safe
+        return item
+
+    return scrub(value)
+
+
 def _print_remote_result(result: Mapping[str, Any], *, include_result: bool = True) -> None:
+    safe_result = _redact_secrets(result)
+
     def walk(value: Any) -> None:
         if isinstance(value, Mapping):
             streams = value.get("streams")
@@ -12191,7 +13839,7 @@ def _print_remote_result(result: Mapping[str, Any], *, include_result: bool = Tr
         elif isinstance(value, list):
             for child in value:
                 walk(child)
-    walk(result)
+    walk(safe_result)
     memory_result = _find_memory_limit_result(result)
     if memory_result is not None:
         peak = memory_result.get("peak_footprint_bytes")
@@ -12204,7 +13852,7 @@ def _print_remote_result(result: Mapping[str, Any], *, include_result: bool = Tr
             file=sys.stderr, flush=True,
         )
     if include_result:
-        print(json.dumps(result, sort_keys=True), flush=True)
+        print(json.dumps(safe_result, sort_keys=True), flush=True)
 
 
 def _remote_queue_lease(value: Any) -> Mapping[str, Any] | None:
@@ -12247,12 +13895,11 @@ def _print_remote_run_progress(
             heartbeat_age = f"{time.time() - heartbeat_at:g}s"
         else:
             heartbeat_age = "unknown"
-        print(
+        print(_redact_secrets(
             f"goalflight-remote-run: request={request_id} arm={arm_name} "
             f"box={box} lease_state={state} heartbeat_age={heartbeat_age} "
-            f"elapsed={elapsed}",
-            file=sys.stderr, flush=True,
-        )
+            f"elapsed={elapsed}", result,
+        ), file=sys.stderr, flush=True)
 
 
 def _print_queue_progress(
@@ -12310,6 +13957,7 @@ def _print_queue_progress(
             )
         except RemoteCIError:
             return f"{name}:unknown"
+        measured = _redact_secrets(measured)
         if _health_is_cordoned(measured):
             reason = measured.get("reason")
             return (
@@ -12351,12 +13999,11 @@ def _print_queue_progress(
         health = ";".join(probes.map(probe, targets))
     destination = box_name or "unassigned"
     health_label = f"box_health={health or 'unknown'}" if box_name else f"pool_health={health or 'unknown'}"
-    print(
+    print(_redact_secrets(
         f"goalflight-remote-run: request={request_id} state={state} "
         f"age={waited_seconds:.0f}s controller_queue={position} daemon={daemon} "
-        f"box={destination} {health_label}",
-        file=sys.stderr, flush=True,
-    )
+        f"box={destination} {health_label}", (request, result),
+    ), file=sys.stderr, flush=True)
 
 
 def _expired_queue_without_execution(value: Any) -> bool:
@@ -12387,8 +14034,19 @@ def _find_memory_limit_result(value: Any) -> Mapping[str, Any] | None:
     return None
 
 
-def _remote_returncode(result: Mapping[str, Any]) -> int:
+def _remote_returncode(result: Mapping[str, Any], *, exit_only: bool = False) -> int:
     status = str(result.get("status", "")).upper()
+    hostnames = []
+    for name in ("base", "candidate"):
+        arm = result.get(name)
+        receipt = arm.get("receipt") if isinstance(arm, Mapping) else None
+        hostname = receipt.get("hostname") if isinstance(receipt, Mapping) else None
+        hostnames.append(hostname if isinstance(hostname, str) and hostname else None)
+    if (hostnames[0] is not None and hostnames[1] is not None
+            and hostnames[0] != hostnames[1]):
+        return REMOTE_UNAVAILABLE_EXIT
+    if status == "INVALID_EVIDENCE":
+        return REMOTE_UNAVAILABLE_EXIT
     if status == "MEMORY_LIMIT" or _find_memory_limit_result(result) is not None:
         return 1
     if result.get("fallback_reason") == "missing-output" or _result_has_missing_output(result):
@@ -12411,7 +14069,7 @@ def _remote_returncode(result: Mapping[str, Any]) -> int:
             except ReceiptError:
                 red_receipt = True
             else:
-                red_receipt = red_receipt or not _receipt_is_green(receipt)
+                red_receipt = red_receipt or not _receipt_is_green(receipt, exit_only=exit_only)
         elif status == "GREEN":
             red_receipt = True
         code = value.get("returncode")
@@ -12443,7 +14101,7 @@ def _zero_test_node_arms(result: Mapping[str, Any]) -> list[str]:
             receipt = parse_receipt(receipt_value)
         except ReceiptError:
             continue
-        if not _receipt_has_test_nodes(receipt):
+        if receipt.has_test_counts and not _receipt_has_test_nodes(receipt):
             empty.append(name)
     return empty
 
@@ -12473,47 +14131,86 @@ def _zero_test_node_failure_message(result: Mapping[str, Any], arms: Sequence[st
 
 def _matched_pair_summary(result: Mapping[str, Any], result_path: Path) -> dict[str, Any]:
     arms: dict[str, Any] = {}
-    for name in ("base", "candidate"):
+    measured_hostnames: dict[str, str | None] = {}
+    for name in ("base", "candidate", "base_recheck"):
         arm = result.get(name)
+        if name == "base_recheck" and not isinstance(arm, Mapping):
+            continue
         arm = arm if isinstance(arm, Mapping) else {}
         receipt = arm.get("receipt")
         receipt = receipt if isinstance(receipt, Mapping) else {}
         lease = arm.get("lease")
         lease = lease if isinstance(lease, Mapping) else {}
-        counts = {
-            key: int(receipt.get(key, 0))
-            for key in ("passed", "failed", "skipped")
-            if isinstance(receipt.get(key, 0), int)
-        }
+        hostname = receipt.get("hostname")
+        measured_hostnames[name] = (
+            hostname if isinstance(hostname, str) and hostname else None
+        )
+        try:
+            has_test_counts = parse_receipt(receipt).has_test_counts
+        except ReceiptError:
+            has_test_counts = False
         summary = {
             "status": arm.get("status"),
             "returncode": arm.get("returncode"),
             "box_id": receipt.get("box_id") or lease.get("box") or lease.get("box_id"),
-            "counts": counts,
         }
+        if has_test_counts:
+            summary["counts"] = {
+                key: int(receipt.get(key, 0))
+                for key in ("passed", "failed", "skipped")
+                if isinstance(receipt.get(key, 0), int)
+            }
         if receipt:
             summary["receipt"] = dict(receipt)
+        if arm.get("recorded_request_id"):
+            summary["recorded_request_id"] = arm["recorded_request_id"]
         missing_reason = _missing_output_reason(arm)
         if missing_reason is not None:
             summary["missing_output_reason"] = missing_reason
         elif isinstance(arm.get("error"), str):
             summary["error"] = arm["error"]
         arms[name] = summary
+    base_hostname = measured_hostnames["base"]
+    candidate_hostname = measured_hostnames["candidate"]
+    hostname_mismatch = (
+        base_hostname is not None and candidate_hostname is not None
+        and base_hostname != candidate_hostname
+    )
+    invalid_evidence_reason = (
+        f"matched-pair hostnames differ: base={base_hostname}, "
+        f"candidate={candidate_hostname}"
+        if hostname_mismatch else None
+    )
+    box_id = result.get("box_id")
+    if not isinstance(box_id, str) or not box_id:
+        base_box = arms["base"].get("box_id")
+        candidate_box = arms["candidate"].get("box_id")
+        box_id = base_box if isinstance(base_box, str) and base_box == candidate_box else None
+    if hostname_mismatch:
+        box_id = None
     return {
-        "status": result.get("status"),
+        "status": (
+            "INVALID_EVIDENCE" if hostname_mismatch else result.get("status")
+        ),
+        "box_id": box_id,
         "base": arms["base"],
         "candidate": arms["candidate"],
+        "measured_hostnames": measured_hostnames,
         "new_failure_node_ids": sorted(str(value) for value in result.get("new_failure_node_ids", [])),
         "fixed_failure_node_ids": sorted(str(value) for value in result.get("fixed_failure_node_ids", [])),
         "absent_at_base_node_ids": sorted(
             str(value) for value in result.get("absent_at_base_node_ids", [])
         ),
         "rechecks": result.get("rechecks", {}),
+        **({"base_recheck": arms["base_recheck"]} if "base_recheck" in arms else {}),
         "result_path": str(result_path),
         **({"fallback_reason": result["fallback_reason"]}
            if isinstance(result.get("fallback_reason"), str) else {}),
+        **({"invalid_evidence_reason": invalid_evidence_reason}
+           if invalid_evidence_reason else {}),
         **({"error": result["error"]}
-           if isinstance(result.get("error"), str) else {}),
+           if isinstance(result.get("error"), str) else
+           {"error": invalid_evidence_reason} if invalid_evidence_reason else {}),
     }
 
 
@@ -12521,25 +14218,41 @@ def _emit_matched_pair_result(
     result: Mapping[str, Any], result_path: Path, *, json_output: bool,
 ) -> dict[str, Any]:
     summary = _matched_pair_summary(result, result_path)
+    safe_summary = _redact_secrets(summary, result)
     if json_output:
-        print(json.dumps(summary, sort_keys=True), flush=True)
+        print(json.dumps(safe_summary, sort_keys=True), flush=True)
     else:
-        _print_matched_pair_summary(summary)
+        _print_matched_pair_summary(safe_summary)
     return summary
 
 
 def _print_matched_pair_summary(summary: Mapping[str, Any]) -> None:
     print(f"matched-pair status: {summary.get('status')}")
-    for name in ("base", "candidate"):
+    print(f"matched-pair box: {summary.get('box_id')}")
+    if summary.get("invalid_evidence_reason"):
+        print(f"invalid evidence: {summary['invalid_evidence_reason']}")
+    elif summary.get("error"):
+        print(f"error: {summary['error']}")
+    if summary.get("fallback_reason") == "pair-not-placed":
+        print(f"result: {summary.get('result_path')}")
+        return
+    for name in ("base", "candidate", "base_recheck"):
+        if name not in summary:
+            continue
         arm = summary.get(name, {})
         arm = arm if isinstance(arm, Mapping) else {}
-        counts = arm.get("counts", {})
-        counts = counts if isinstance(counts, Mapping) else {}
         detail = (
             f"{name}: status={arm.get('status')} returncode={arm.get('returncode')} "
-            f"box={arm.get('box_id')} pass={counts.get('passed', 0)} "
-            f"fail={counts.get('failed', 0)} skipped={counts.get('skipped', 0)}"
+            f"box={arm.get('box_id')}"
         )
+        counts = arm.get("counts")
+        if isinstance(counts, Mapping):
+            detail += (
+                f" pass={counts.get('passed', 0)} fail={counts.get('failed', 0)}"
+                f" skipped={counts.get('skipped', 0)}"
+            )
+        if arm.get("recorded_request_id"):
+            detail += f" recorded_request_id={arm['recorded_request_id']}"
         if arm.get("missing_output_reason"):
             detail += f" missing_output_reason={arm['missing_output_reason']}"
         elif arm.get("error"):
@@ -12561,8 +14274,17 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--kind", choices=("gate",), default="gate")
     parser.add_argument("--cmd-id", required=True)
     parser.add_argument("--config", type=Path)
+    parser.add_argument(
+        "--remote-hosts", default=os.environ.get("GOALFLIGHT_REMOTE_HOSTS"),
+        help="comma-separated configured box names to allow (GOALFLIGHT_REMOTE_HOSTS)",
+    )
+    parser.add_argument(
+        "--deny-hosts", default=os.environ.get("GOALFLIGHT_DENY_HOSTS"),
+        help="comma-separated configured box names to deny (GOALFLIGHT_DENY_HOSTS)",
+    )
     parser.add_argument("--pair", action="store_true")
     parser.add_argument("--base")
+    parser.add_argument("--fresh-base", action="store_true")
     parser.add_argument("--recheck", type=int, default=0)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -12576,6 +14298,8 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
         parser.error("--pair requires --base <commit>")
     if not args.pair and (args.base is not None or args.recheck or args.json):
         parser.error("--base, --recheck, and --json require --pair")
+    if not args.pair and args.fresh_base:
+        parser.error("--fresh-base requires --pair")
     if args.recheck < 0:
         parser.error("--recheck must be a non-negative integer")
     if args.recheck > 5:
@@ -12723,7 +14447,7 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
             "dirty": metadata.get("dirty", dirty),
             "command_id": command_id,
         }
-        print(json.dumps(receipt, sort_keys=True), flush=True)
+        print(json.dumps(_redact_secrets(receipt), sort_keys=True), flush=True)
         return REMOTE_UNAVAILABLE_EXIT
 
     def fallback_remote(
@@ -12800,20 +14524,25 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
         return 2
     if config is None and config_error:
         return remote_unavailable("configuration-unavailable", error=config_error)
+    command_override = (
+        config.runner.command_overrides.get(command_id) if config is not None else None
+    )
     caller_pytest_reason = (
         "pytest-addopts-set" if os.environ.get("PYTEST_ADDOPTS")
         else "pytest-plugins-set" if os.environ.get("PYTEST_PLUGINS")
         else None
     )
-    if config is not None and config.profile_enabled and caller_pytest_reason:
+    if (config is not None and config.profile_enabled and caller_pytest_reason
+            and command_id not in config.runner.command_profiles
+            and not (command_override and command_override.command is not None)):
         return fallback_remote(caller_pytest_reason)
     remote_command = list(local_command)
-    command_override = (
-        config.runner.command_overrides.get(command_id) if config is not None else None
-    )
+    exit_only = bool(command_override and command_override.exit_only)
     if (config is not None and config.profile_enabled
             and config.runner.pytest_workers_cap is not None
-            and not (command_override and command_override.whole_suite)):
+            and not (command_override and (
+                command_override.whole_suite or command_override.command is not None
+            ))):
         try:
             remote_command = list(_cap_profile_pytest_workers(
                 remote_command, config.runner.pytest_workers_cap,
@@ -12830,6 +14559,7 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
         "command_id": command_id,
         "command": remote_command,
         **({"base_sha": args.base, "recheck": args.recheck} if args.pair else {}),
+        **({"fresh_base": True} if args.fresh_base else {}),
         "repo_root": str(repo_root),
         "cwd_relative": "" if cwd_relative == "." else cwd_relative,
         "caller_env": {name: os.environ[name] for name in REMOTE_ENV_ALLOWLIST if name in os.environ},
@@ -12846,11 +14576,17 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
         "snapshot_sha": expected_snapshot_sha,
         "dirty": dirty,
     }
+    if args.remote_hosts:
+        payload["box_set"] = [name.strip() for name in args.remote_hosts.split(",")]
+    if args.deny_hosts:
+        payload["deny_hosts"] = [name.strip() for name in args.deny_hosts.split(",")]
     try:
-        validate_request(payload, config)
+        validated_request = validate_request(payload, config)
     except (OSError, RemoteCIError) as exc:
         return report_validation_refusal(exc)
 
+    box_set = validated_request.get("box_set", ())
+    pinned_pair_box = box_set[0] if args.pair and len(box_set) == 1 else None
     if spool_error:
         return fallback_remote("spool-unavailable")
 
@@ -12920,11 +14656,15 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
         queued_request = config.queue_dir / f"{request_id}.json"
         queued_request = submit_request(Path(source_name), config)
     except (OSError, RemoteCIError) as exc:
+        if pinned_pair_box is not None and isinstance(exc, DrainWaitExpired):
+            print(f"goalflight-remote-run: {pinned_pair_box}: {exc}", file=sys.stderr)
+            return 75
         return fallback_remote(f"spool-unavailable: {exc}")
     finally:
         if source_name:
             Path(source_name).unlink(missing_ok=True)
     result_wait_started = client_budget_started
+    heartbeat_result_deadline = result_deadline
     counted_rechecks = 0
     deadline = result_deadline
     next_run_progress_at = (
@@ -13012,10 +14752,9 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
                                 break
                 if issue is not None:
                     if issue != last_result_issue:
-                        print(
-                            f"goalflight-remote-run: request={request_id} ignoring foreign result: {issue}",
-                            file=sys.stderr, flush=True,
-                        )
+                        print(_redact_secrets(
+                            f"goalflight-remote-run: request={request_id} ignoring foreign result: {issue}", candidate_result,
+                        ), file=sys.stderr, flush=True)
                     last_result_issue = issue
                 else:
                     result = candidate_result
@@ -13041,26 +14780,23 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
                         )
                         if reason == "missing-output":
                             detail = f": {error}" if isinstance(error, str) and error else ""
-                            print(
+                            print(_redact_secrets(
                                 f"goalflight-remote-run: missing-output{detail}; "
-                                "retry remotely; do not run tests locally on the laptop",
-                                file=sys.stderr, flush=True,
-                            )
+                                "retry remotely; do not run tests locally on the laptop", result,
+                            ), file=sys.stderr, flush=True)
                         elif isinstance(error, str) and error:
-                            print(
+                            print(_redact_secrets(
                                 f"goalflight-remote-run: {reason}: {error}; "
-                                "retry remotely; do not run tests locally on the laptop",
-                                file=sys.stderr, flush=True,
-                            )
+                                "retry remotely; do not run tests locally on the laptop", result,
+                            ), file=sys.stderr, flush=True)
                         return REMOTE_UNAVAILABLE_EXIT
                     _print_remote_result(result)
                     if reason == "missing-output":
                         detail = f": {error}" if isinstance(error, str) and error else ""
-                        print(
+                        print(_redact_secrets(
                             f"goalflight-remote-run: missing-output{detail}; "
-                            "retry remotely; do not run tests locally on the laptop",
-                            file=sys.stderr, flush=True,
-                        )
+                            "retry remotely; do not run tests locally on the laptop", result,
+                        ), file=sys.stderr, flush=True)
                         return REMOTE_UNAVAILABLE_EXIT
                     remote_ticket_accepted = result.get("remote_ticket_accepted")
                     if (reason == "candidate-timeout"
@@ -13077,11 +14813,10 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
                         "token-wait-expired", "remote-admission-deadline",
                     }:
                         detail = f": {error}" if isinstance(error, str) and error else ""
-                        print(
+                        print(_redact_secrets(
                             f"goalflight-remote-run: {reason}{detail}; retry remotely; "
-                            "do not run tests locally on the laptop",
-                            file=sys.stderr, flush=True,
-                        )
+                            "do not run tests locally on the laptop", result,
+                        ), file=sys.stderr, flush=True)
                         return REMOTE_UNAVAILABLE_EXIT
                     return _remote_returncode(result)
                 if status not in {"GREEN", "RED"}:
@@ -13092,19 +14827,21 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
                         )
                         if (status == "ERROR" and isinstance(error, str)
                                 and error.startswith("no healthy Studio")):
-                            print(f"goalflight-remote-run: {error}", file=sys.stderr)
+                            print(_redact_secrets(f"goalflight-remote-run: {error}", result), file=sys.stderr)
                             return 2
                         if isinstance(error, str) and error:
-                            print(f"goalflight-remote-run: {error}", file=sys.stderr)
+                            print(_redact_secrets(f"goalflight-remote-run: {error}", result), file=sys.stderr)
+                        if status == "ERROR" and result.get("returncode") == 75:
+                            return 75
                         return REMOTE_UNAVAILABLE_EXIT
                     if (status == "ERROR" and isinstance(error, str)
                             and error.startswith("no healthy Studio")):
                         _print_remote_result(result)
-                        print(f"goalflight-remote-run: {error}", file=sys.stderr)
+                        print(_redact_secrets(f"goalflight-remote-run: {error}", result), file=sys.stderr)
                         return 2
                     _print_remote_result(result)
                     if isinstance(error, str) and error:
-                        print(f"goalflight-remote-run: {error}", file=sys.stderr)
+                        print(_redact_secrets(f"goalflight-remote-run: {error}", result), file=sys.stderr)
                     return _remote_returncode(result)
                 if isinstance(status, str) and status in {"GREEN", "RED"}:
                     if args.pair:
@@ -13129,14 +14866,19 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
                                 file=sys.stderr,
                             )
                             return 1
-                        empty_arms = _zero_test_node_arms(result)
+                        empty_arms = [] if exit_only else _zero_test_node_arms(result)
                         if empty_arms:
                             _emit_matched_pair_result(
                                 result, result_path, json_output=args.json,
                             )
-                            print(_zero_test_node_failure_message(result, empty_arms), file=sys.stderr)
+                            print(
+                                _redact_secrets(
+                                    _zero_test_node_failure_message(result, empty_arms), result,
+                                ),
+                                file=sys.stderr,
+                            )
                             return 1
-                        result_returncode = _remote_returncode(result)
+                        result_returncode = _remote_returncode(result, exit_only=exit_only)
                         if _result_has_missing_output(result):
                             result = {
                                 **result, "status": "LOCAL_FALLBACK_REQUIRED",
@@ -13157,12 +14899,17 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
                             result, result_path, json_output=args.json,
                         )
                         return result_returncode
-                    empty_arms = _zero_test_node_arms(result)
+                    empty_arms = [] if exit_only else _zero_test_node_arms(result)
                     if empty_arms:
                         _print_remote_result(result, include_result=False)
-                        print(_zero_test_node_failure_message(result, empty_arms), file=sys.stderr)
+                        print(
+                            _redact_secrets(
+                                _zero_test_node_failure_message(result, empty_arms), result,
+                            ),
+                            file=sys.stderr,
+                        )
                         return 1
-                    result_returncode = _remote_returncode(result)
+                    result_returncode = _remote_returncode(result, exit_only=exit_only)
                     if _result_has_missing_output(result):
                         retry_result = {
                             **result, "status": "LOCAL_FALLBACK_REQUIRED",
@@ -13201,11 +14948,38 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
                     deadline = result_deadline
             now = time.monotonic()
             lease = _remote_queue_lease(result)
+            placement_error = (
+                result.get("error") if result is not None and status == "SUBMITTED"
+                and pinned_pair_box is not None and result.get("box_id") == pinned_pair_box
+                and result.get("remote_ticket_accepted") is False else None
+            )
             waiting_for_admission = (
                 lease is not None and lease.get("state") in {"queued", "uploading", "submitting"}
-            ) or (lease is None and remote_ticket_accepted is not True)
-            deadline = min(result_deadline, queue_deadline) if waiting_for_admission else result_deadline
+            ) or (lease is None and (
+                remote_ticket_accepted is not True or isinstance(placement_error, str)
+            ))
+            if lease is not None and lease.get("state") == "running":
+                heartbeat_at = lease.get("heartbeat_at")
+                if isinstance(heartbeat_at, (int, float)) and not isinstance(heartbeat_at, bool):
+                    age = time.time() - heartbeat_at
+                    stale_after = _remote_heartbeat_stale_seconds(config)
+                    if -5.0 <= age <= stale_after:
+                        heartbeat_result_deadline = max(
+                            heartbeat_result_deadline,
+                            now + stale_after - age + REMOTE_FINALIZATION_TIMEOUT_SECONDS,
+                        )
+            deadline = (min(result_deadline, queue_deadline) if waiting_for_admission
+                        else max(result_deadline, heartbeat_result_deadline))
             if deadline - now <= 0:
+                if waiting_for_admission and pinned_pair_box is not None:
+                    detail = (placement_error if isinstance(placement_error, str)
+                              and placement_error else "no placement decision reported")
+                    print(
+                        f"goalflight-remote-run: request {request_id} remote-admission-deadline: "
+                        f"{pinned_pair_box}: {detail}; retry remotely",
+                        file=sys.stderr, flush=True,
+                    )
+                    return 75
                 reason = (
                     "remote-admission-deadline"
                     if waiting_for_admission else "remote-result-deadline"
@@ -13240,7 +15014,7 @@ def wrapper_main(argv: Sequence[str] | None = None) -> int:
                 time.sleep(min(config.poll_seconds, 0.2, max(0.0, deadline - time.monotonic())))
                 continue
             if result is not None:
-                issue = f"unrecognized result status {status!r}"
+                issue = str(_redact_secrets(f"unrecognized result status {status!r}", result))
                 if issue != last_result_issue:
                     print(
                         f"goalflight-remote-run: request={request_id} {issue}; continuing to wait",
@@ -13332,8 +15106,40 @@ _SNAPSHOT_POLICY_CACHE_KEY_RE = re.compile(
 )
 
 
+def _snapshot_delta(
+    root: Path, basis: str, tree: str, *, deadline: float | None,
+) -> tuple[list[bytes], list[bytes], list[bytes], bool]:
+    """List literal paths and candidate blobs, splitting renames into delete/add."""
+    result = _run_git_process(
+        root, ["diff-tree", "--raw", "-r", "-z", "--no-renames",
+               "--no-commit-id", "--no-abbrev", basis, tree],
+        env=_snapshot_git_environment(), timeout=_snapshot_timeout(deadline), text=False,
+    )
+    if result.returncode:
+        raise RemoteCIError("could not inspect snapshot changes")
+    rows = iter(result.stdout.split(b"\0")[:-1])
+    changed, deleted, blobs = [], [], []
+    links_changed = False
+    for header, path in zip(rows, rows):
+        old_mode, mode, _old, blob, status = header.split()
+        modes = (old_mode.lstrip(b":"), mode)
+        if b"160000" in modes:
+            raise RemoteCIError("repository contains submodules (gitlinks)")
+        if b"120000" in modes:
+            links_changed = True
+        if status == b"D":
+            deleted.append(path)
+        elif mode in (b"100644", b"100755", b"120000"):
+            changed.append(path)
+            blobs.append(blob)
+        else:
+            raise RemoteCIError("snapshot contains a non-file Git entry")
+    return changed, deleted, blobs, links_changed
+
+
 def _compute_snapshot_policy_version() -> str:
     policy_functions = (
+        _snapshot_delta,
         _unsupported_snapshot_reason,
         _git_output,
         _snapshot_timeout,
@@ -13625,7 +15431,11 @@ def _inspect_worktree_paths_bounded(
         "print(json.dumps(ci._inspect_worktree_paths(Path(sys.argv[1]), "
         "data['paths'], data['ignored_dirs'], data['tracked_paths'])))"
     )
-    timeout = _snapshot_timeout(deadline)
+    timeout = _snapshot_timeout(deadline, SNAPSHOT_SETUP_TIMEOUT_SECONDS)
+    if timeout < 1.0:
+        raise RemoteCIError(
+            "snapshot setup deadline exceeded while inspecting worktree"
+        )
     try:
         inspected = subprocess.run(
             [sys.executable, "-c", script, str(root)],
@@ -13658,6 +15468,7 @@ def _unsupported_snapshot_reason(
     policy_cache_dir: Path | None = None,
     excluded_nested_repositories: list[str] | None = None,
     snapshot_tree_sha: str | None = None,
+    basis_commit: str | None = None,
 ) -> str | None:
     git_env = _snapshot_git_environment()
 
@@ -13676,13 +15487,6 @@ def _unsupported_snapshot_reason(
                 ) from exc
             raise
 
-    staged = _git_output(root, ["ls-files", "--stage", "-z"], deadline=deadline)
-    tracked_paths = [
-        entry.partition("\t")[2] for entry in staged.split("\0") if entry
-    ]
-    if any(entry.split(" ", 1)[0] == "160000"
-           for entry in staged.split("\0") if entry):
-        return "repository contains submodules"
     tree_sha = (
         snapshot_tree_sha.lower() if snapshot_tree_sha is not None else
         _git_output(
@@ -13702,13 +15506,32 @@ def _unsupported_snapshot_reason(
         cached_verdict = cached[cache_key]
         tree_reason = None if cached_verdict == "ok" else cached_verdict
     else:
-        tree = inspect_git(
-            ["ls-tree", "-r", "-l", "-z", tree_sha], default_timeout=120,
+        changed = None
+        if basis_commit and policy_version:
+            basis_tree = _git_output(
+                root, ["rev-parse", f"{basis_commit}^{{tree}}"], deadline=deadline,
+            ).lower()
+            if cached.get(f"{basis_tree}:{policy_version}") == "ok":
+                paths, _deleted, _blobs, links_changed = _snapshot_delta(
+                    root, basis_tree, tree_sha, deadline=deadline,
+                )
+                # A changed link can redirect an unchanged link elsewhere.
+                if not links_changed:
+                    changed = list(map(os.fsdecode, paths))
+        listing = bytearray()
+        batches = [()] if changed is None else (
+            changed[offset:offset + 128] for offset in range(0, len(changed), 128)
         )
-        if tree.returncode != 0:
-            raise RemoteCIError("could not inspect Git tree")
+        for batch in batches:
+            args = ["ls-tree", "-r", "-l", "-z", tree_sha]
+            if batch:
+                args = ["--literal-pathspecs", *args, "--", *batch]
+            tree = inspect_git(args, default_timeout=120)
+            if tree.returncode != 0:
+                raise RemoteCIError("could not inspect Git tree")
+            listing.extend(tree.stdout)
         entries: list[tuple[str, str, str, int | None, bytes]] = []
-        for entry in tree.stdout.split(b"\0"):
+        for entry in bytes(listing).split(b"\0"):
             if not entry:
                 continue
             metadata, separator, relative = entry.partition(b"\t")
@@ -13812,6 +15635,17 @@ def _unsupported_snapshot_reason(
                 pass
     if tree_reason:
         return tree_reason
+    # A submitted tree is pinned. The wrapper inspected the live worktree
+    # at capture time, and subsequent edits are outside this snapshot.
+    if snapshot_tree_sha is not None:
+        return None
+    staged = _git_output(root, ["ls-files", "--stage", "-z"], deadline=deadline)
+    tracked_paths = [
+        entry.partition("\t")[2] for entry in staged.split("\0") if entry
+    ]
+    if any(entry.split(" ", 1)[0] == "160000"
+           for entry in staged.split("\0") if entry):
+        return "repository contains submodules"
     paths = _git_output(
         root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         deadline=deadline,
@@ -13852,7 +15686,33 @@ def _snapshot_tree_sha(
     ) as scratch:
         index_path = Path(scratch) / "index"
         git_env = {**os.environ, "GIT_INDEX_FILE": str(index_path)}
-        _git_output(root, ["read-tree", head_sha], env=git_env, deadline=deadline)
+        # Seed the scratch index from a COPY of the caller's index, then single-tree-merge HEAD into it
+        # (`read-tree -m`): the content is exactly HEAD's tree, as before, but entries unchanged between the
+        # caller's index and HEAD keep their cached stat data. `add -A` then hashes only files that changed,
+        # instead of re-reading every file of the checkout (an empty index loaded from HEAD has no stat data,
+        # so `add -A` used to read the whole tree on every remote run: ~1 GB per sample-tool submit).
+        seeded = False
+        try:
+            real_index = Path(_git_output(
+                root, ["rev-parse", "--path-format=absolute", "--git-path", "index"], deadline=deadline,
+            ).strip())
+            if real_index.is_file():
+                # copy2 keeps the index mtime, so git's racy-entry checks still see same-second edits.
+                shutil.copy2(real_index, index_path)
+                _git_output(root, ["read-tree", "-m", head_sha], env=git_env, deadline=deadline)
+                # assume-unchanged (lowercase tag) and skip-worktree ('S') entries survive read-tree -m and would hide
+                # edits from add -A; any such flag means use the unseeded path (index-only listing, cheap).
+                flags = _git_output(root, ["ls-files", "-v", "-z"], env=git_env, deadline=deadline)
+                hidden = any(
+                    entry and (entry[0].islower() or entry[0] == "S")
+                    for entry in flags.split("\0")
+                )
+                seeded = not hidden
+        except (OSError, RemoteCIError):
+            seeded = False
+        if not seeded:
+            index_path.unlink(missing_ok=True)
+            _git_output(root, ["read-tree", head_sha], env=git_env, deadline=deadline)
         pathspecs = [".", *(
             f":(top,exclude,literal){path}" for path in excluded_nested_repositories
         )]
@@ -14019,7 +15879,7 @@ def _snapshot_worktree(
         unsupported = _unsupported_snapshot_reason(
             root, deadline=setup_deadline,
             policy_cache_dir=policy_cache_dir,
-            snapshot_tree_sha=tree_sha,
+            snapshot_tree_sha=tree_sha, basis_commit=head_sha,
         )
         if unsupported:
             raise RemoteCIError(unsupported)
@@ -14118,7 +15978,7 @@ def _create_snapshot_bundle(
     basis_commit: str | None, *, extra_refs: Sequence[str] = (),
     deadline: float | None = None,
     basis_diagnostic: dict[str, Any] | None = None,
-    expected_snapshot_parent: str | None = None,
+    expected_snapshot_parent: str | None = None, require_basis: bool = False,
 ) -> Path | None:
     """Build a self-contained or basis-incremental bundle for the selected node."""
     _snapshot_timeout(deadline)
@@ -14220,6 +16080,8 @@ def _create_snapshot_bundle(
             _set_bundle_basis_diagnostic(
                 basis_diagnostic, "extra-refs-already-covered",
             )
+    if require_basis and basis is None:
+        raise RemoteCIError("cannot create a thin bundle without a shared mirror prerequisite")
     temporary_bundle = bundle_path.with_name(f".{bundle_path.name}.tmp")
     bundle_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_ref = None
@@ -14481,18 +16343,34 @@ def env_check(
                 Path(temporary), cwd_relative="", caller_env={},
                 policy_cache_dir=config.state_dir,
             )
-            bundle_path = _create_snapshot_bundle(
-                snapshot["root"], snapshot["ref"], snapshot["bundle_path"],
-                snapshot["snapshot_sha"], None,
-            )
-            if bundle_path is None:
-                raise RemoteCIError("could not create candidate source bundle")
+            bundle_path = None
             for name in names:
+                source_id = None
                 try:
                     node = _verified_control_node(runner.nodes[name])
+                    sha = snapshot["snapshot_sha"]
+                    spec = ArmSpec(
+                        arm="env-check", sha=sha, tip_sha=snapshot["head_sha"],
+                        candidate_sha=sha, test_files=(test_file,), selection=(),
+                        request_id=snapshot["ref"].rsplit("/", 1)[-1],
+                        box=name, overlay=False, snapshot_root=root,
+                        head_sha=snapshot["head_sha"], dirty=snapshot["dirty"],
+                        rsync_source=True,
+                    )
+                    source_id, metrics = runner._try_rsync_source(node, spec)
+                    if source_id is not None:
+                        source = {"rsync_source_id": source_id, "request_id": spec.request_id,
+                                  "arm": spec.arm}
+                    elif runner._legacy_source_required(metrics):
+                        if bundle_path is None:
+                            bundle_path = _create_snapshot_bundle(
+                                root, snapshot["ref"], snapshot["bundle_path"], sha, None,
+                            )
+                        source = {"candidate_bundle_path": str(bundle_path)}
+                    else:
+                        raise RemoteCIError(metrics["source_fallback_reason"])
                     response = node.call(
-                        "env-check",
-                        candidate_bundle_path=str(bundle_path),
+                        "env-check", **source,
                         candidate_sha=snapshot["snapshot_sha"],
                         repo=config.repo,
                         environment_recipe=_expanded_environment_recipe(config, node.box),
@@ -14525,6 +16403,9 @@ def env_check(
                     rows.append({"box": name, "ok": True, "error": None})
                 except Exception as exc:
                     rows.append({"box": name, "ok": False, "error": str(exc)})
+                finally:
+                    if source_id is not None:
+                        runner._discard_rsync_source(node, source_id)
     except Exception as exc:
         rows = [{"box": name, "ok": False, "error": str(exc)} for name in names]
     finally:
@@ -14668,9 +16549,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "run-once":
             result = GateDaemon(config).poll_once()
             if result is not None:
-                print(json.dumps(result, sort_keys=True))
+                print(json.dumps(_redact_secrets(result), sort_keys=True))
         elif args.command == "health":
-            print(json.dumps(health_census(config), indent=2, sort_keys=True))
+            print(json.dumps(_redact_secrets(health_census(config)), indent=2, sort_keys=True))
         elif args.command == "env-check":
             rows = env_check(config, collect=args.collect, boxes=args.box)
             for row in rows:
@@ -14678,27 +16559,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"OK {row['box']}")
                 else:
                     detail = " ".join(str(row.get("error") or "unknown failure").split())[-500:]
-                    print(f"FAIL {row['box']} — {detail}")
+                    print(_redact_secrets(f"FAIL {row['box']} — {detail}", row))
             return 0 if all(row["ok"] for row in rows) else 1
         elif args.command == "cordon":
             print(json.dumps(
-                cordon_box(config, args.box, args.reason), indent=2, sort_keys=True,
+                _redact_secrets(cordon_box(config, args.box, args.reason)),
+                indent=2, sort_keys=True,
             ))
         elif args.command == "uncordon":
             print(json.dumps(
-                uncordon_box(config, args.box), indent=2, sort_keys=True,
+                _redact_secrets(uncordon_box(config, args.box)), indent=2, sort_keys=True,
             ))
         elif args.command == "cordon-status":
             reports = cordon_status(config, args.box)
             print(json.dumps(
-                reports[0] if args.box is not None else reports,
+                _redact_secrets(reports[0] if args.box is not None else reports),
                 indent=2, sort_keys=True,
             ))
         elif args.command == "list":
-            print(json.dumps(list_remote_leases(config), indent=2, sort_keys=True))
+            print(json.dumps(_redact_secrets(list_remote_leases(config)), indent=2, sort_keys=True))
         elif args.command == "in-flight":
             report = in_flight_report(config)
-            print(json.dumps(report, indent=2, sort_keys=True) if args.json else report["count"])
+            print(json.dumps(_redact_secrets(report), indent=2, sort_keys=True)
+                  if args.json else report["count"])
         elif args.command == "drain":
             if args.timeout <= 0:
                 raise RemoteCIError("drain timeout must be positive")
@@ -14709,10 +16592,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                             abandon_unreachable=args.abandon_unreachable)
             print(
                 "drain complete; daemon_config_identity="
-                + json.dumps(_daemon_record(config).get("config_identity"), sort_keys=True)
+                + json.dumps(
+                    _redact_secrets(_daemon_record(config).get("config_identity")),
+                    sort_keys=True,
+                )
             )
         elif args.command == "reap":
-            print(json.dumps(RemoteRunner(config).reap(), indent=2, sort_keys=True))
+            print(json.dumps(_redact_secrets(RemoteRunner(config).reap()), indent=2, sort_keys=True))
         elif args.command == "clear":
             if bool(args.pid) != bool(args.start_token):
                 raise RemoteCIError("clear requires both --pid and --start-token, or neither")
@@ -14731,17 +16617,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 {"pid": args.pid, "start_token": args.start_token, "run_dir": args.run_dir}
                 if args.pid and args.start_token else None
             )
-            print(json.dumps(lease_node.call(
+            print(json.dumps(_redact_secrets(lease_node.call(
                 "clear",
                 run_dir=args.run_dir,
                 lease_token=args.lease_token,
                 identity=identity,
                 operator=RemoteRunner._owner(),
-            ), sort_keys=True))
+            ), matches), sort_keys=True))
         elif args.command == "gc":
             runner = RemoteRunner(config)
-            report = _gc_box_report(runner.nodes, apply=bool(args.apply))
-            print(json.dumps(report, indent=2, sort_keys=True))
+            with cleanup_progress.reporting():
+                report = _gc_box_report(runner.nodes, apply=bool(args.apply))
+            print(json.dumps(_redact_secrets(report), indent=2, sort_keys=True))
             return 2 if any("error" in box for box in report) else 0
         elif args.command == "cleanup-legacy-slots":
             runner = RemoteRunner(config)
@@ -14750,10 +16637,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = runner.nodes[args.box].call(
                 "cleanup-legacy-slots", repo=config.repo, apply=bool(args.apply),
             )
-            print(json.dumps({"box": args.box, **result}, indent=2, sort_keys=True))
+            print(json.dumps(_redact_secrets({"box": args.box, **result}), indent=2, sort_keys=True))
         return 0
     except (RemoteCIError, OSError, subprocess.SubprocessError) as exc:
-        print(f"goalflight-remote-ci: {exc}", file=sys.stderr)
+        print(_redact_secrets(f"goalflight-remote-ci: {exc}", vars(args)), file=sys.stderr)
         return 2
 
 

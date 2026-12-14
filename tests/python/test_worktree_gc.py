@@ -57,6 +57,24 @@ import goalflight_wake  # noqa: E402
 SCRIPT = SCRIPTS / "goalflight_worktree_gc.py"
 
 
+@pytest.fixture(autouse=True)
+def _clear_native_seat_census(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform != "darwin":
+        return
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "_seat_cwd_snapshot",
+        lambda *_args, **_kwargs: [],
+    )
+    monkeypatch.setattr(
+        goalflight_seat_dedupe,
+        "_seat_has_open_handles",
+        lambda *_args, **_kwargs: False,
+    )
+
+
 def _git(cwd: Path, *args: str) -> None:
     subprocess.run(
         ["git", "-C", str(cwd), *args],
@@ -212,8 +230,30 @@ def _run(
 ) -> tuple[subprocess.CompletedProcess[str], dict]:
     if seed_terminal and not goalflight_ledger.runs_dir(create=False).exists():
         _write_ledger("test-terminal-ledger-row", "complete", None)
+    if sys.platform == "darwin":
+        bootstrap = """
+import runpy
+import sys
+from pathlib import Path
+
+script = sys.argv[1]
+arguments = sys.argv[2:]
+sys.path.insert(0, str(Path(script).parent))
+import goalflight_worktree_pool
+import goalflight_seat_dedupe
+goalflight_worktree_pool._seat_cwd_snapshot = lambda *_args, **_kwargs: []
+goalflight_seat_dedupe._seat_has_open_handles = lambda *_args, **_kwargs: False
+sys.argv = [script, *arguments]
+runpy.run_path(script, run_name="__main__")
+"""
+        command = [
+            sys.executable, "-c", bootstrap, str(SCRIPT),
+            str(repo_arg), "--json", *extra,
+        ]
+    else:
+        command = [sys.executable, str(SCRIPT), str(repo_arg), "--json", *extra]
     done = subprocess.run(
-        [sys.executable, str(SCRIPT), str(repo_arg), "--json", *extra],
+        command,
         capture_output=True, text=True,
     )
     assert done.returncode == 0, f"exit {done.returncode}: {done.stderr}"
@@ -2034,6 +2074,258 @@ def test_unowned_holds_pathless_nonterminal_until_closed(
     )
     assert retained["verdict"] == "no", retained
     assert "records this path as worker_cwd" in retained["reason"], retained
+
+
+def test_resume_unowned_gate_only_blocks_pathless_rows_naming_the_seat(
+    tmp_path: Path,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_dispatch_state(tmp_path, monkeypatch)
+    seat = _add_pool_seat(repo, "resume-seat-owner")
+    ledger_dir = goalflight_ledger.runs_dir(create=False)
+    _write_ledger(
+        "current-resume",
+        "running",
+        None,
+        project_root=str(repo),
+        parent_dispatch_id="lineage-parent",
+        codex_home_owner_dispatch_id="account-seat-owner",
+    )
+
+    _write_ledger(
+        "foreign-controller-row",
+        "running",
+        None,
+        project_root=str(repo),
+    )
+    assert goalflight_worktree_pool._read_only_worktree_is_unheld(
+        repo,
+        seat,
+        ledger_index=goalflight_worktree_gc.ledger_index_for_dir(ledger_dir),
+        deadline=time.monotonic() + 10,
+        dispatch_id="current-resume",
+        cwd_snapshot=[],
+    )
+
+    _write_ledger(
+        "resume-seat-owner",
+        "running",
+        None,
+        project_root=str(repo),
+    )
+    assert not goalflight_worktree_pool._read_only_worktree_is_unheld(
+        repo,
+        seat,
+        ledger_index=goalflight_worktree_gc.ledger_index_for_dir(ledger_dir),
+        deadline=time.monotonic() + 10,
+        dispatch_id="current-resume",
+        cwd_snapshot=[],
+    )
+    _write_ledger(
+        "resume-seat-owner", "complete", None, project_root=str(repo)
+    )
+
+    _write_ledger(
+        "lineage-parent",
+        "running",
+        None,
+        project_root=str(repo),
+        parent_dispatch_id="lineage-grandparent",
+    )
+    assert not goalflight_worktree_pool._read_only_worktree_is_unheld(
+        repo,
+        seat,
+        ledger_index=goalflight_worktree_gc.ledger_index_for_dir(ledger_dir),
+        deadline=time.monotonic() + 10,
+        dispatch_id="current-resume",
+        cwd_snapshot=[],
+    )
+    _write_ledger(
+        "lineage-parent",
+        "complete",
+        None,
+        project_root=str(repo),
+        parent_dispatch_id="lineage-grandparent",
+    )
+
+    _write_ledger("lineage-grandparent", "running", None, project_root=str(repo))
+    assert not goalflight_worktree_pool._read_only_worktree_is_unheld(
+        repo,
+        seat,
+        ledger_index=goalflight_worktree_gc.ledger_index_for_dir(ledger_dir),
+        deadline=time.monotonic() + 10,
+        dispatch_id="current-resume",
+        cwd_snapshot=[],
+    )
+    _write_ledger(
+        "lineage-grandparent", "complete", None, project_root=str(repo)
+    )
+
+    _write_ledger(
+        "account-seat-conflict",
+        "running",
+        None,
+        project_root=str(repo),
+        codex_home_owner_dispatch_id="account-seat-owner",
+    )
+    assert not goalflight_worktree_pool._read_only_worktree_is_unheld(
+        repo,
+        seat,
+        ledger_index=goalflight_worktree_gc.ledger_index_for_dir(ledger_dir),
+        deadline=time.monotonic() + 10,
+        dispatch_id="current-resume",
+        cwd_snapshot=[],
+    )
+
+
+def test_resume_unowned_gate_does_not_filter_unreadable_row(
+    tmp_path: Path,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_dispatch_state(tmp_path, monkeypatch)
+    seat = _add_pool_seat(repo, "resume-seat-owner")
+    ledger_dir = goalflight_ledger.runs_dir(create=False)
+    _write_ledger(
+        "current-resume",
+        "running",
+        None,
+        project_root=str(repo),
+        parent_dispatch_id="lineage-parent",
+    )
+    _write_ledger(
+        "unrelated-pathless-row",
+        "complete",
+        None,
+        project_root=str(repo),
+    )
+    goalflight_ledger.write_record({"dispatch_id": "unreadable-potential-owner"})
+
+    assert not goalflight_worktree_pool._read_only_worktree_is_unheld(
+        repo,
+        seat,
+        ledger_index=goalflight_worktree_gc.ledger_index_for_dir(ledger_dir),
+        deadline=time.monotonic() + 10,
+        dispatch_id="current-resume",
+        cwd_snapshot=[],
+    )
+
+
+def test_resume_lineage_depth_limit_fails_closed(
+    tmp_path: Path,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_dispatch_state(tmp_path, monkeypatch)
+    seat = _add_pool_seat(repo, "resume-depth-seat")
+    ledger_dir = goalflight_ledger.runs_dir(create=False)
+    _write_ledger(
+        "current-resume",
+        "running",
+        None,
+        project_root=str(repo),
+        parent_dispatch_id="lineage-0",
+    )
+    for index in range(65):
+        _write_ledger(
+            f"lineage-{index}",
+            "complete",
+            None,
+            project_root=str(repo),
+            parent_dispatch_id=(f"lineage-{index + 1}" if index < 64 else None),
+        )
+
+    assert not goalflight_worktree_pool._read_only_worktree_is_unheld(
+        repo,
+        seat,
+        ledger_index=goalflight_worktree_gc.ledger_index_for_dir(ledger_dir),
+        deadline=time.monotonic() + 10,
+        dispatch_id="current-resume",
+        cwd_snapshot=[],
+    )
+
+
+@pytest.mark.parametrize(
+    ("claimant_state", "current_token", "expected_verdict"),
+    [
+        ("dead", None, "yes"),
+        ("live", "claimant-generation", "unknown"),
+        ("reused", "different-generation", "yes"),
+        ("unverifiable", None, "unknown"),
+    ],
+)
+def test_unowned_pathless_prelaunch_claimant_requires_proven_death(
+    tmp_path: Path,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    claimant_state: str,
+    current_token: str | None,
+    expected_verdict: str,
+) -> None:
+    _isolate_dispatch_state(tmp_path, monkeypatch)
+    wt = _add_read_only_checkout(repo, 91)
+    dispatch_id = f"pathless-prelaunch-{claimant_state}"
+    attempt = goalflight_journal.Journal.create(repo).prepare_attempt(dispatch_id)
+    assert attempt.committed and attempt.value is not None
+    claimant_pid = 424242
+    _write_ledger(
+        dispatch_id,
+        "waiting_capacity",
+        None,
+        project_root=str(repo),
+        terminal_state="unknown",
+        attempt_id=attempt.value.attempt_id,
+        launch_token=attempt.value.launch_token,
+        launch_epoch=0,
+        agent="codex",
+        engine="codex",
+        transport="dispatch",
+        hostname="fixture-host",
+        logical_session_id=dispatch_id,
+        stdout_path=str(tmp_path / f"{dispatch_id}.tail"),
+        status_path=str(tmp_path / f"{dispatch_id}.status.json"),
+        claimant_pid=claimant_pid,
+        claimant_identity={"pid": claimant_pid, "start_token": "claimant-generation"},
+    )
+    capacity = goalflight_dispatch.goalflight_capacity
+    probe_result = {
+        "dead": False,
+        "live": True,
+        "reused": True,
+        "unverifiable": None,
+    }[claimant_state]
+    monkeypatch.setattr(capacity, "_probe_pid_liveness", lambda _pid: probe_result)
+    monkeypatch.setattr(
+        capacity,
+        "_process_start_identity",
+        lambda pid: (
+            {"pid": pid, "start_token": current_token}
+            if current_token is not None
+            else None
+        ),
+    )
+
+    ledger_dir = goalflight_ledger.runs_dir(create=False)
+    verdict = goalflight_worktree_pool.read_only_worktree_usage(
+        wt,
+        ledger_dir=ledger_dir,
+        project_root=repo,
+        ledger_index=goalflight_worktree_gc.ledger_index_for_dir(ledger_dir),
+        process_cwd_census=lambda: [],
+        check_open_files=False,
+    )
+
+    assert verdict["verdict"] == expected_verdict, verdict
+    if expected_verdict == "yes":
+        assert "skipped proven-dead prelaunch rows" in verdict["reason"], verdict
+        assert dispatch_id in verdict["reason"]
+    else:
+        assert dispatch_id in verdict["reason"]
+        if claimant_state == "live":
+            assert "claimant identity is live" in verdict["reason"]
+        else:
+            assert "claimant identity is unverifiable" in verdict["reason"]
 
 
 def test_pathless_dispatch_does_not_block_registered_seat_with_held_lock(
@@ -8875,10 +9167,14 @@ def test_retire_apply_restores_quarantine_when_open_writer_is_detected(
         kwargs["phase_boundary"] = inject
         return real_gate(*args, **kwargs)
 
+    def open_file_census(_path: Path) -> bool:
+        return writer_fd is not None
+
     monkeypatch.setattr(goalflight_worktree_gc, "_final_removal_gate", open_writer_after_phase_a)
     try:
         result = _retire_main(
             repo, "dead-controller", monkeypatch, tmp_path, _clear_cwd_census,
+            open_file_census,
         )
     finally:
         if writer_fd is not None:
@@ -10377,24 +10673,24 @@ def test_drop_stale_canonical_root_ignores_journal_proven_never_launched_row(
     )
 
 
-def test_drop_stale_canonical_root_ignores_sixteen_real_shaped_pm2_rows(
+def test_drop_stale_canonical_root_ignores_sixteen_real_shaped_ex2_rows(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dispatch_dir = tmp_path / "dispatch"
     dispatch_dir.mkdir()
     monkeypatch.setenv("GOALFLIGHT_DISPATCH_DIR", str(dispatch_dir))
-    lock_path = _prepare_stale_canonical_lock(repo, "canonical-pm2-prelaunch-rows")
+    lock_path = _prepare_stale_canonical_lock(repo, "canonical-ex2-prelaunch-rows")
     fixture_dir = Path(__file__).resolve().parents[1] / "fixtures" / "never_launched"
     ledger_template = json.loads(
-        (fixture_dir / "example_failed_worktree_ledger.json").read_text(encoding="utf-8")
+        (fixture_dir / "pm2_failed_worktree_ledger.json").read_text(encoding="utf-8")
     )
     status_template = json.loads(
-        (fixture_dir / "example_failed_worktree_status.json").read_text(encoding="utf-8")
+        (fixture_dir / "pm2_failed_worktree_status.json").read_text(encoding="utf-8")
     )
     journal = goalflight_journal.Journal(repo)
     records = []
     for index in range(16):
-        dispatch_id = f"pm2-prelaunch-{index}"
+        dispatch_id = f"ex2-prelaunch-{index}"
         prepared = journal.prepare_attempt(dispatch_id)
         assert prepared.committed and prepared.value is not None
         terminal = journal.commit_terminal(

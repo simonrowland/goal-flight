@@ -402,11 +402,15 @@ TRACE_LSOF_TIMEOUT_SECS = 1.0
 TRACE_LONG_RUNNING_SECS = 12 * 60 * 60.0
 TRACE_REVIEW_SECS = 48 * 60 * 60.0
 WORKER_RSS_SAMPLE_TIMEOUT_SECS = 1.0
-WORKER_RSS_KILL_GRACE_SECS = 0.25
+WORKER_RSS_KILL_GRACE_SECS = 5.0
 WORKER_RSS_SAMPLE_INTERVAL_S = 20.0
 WORKER_RSS_RETRY_ATTEMPTS = 3
 WORKER_RSS_RETRY_BACKOFF_S = 0.05
 WORKER_RSS_COMMAND_MAX_CHARS = 512
+RUSAGE_INFO_V4 = 4
+RUSAGE_INFO_V4_PHYS_FOOTPRINT_OFFSET = 72
+RUSAGE_INFO_V4_SIZE = 512
+_LIBPROC = None
 
 
 def classify_worker_wedge(
@@ -1746,8 +1750,10 @@ def _parse_descendant_ps_rows(ps_output: str) -> list[tuple[int, int, str | None
     return rows
 
 
-def _native_process_rows() -> list[tuple[int, int, str | None]] | None:
-    """Read PID/PPID/state rows in-process on supported POSIX hosts."""
+def _native_process_rows(
+    *, require_complete: bool = False,
+) -> list[tuple[int, int, str | None, int]] | None:
+    """Read PID/PPID/state/process-group rows on supported POSIX hosts."""
     if (
         goalflight_compat.allowed_env_override(
             "GOALFLIGHT_TEST_DISABLE_NATIVE_PROCESS_PROBES", "", test_mode=True
@@ -1760,7 +1766,7 @@ def _native_process_rows() -> list[tuple[int, int, str | None]] | None:
             entries = os.scandir("/proc")
         except OSError:
             return None
-        rows: list[tuple[int, int, str | None]] = []
+        rows: list[tuple[int, int, str | None, int]] = []
         try:
             for entry in entries:
                 if not entry.name.isdigit():
@@ -1768,39 +1774,124 @@ def _native_process_rows() -> list[tuple[int, int, str | None]] | None:
                 try:
                     stat = Path(entry.path, "stat").read_text(encoding="utf-8")
                     fields = stat[stat.rfind(")") + 2 :].split()
-                    rows.append((int(entry.name), int(fields[1]), fields[0]))
+                    pgrp = int(fields[2]) if len(fields) > 2 else -1
+                    rows.append((int(entry.name), int(fields[1]), fields[0], pgrp))
+                except FileNotFoundError:
+                    continue
                 except (IndexError, OSError, ValueError):
+                    if require_complete:
+                        # Keep enough identity to ask ps whether this failed
+                        # row belongs to the worker tree. An unrelated hidden
+                        # pid must not invalidate the worker's memory sample.
+                        rows.append((int(entry.name), -1, "unreadable", -1))
                     continue
         finally:
             entries.close()
         return rows
     if sys.platform == "darwin":
-        snapshot = goalflight_compat.darwin_process_snapshot()
+        snapshot = goalflight_compat.darwin_process_snapshot(
+            require_complete=require_complete
+        )
         if snapshot is None:
             return None
         return [
-            (row["pid"], row["ppid"], "Z" if row["status"] == 5 else "R")
+            (
+                row["pid"],
+                row["ppid"],
+                "Z" if row["status"] == 5 else "R",
+                row["pgid"],
+            )
             for row in snapshot
         ]
     return None
 
 
+def process_phys_footprint_bytes(pid: int) -> int:
+    """Read Darwin ``ri_phys_footprint`` using ``proc_pid_rusage``."""
+    global _LIBPROC
+    if sys.platform != "darwin":
+        raise OSError("proc_pid_rusage is available only on macOS")
+    if _LIBPROC is None:
+        _LIBPROC = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    proc_pid_rusage = _LIBPROC.proc_pid_rusage
+    proc_pid_rusage.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
+    proc_pid_rusage.restype = ctypes.c_int
+    buffer = ctypes.create_string_buffer(RUSAGE_INFO_V4_SIZE)
+    ctypes.set_errno(0)
+    result = proc_pid_rusage(pid, RUSAGE_INFO_V4, ctypes.byref(buffer))
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error) if error else "proc_pid_rusage failed")
+    return int(
+        ctypes.c_uint64.from_buffer(
+            buffer, RUSAGE_INFO_V4_PHYS_FOOTPRINT_OFFSET
+        ).value
+    )
+
+
 def sample_process_group_rss(
-    pgid: int | None,
+    worker_pid: int | None,
     *,
+    worker_pgid: int | None = None,
     ps_runner=None,
 ) -> tuple[list[dict[str, object]] | None, str | None]:
-    """Sample every process in a worker group; None means ps was unavailable."""
+    """Sample tree descendants and worker-group members with bound identities."""
     try:
-        parsed_pgid = int(pgid) if pgid is not None else 0
+        parsed_worker_pid = int(worker_pid) if worker_pid is not None else 0
     except (TypeError, ValueError):
-        parsed_pgid = 0
-    if parsed_pgid <= 0:
-        return None, "invalid process group"
+        parsed_worker_pid = 0
+    if parsed_worker_pid <= 0:
+        return None, "invalid worker pid"
+    try:
+        parsed_worker_pgid = (
+            int(worker_pgid)
+            if worker_pgid is not None
+            else process_group_id(parsed_worker_pid) or 0
+        )
+    except (TypeError, ValueError):
+        parsed_worker_pgid = 0
+    if parsed_worker_pgid <= 0:
+        return None, "invalid worker process group"
+    pids = _worker_process_tree(
+        parsed_worker_pid,
+        worker_pgid=parsed_worker_pgid,
+        require_complete=True,
+    )
+    if pids is None or parsed_worker_pid not in pids:
+        return None, "worker process tree unavailable"
+    identities: dict[int, dict] = {}
+    sample_errors: list[str] = []
+    for pid in pids:
+        try:
+            identity = goalflight_compat.process_start_identity(pid)
+        except Exception as exc:
+            if pid != parsed_worker_pid and _rss_target_dead(pid):
+                continue
+            message = f"pid {pid}: {type(exc).__name__}: {exc}"
+            if pid == parsed_worker_pid:
+                return None, message
+            sample_errors.append(message)
+            continue
+        if not isinstance(identity, dict) or not identity.get("start_token"):
+            if pid != parsed_worker_pid and _rss_target_dead(pid):
+                continue
+            message = f"pid {pid}: process identity unavailable"
+            if pid == parsed_worker_pid:
+                return None, message
+            sample_errors.append(message)
+            continue
+        identities[pid] = dict(identity)
+    if parsed_worker_pid not in identities:
+        return None, "worker process identity unavailable"
+    if not identities:
+        return None, "worker process tree is empty"
     runner = ps_runner or subprocess.run
     try:
         result = runner(
-            ["ps", "-o", "pid=,rss=,command=", "-g", str(parsed_pgid)],
+            [
+                "ps", "-o", "pid=,rss=,command=", "-p",
+                ",".join(str(pid) for pid in identities),
+            ],
             stdout=subprocess.PIPE,
             text=True,
             stderr=subprocess.DEVNULL,
@@ -1811,7 +1902,7 @@ def sample_process_group_rss(
         return None, f"{type(exc).__name__}: {exc}"
     if getattr(result, "returncode", 1) != 0:
         return None, f"ps exited {getattr(result, 'returncode', 'unknown')}"
-    rows: list[dict[str, object]] = []
+    ps_rows: dict[int, tuple[int, str]] = {}
     for raw_line in str(getattr(result, "stdout", "") or "").splitlines():
         fields = raw_line.strip().split(maxsplit=2)
         if len(fields) < 2:
@@ -1821,19 +1912,59 @@ def sample_process_group_rss(
             rss_kb = int(fields[1])
         except (TypeError, ValueError):
             continue
-        if pid <= 0 or rss_kb < 0:
+        if pid <= 0 or rss_kb < 0 or pid not in identities:
             continue
         command = (fields[2] if len(fields) >= 3 else f"pid {pid}").strip()
+        ps_rows[pid] = (rss_kb, command[:WORKER_RSS_COMMAND_MAX_CHARS])
+    rows: list[dict[str, object]] = []
+    for pid, identity in identities.items():
+        sampled = ps_rows.get(pid)
+        if sampled is None:
+            if pid != parsed_worker_pid and _rss_target_dead(pid):
+                continue
+            message = f"pid {pid}: ps omitted a live worker-tree process"
+            if pid == parsed_worker_pid:
+                return None, message
+            sample_errors.append(message)
+            continue
+        ps_rss_kb, command = sampled
+        try:
+            if sys.platform == "darwin":
+                footprint_bytes = process_phys_footprint_bytes(pid)
+                rss_kb = (footprint_bytes + 1023) // 1024
+            else:
+                footprint_bytes = None
+                rss_kb = ps_rss_kb
+            current_identity = goalflight_compat.process_start_identity(pid)
+        except Exception as exc:
+            if pid != parsed_worker_pid and _rss_target_dead(pid):
+                continue
+            message = f"pid {pid}: {type(exc).__name__}: {exc}"
+            if pid == parsed_worker_pid:
+                return None, message
+            sample_errors.append(message)
+            continue
+        if (
+            not isinstance(current_identity, dict)
+            or current_identity.get("start_token") != identity.get("start_token")
+        ):
+            if pid != parsed_worker_pid and _rss_target_dead(pid):
+                continue
+            message = f"pid {pid}: process identity changed during memory sample"
+            if pid == parsed_worker_pid:
+                return None, message
+            sample_errors.append(message)
+            continue
         row: dict[str, object] = {
             "pid": pid,
-            "rss_kb": rss_kb,
-            "command": command[:WORKER_RSS_COMMAND_MAX_CHARS],
+            "rss_kb": int(rss_kb),
+            "command": command,
+            "identity": identity,
         }
-        identity = goalflight_compat.process_start_identity(pid)
-        if isinstance(identity, dict) and identity.get("start_token"):
-            row["identity"] = identity
+        if footprint_bytes is not None:
+            row["phys_footprint_bytes"] = int(footprint_bytes)
         rows.append(row)
-    return rows, None
+    return rows, "; ".join(sample_errors) or None
 
 
 def _fine_process_identity(
@@ -1866,11 +1997,11 @@ def _verify_rss_signal_scope(
     offender_pid: int,
     *,
     worker_pid: int,
-    worker_pgid: int,
+    worker_pgid: int | None,
     expected_worker_identity: dict | None,
     expected_offender_identity: dict | None,
 ) -> tuple[bool, str, dict | None, dict | None, int | None]:
-    """Revalidate both process generations and the worker's current PGID."""
+    """Revalidate identities and current worker-tree or process-group scope."""
     worker_ok, worker_reason, worker_identity = _fine_process_identity(
         worker_pid, expected_worker_identity
     )
@@ -1881,22 +2012,41 @@ def _verify_rss_signal_scope(
     )
     if not offender_ok:
         return False, f"offender_{offender_reason}", worker_identity, offender_identity, None
-    try:
-        current_worker_pgid = int(os.getpgid(worker_pid))
-        current_offender_pgid = int(os.getpgid(offender_pid))
-    except (OSError, TypeError, ValueError) as exc:
-        return False, f"process_group_probe_failed:{type(exc).__name__}", worker_identity, offender_identity, None
-    if current_worker_pgid <= 1:
-        return False, "invalid_current_worker_pgid", worker_identity, offender_identity, current_worker_pgid
-    if int(worker_pgid) != current_worker_pgid:
-        return False, "worker_process_group_changed", worker_identity, offender_identity, current_worker_pgid
-    if current_offender_pgid != current_worker_pgid:
-        return False, "offender_not_in_current_worker_group", worker_identity, offender_identity, current_worker_pgid
-    return True, "verified", worker_identity, offender_identity, current_worker_pgid
+    current_tree = _worker_process_tree(
+        worker_pid,
+        worker_pgid=worker_pgid,
+        require_complete=True,
+    )
+    if current_tree is None:
+        return False, "worker_tree_probe_failed", worker_identity, offender_identity, None
+    if offender_pid not in current_tree:
+        reason = (
+            "offender_not_current_descendant"
+            if worker_pgid is None
+            else "offender_not_current_descendant_or_group_member"
+        )
+        return False, reason, worker_identity, offender_identity, None
+    # Bind the ancestry snapshot to the same worker and offender generations.
+    worker_ok, worker_reason, worker_identity = _fine_process_identity(
+        worker_pid, expected_worker_identity
+    )
+    if not worker_ok:
+        return False, f"worker_{worker_reason}", worker_identity, None, None
+    offender_ok, offender_reason, offender_identity = _fine_process_identity(
+        offender_pid, expected_offender_identity
+    )
+    if not offender_ok:
+        return False, f"offender_{offender_reason}", worker_identity, offender_identity, None
+    return True, "verified", worker_identity, offender_identity, None
 
 
 def _rss_target_dead(pid: int) -> bool:
     """Confirm that the exact target generation has exited."""
+    try:
+        if goalflight_compat.pid_is_zombie(pid) is True:
+            return True
+    except Exception:
+        pass
     try:
         current = goalflight_compat.process_start_identity(pid)
     except Exception:
@@ -1913,11 +2063,11 @@ def terminate_rss_offender(
     offender_pid: int,
     *,
     worker_pid: int,
-    worker_pgid: int,
+    worker_pgid: int | None = None,
     expected_identity: dict | None,
     offender_identity: dict | None = None,
 ) -> dict[str, object]:
-    """Terminate one verified descendant, never a reused PID or the engine."""
+    """Terminate one verified worker process, never a reused PID or the engine."""
     scope = "engine" if offender_pid == worker_pid else "descendant"
     if scope == "engine":
         return {
@@ -1940,7 +2090,7 @@ def terminate_rss_offender(
         (signal.SIGKILL, "SIGKILL", WORKER_RSS_RETRY_BACKOFF_S),
     ):
         for attempt in range(WORKER_RSS_RETRY_ATTEMPTS):
-            verified, reason, _worker_current, _offender_current, _current_pgid = (
+            verified, reason, _worker_current, _offender_current, _ = (
                 _verify_rss_signal_scope(
                     offender_pid,
                     worker_pid=worker_pid,
@@ -1958,7 +2108,7 @@ def terminate_rss_offender(
                 break
             signal_failed = False
             try:
-                # The identity/PGID recheck and os.kill cannot be atomic. The
+                # The identity/ancestry recheck and os.kill cannot be atomic. The
                 # remaining TOCTOU window is microseconds; PID reuse inside
                 # it is not a practical risk on macOS, but the recheck still
                 # keeps this path fail-closed before every signal.
@@ -2029,38 +2179,68 @@ def _memory_sample_delay_s() -> float:
 def post_worker_memory_event(
     dispatch_id: str,
     event: dict[str, object],
-    *,
-    post_func=None,
 ) -> None:
-    """Tell the worker and controller about one RSS breach; fail open."""
-    previous_role: str | None = None
-    set_watcher_role = post_func is None
+    """Send one idempotent memory-cap notice to the dispatch controller."""
     try:
-        if post_func is None:
-            import goalflight_messages as gm
+        import goalflight_messages as gm
 
-            post_func = gm.post_controller_steer
-            previous_role = os.environ.get("GOALFLIGHT_PROCESS_ROLE")
-            os.environ["GOALFLIGHT_PROCESS_ROLE"] = "watcher"
-        detail = (
-            f"command={event.get('command')!r} "
-            f"peak_rss_mb={event.get('peak_rss_mb')} "
-            f"ceiling_mb={event.get('ceiling_mb')}"
+        record = _load_dispatch_record(dispatch_id)
+        if not isinstance(record, dict) or record.get("dispatch_id") != dispatch_id:
+            return
+        controller_label = str(record.get("controller_label") or "").strip()
+        project_root = record.get("project_root")
+        if not controller_label or not project_root:
+            return
+        pid = int(event.get("pid", 0))
+        identity = event.get("identity")
+        start_token = (
+            str(identity.get("start_token"))
+            if isinstance(identity, dict) and identity.get("start_token")
+            else "unknown"
         )
-        try:
-            post_func(
-                dispatch_id,
-                f"worker RSS ceiling exceeded: {detail}; verdict={event.get('verdict')}",
+        verdict = str(event.get("verdict") or "unknown")
+        event_id = str(uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"goalflight:worker-rss-ceiling:{dispatch_id}:{pid}:{start_token}:{verdict}",
+        ))
+        messages_dir = gm.default_messages_dir()
+        if any(
+            envelope.get("id") == event_id
+            for envelope in gm.read_envelopes_tolerant(
+                gm.inbox_path(messages_dir, dispatch_id), carrier_errors=[],
             )
-        finally:
-            if set_watcher_role:
-                if previous_role is None:
-                    os.environ.pop("GOALFLIGHT_PROCESS_ROLE", None)
-                else:
-                    os.environ["GOALFLIGHT_PROCESS_ROLE"] = previous_role
+        ):
+            return
+        if event.get("phys_footprint_bytes") is not None:
+            metric = (
+                f"phys_footprint_bytes={event['phys_footprint_bytes']} "
+                f"group_phys_footprint_bytes={event.get('group_phys_footprint_bytes')}"
+            )
+            group_metric = ""
+        else:
+            metric = f"rss_mb={event.get('rss_mb')}"
+            group_metric = f"group_rss_mb={event.get('group_rss_mb')} "
+        detail = (
+            f"pid={pid} command={event.get('command')!r} {metric} "
+            f"{group_metric}"
+            f"ceiling_mb={event.get('ceiling_mb')} "
+            f"limit={event.get('limit')} verdict={event.get('verdict')}"
+        )
+        gm.post_message(
+            dispatch_id=dispatch_id,
+            msg_type="controller-notice",
+            payload={"text": f"worker memory ceiling exceeded: {detail}"},
+            messages_dir=messages_dir,
+            source={"node": "local", "adapter": "watcher", "transport": "worker-memory"},
+            addressee=gm.controller_addressee(
+                controller_label, project_root=project_root,
+            ),
+            priority="urgent",
+            event_id=event_id,
+        )
     except Exception:
-        # Status and watcher output remain authoritative if the optional mail
-        # sideband is unavailable; a monitoring failure must not kill the watcher.
+        # Status and watcher output remain authoritative if controller mail is
+        # unavailable; a notice failure must not kill the watcher.
         return
 
 
@@ -2337,29 +2517,87 @@ def _walk_process_tree(pid: int, children: dict[int, list[int]]) -> tuple[int, .
     return tuple(found)
 
 
-def _worker_process_tree(pid: int, *, ps_runner=None) -> tuple[int, ...]:
+def _worker_process_tree(
+    pid: int,
+    *,
+    worker_pgid: int | None = None,
+    ps_runner=None,
+    require_complete: bool = False,
+) -> tuple[int, ...] | None:
+    def include_worker_group(
+        tree: tuple[int, ...], process_groups: list[tuple[int, int]],
+    ) -> tuple[int, ...]:
+        # Only managed workers launched in a new session own their process
+        # group. A shared group may contain unrelated peer processes, so it
+        # contributes no members beyond the verified PPID walk.
+        if worker_pgid != pid or not any(
+            row_pid == pid and row_pgid == worker_pgid
+            for row_pid, row_pgid in process_groups
+        ):
+            return tree
+        return tuple(dict.fromkeys((
+            *tree,
+            *(row_pid for row_pid, row_pgid in process_groups if row_pgid == worker_pgid),
+        )))
+
     if ps_runner is None:
-        rows = _native_process_rows()
+        rows = _native_process_rows(require_complete=require_complete)
         if rows is not None:
-            return _walk_process_tree(
+            if require_complete and any(state == "unreadable" for _, _, state, _ in rows):
+                # A broad /proc census may hit hidepid on unrelated users. Use
+                # the existing ps tree walker to retain only verified worker
+                # ancestry, including any unreadable descendants.
+                return _worker_process_tree(
+                    pid,
+                    worker_pgid=worker_pgid,
+                    ps_runner=subprocess.run,
+                    require_complete=True,
+                )
+            tree = _walk_process_tree(
                 pid,
                 _parse_ppid_children("\n".join(
-                    f"{child_pid} {ppid}" for child_pid, ppid, _state in rows
+                    f"{child_pid} {ppid}" for child_pid, ppid, _state, _pgid in rows
                 )),
             )
+            if require_complete and pid not in tree:
+                return None
+            return include_worker_group(
+                tree, [(row_pid, row_pgid) for row_pid, _ppid, _state, row_pgid in rows]
+            )
+        if require_complete:
+            return None
         return (pid,)
     runner = ps_runner or subprocess.run
     try:
+        process_format = "pid=,ppid=,pgid=" if worker_pgid is not None else "pid=,ppid="
         proc = runner(
-            ["ps", "-axo", "pid=,ppid="],
+            ["ps", "-axo", process_format],
             capture_output=True,
             text=True,
             timeout=TRACE_LSOF_TIMEOUT_SECS,
             check=False,
         )
+        if require_complete and getattr(proc, "returncode", 1) != 0:
+            return None
         children = _parse_ppid_children(proc.stdout or "")
-        return _walk_process_tree(pid, children)
+        tree = _walk_process_tree(pid, children)
+        if require_complete and pid not in tree:
+            return None
+        if worker_pgid is None:
+            return tree
+        process_groups: list[tuple[int, int]] = []
+        for line in (proc.stdout or "").splitlines():
+            fields = line.split()
+            if len(fields) < 3:
+                continue
+            try:
+                process_groups.append((int(fields[0]), int(fields[2])))
+            except ValueError:
+                continue
+        return include_worker_group(tree, process_groups)
     except (OSError, subprocess.TimeoutExpired, TypeError, ValueError):
+        if require_complete:
+            return None
         return (pid,)
 
 
@@ -2493,10 +2731,10 @@ def live_descendant_count(pid: int, *, ps_runner=None) -> int | None:
     if ps_runner is None:
         rows = _native_process_rows()
         if rows is not None:
-            if pid not in {child_pid for child_pid, _ppid, _state in rows}:
+            if pid not in {child_pid for child_pid, _ppid, _state, _pgid in rows}:
                 return None
             children: dict[int, list[int]] = {}
-            for child_pid, ppid, state in rows:
+            for child_pid, ppid, state, _pgid in rows:
                 if _is_zombie_or_defunct_state(state):
                     continue
                 children.setdefault(ppid, []).append(child_pid)
@@ -3190,6 +3428,7 @@ def consume_worker_question_outbox(
     worker_pid: int,
     worker_start_token: str | None,
     worker_pgid: int | None,
+    worker_tail_path: Path | None = None,
     active_attempt_id: str | None = None,
     markers: list[dict] | None = None,
     consumed_reply_receipts: set[tuple[str, int]] | None = None,
@@ -3344,6 +3583,14 @@ def consume_worker_question_outbox(
                                     after_seq=int((prior or {}).get("seq") or 0),
                                 )
                                 is None
+                                and not goalflight_steer_mailbox._worker_wait_superseded(
+                                    mailbox,
+                                    dispatch_id=dispatch_id,
+                                    wait_id=prior_wait_id,
+                                    after_seq=int((prior or {}).get("seq") or 0),
+                                    acked_seqs=set(),
+                                    worker_tail_path=worker_tail_path,
+                                )
                             ):
                                 import goalflight_messages
 
@@ -7314,6 +7561,29 @@ def _main_impl() -> int:
         if isinstance(prior_status, dict)
         else None
     )
+    prior_memory_unresolved_event = (
+        prior_status.get("worker_rss_unresolved_event")
+        if isinstance(prior_status, dict)
+        else None
+    )
+    has_prior_memory_event = isinstance(prior_memory_event, dict) or isinstance(
+        prior_memory_unresolved_event, dict
+    )
+    try:
+        prior_memory_event_count = (
+            prior_status.get("worker_rss_event_count")
+            if isinstance(prior_status, dict)
+            else None
+        )
+        if isinstance(prior_memory_event_count, bool):
+            raise ValueError("boolean event count")
+        worker_rss_event_count = (
+            max(0, int(prior_memory_event_count))
+            if prior_memory_event_count is not None
+            else int(has_prior_memory_event)
+        )
+    except (TypeError, ValueError, OverflowError):
+        worker_rss_event_count = int(has_prior_memory_event)
     worker_rss_event = None
     worker_rss_unresolved_event = None
     if isinstance(prior_memory_event, dict):
@@ -7321,13 +7591,22 @@ def _main_impl() -> int:
             worker_rss_event = dict(prior_memory_event)
         else:
             worker_rss_unresolved_event = dict(prior_memory_event)
-    prior_memory_unresolved_event = (
-        prior_status.get("worker_rss_unresolved_event")
+    if isinstance(prior_memory_unresolved_event, dict):
+        worker_rss_unresolved_event = dict(prior_memory_unresolved_event)
+    prior_last_offender = (
+        prior_status.get("worker_rss_last_offender")
         if isinstance(prior_status, dict)
         else None
     )
-    if isinstance(prior_memory_unresolved_event, dict):
-        worker_rss_unresolved_event = dict(prior_memory_unresolved_event)
+    worker_rss_last_offender = None
+    for prior_event in (
+        prior_last_offender,
+        prior_memory_unresolved_event,
+        prior_memory_event,
+    ):
+        if isinstance(prior_event, dict):
+            worker_rss_last_offender = dict(prior_event)
+            break
     try:
         worker_rss_peak_kb = max(
             0,
@@ -7342,6 +7621,8 @@ def _main_impl() -> int:
     # Count consecutive breaches per process generation. A single counter for
     # the largest row lets two alternating offenders reset each other forever.
     rss_offender_samples: dict[tuple[int, str], int] = {}
+    rss_termination_failures: dict[tuple[int, str], int] = {}
+    rss_offender_cooldowns: dict[tuple[int, str], int] = {}
     next_memory_sample_at = active_monotonic()
     scratch_soft_budget_bytes, scratch_hard_budget_bytes = _scratch_budget_limits()
     scratch_next_steer_bytes = scratch_soft_budget_bytes
@@ -8178,6 +8459,7 @@ def _main_impl() -> int:
             worker_pid=args.pid,
             worker_start_token=(expected_identity or {}).get("start_token"),
             worker_pgid=tracked_worker_pgid,
+            worker_tail_path=tail,
             active_attempt_id=(
                 str(dispatch_record["attempt_id"])
                 if dispatch_record and dispatch_record.get("attempt_id")
@@ -8390,119 +8672,176 @@ def _main_impl() -> int:
             prev_cputime_at_mono = None
             prev_cputime_at_epoch = None
         if worker_is_alive and worker_rss_ceiling_mb and now_mono >= next_memory_sample_at:
-            # One bounded `ps` launch per live watcher at the fixed memory
-            # sample interval, instead of one launch per poll.
+            # One process-table sample per memory interval; the sampler
+            # unions worker descendants and process-group members, then binds
+            # each reading to its start identity before signalling.
             next_memory_sample_at = now_mono + _memory_sample_delay_s()
             try:
-                if worker_rss_event is None:
-                    rss_rows, rss_error = sample_process_group_rss(pgid)
-                    worker_rss_probe_error = rss_error
-                    if rss_error != last_worker_rss_probe_error:
-                        if rss_error:
-                            print(
-                                "WATCHER-RSS-PROBE "
-                                + json.dumps(
-                                    {
-                                        "dispatch_id": args.dispatch_id,
-                                        "error": rss_error,
-                                    },
-                                    sort_keys=True,
+                rss_rows, rss_error = sample_process_group_rss(
+                    args.pid,
+                    worker_pgid=pgid,
+                )
+                worker_rss_probe_error = rss_error
+                if rss_error != last_worker_rss_probe_error:
+                    if rss_error:
+                        print(
+                            "WATCHER-RSS-PROBE "
+                            + json.dumps(
+                                {
+                                    "dispatch_id": args.dispatch_id,
+                                    "error": rss_error,
+                                },
+                                sort_keys=True,
+                            ),
+                            flush=True,
+                        )
+                    last_worker_rss_probe_error = rss_error
+                if rss_rows is not None:
+                    for rss_row in rss_rows:
+                        try:
+                            row_rss_kb = int(rss_row["rss_kb"])
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        worker_rss_peak_kb = max(worker_rss_peak_kb, row_rss_kb)
+                    descendants = [
+                        row
+                        for row in rss_rows
+                        if int(row.get("pid", 0)) != args.pid
+                    ]
+                    ceiling_kb = worker_rss_ceiling_mb * 1024
+                    group_rss_kb = sum(
+                        max(0, int(row.get("rss_kb", 0))) for row in rss_rows
+                    )
+                    process_offenders = [
+                        row for row in descendants
+                        if int(row.get("rss_kb", 0)) > ceiling_kb
+                    ]
+                    over_limit_rows: dict[tuple[int, str], dict[str, object]] = {}
+                    for row in process_offenders:
+                        offender_pid = int(row["pid"])
+                        offender_identity = row.get("identity")
+                        start_token = (
+                            offender_identity.get("start_token")
+                            if isinstance(offender_identity, dict)
+                            else None
+                        )
+                        if not start_token:
+                            continue
+                        current_key = (offender_pid, str(start_token))
+                        previous = over_limit_rows.get(current_key)
+                        if (
+                            previous is None
+                            or int(row["rss_kb"]) > int(previous["rss_kb"])
+                        ):
+                            over_limit_rows[current_key] = row
+                    for current_key in list(rss_offender_samples):
+                        if current_key not in over_limit_rows:
+                            del rss_offender_samples[current_key]
+                    for current_key in list(rss_termination_failures):
+                        if current_key not in over_limit_rows:
+                            del rss_termination_failures[current_key]
+                    for current_key in list(rss_offender_cooldowns):
+                        if current_key not in over_limit_rows:
+                            del rss_offender_cooldowns[current_key]
+                    for current_key in over_limit_rows:
+                        rss_offender_samples[current_key] = (
+                            rss_offender_samples.get(current_key, 0) + 1
+                        )
+                    cooling_down = set(rss_offender_cooldowns)
+                    for current_key, remaining in list(rss_offender_cooldowns.items()):
+                        if remaining <= 1:
+                            del rss_offender_cooldowns[current_key]
+                        else:
+                            rss_offender_cooldowns[current_key] = remaining - 1
+                    eligible_offenders = [
+                        row
+                        for current_key, row in over_limit_rows.items()
+                        if rss_offender_samples[current_key] >= 2
+                        and current_key not in cooling_down
+                    ]
+                    # Require each process generation to breach on two
+                    # consecutive fixed-interval samples before a signal
+                    # is authorized. A one-sample spike resets when that
+                    # generation is absent or below the ceiling.
+                    if eligible_offenders:
+                        offender = max(
+                            eligible_offenders,
+                            key=lambda row: int(row.get("rss_kb", 0)),
+                        )
+                        offender_pid = int(offender["pid"])
+                        offender_identity = offender.get("identity")
+                        if (
+                            isinstance(offender_identity, dict)
+                            and offender_identity.get("start_token")
+                        ):
+                            offender_key = (
+                                offender_pid,
+                                str(offender_identity["start_token"]),
+                            )
+                            termination = terminate_rss_offender(
+                                offender_pid,
+                                worker_pid=args.pid,
+                                worker_pgid=pgid,
+                                expected_identity=expected_identity,
+                                offender_identity=offender_identity,
+                            )
+                            peak_rss_mb = round(worker_rss_peak_kb / 1024.0, 1)
+                            offender_rss_kb = int(offender["rss_kb"])
+                            memory_event = {
+                                "event": "worker_rss_ceiling",
+                                "dispatch_id": args.dispatch_id,
+                                "pid": offender_pid,
+                                "command": str(offender.get("command") or f"pid {offender_pid}"),
+                                "identity": dict(offender_identity),
+                                "rss_mb": round(offender_rss_kb / 1024.0, 1),
+                                "peak_rss_mb": peak_rss_mb,
+                                "group_rss_mb": round(group_rss_kb / 1024.0, 1),
+                                "ceiling_mb": worker_rss_ceiling_mb,
+                                "limit": "per-process",
+                                "memory_metric": (
+                                    "phys_footprint"
+                                    if offender.get("phys_footprint_bytes") is not None
+                                    else "rss"
                                 ),
+                                **termination,
+                            }
+                            if offender.get("phys_footprint_bytes") is not None:
+                                memory_event["phys_footprint_bytes"] = int(
+                                    offender["phys_footprint_bytes"]
+                                )
+                                memory_event["group_phys_footprint_bytes"] = sum(
+                                    int(row.get("phys_footprint_bytes", 0))
+                                    for row in rss_rows
+                                )
+                            worker_rss_event_count += 1
+                            memory_event["event_count"] = worker_rss_event_count
+                            worker_rss_last_offender = dict(memory_event)
+                            print(
+                                "WATCHER-MEMORY-CAP "
+                                + json.dumps(memory_event, sort_keys=True),
                                 flush=True,
                             )
-                        last_worker_rss_probe_error = rss_error
-                    if rss_rows is not None:
-                        for rss_row in rss_rows:
-                            try:
-                                row_rss_kb = int(rss_row["rss_kb"])
-                            except (KeyError, TypeError, ValueError):
-                                continue
-                            worker_rss_peak_kb = max(worker_rss_peak_kb, row_rss_kb)
-                        offenders = [
-                            row
-                            for row in rss_rows
-                            if int(row.get("rss_kb", 0)) > worker_rss_ceiling_mb * 1024
-                        ]
-                        over_limit_rows: dict[tuple[int, str], dict[str, object]] = {}
-                        for row in offenders:
-                            offender_pid = int(row["pid"])
-                            offender_identity = row.get("identity")
-                            start_token = (
-                                offender_identity.get("start_token")
-                                if isinstance(offender_identity, dict)
-                                else None
-                            )
-                            if not start_token:
-                                continue
-                            current_key = (offender_pid, str(start_token))
-                            previous = over_limit_rows.get(current_key)
-                            if (
-                                previous is None
-                                or int(row["rss_kb"]) > int(previous["rss_kb"])
-                            ):
-                                over_limit_rows[current_key] = row
-                        for current_key in list(rss_offender_samples):
-                            if current_key not in over_limit_rows:
-                                del rss_offender_samples[current_key]
-                        for current_key in over_limit_rows:
-                            rss_offender_samples[current_key] = (
-                                rss_offender_samples.get(current_key, 0) + 1
-                            )
-                        eligible_offenders = [
-                            row
-                            for current_key, row in over_limit_rows.items()
-                            if rss_offender_samples[current_key] >= 2
-                        ]
-                        # Require each process generation to breach on two
-                        # consecutive fixed-interval samples before a signal
-                        # is authorized. A one-sample spike resets when that
-                        # generation is absent or below the ceiling.
-                        if eligible_offenders:
-                            offender = max(
-                                eligible_offenders,
-                                key=lambda row: int(row.get("rss_kb", 0)),
-                            )
-                            offender_pid = int(offender["pid"])
-                            offender_identity = offender.get("identity")
-                            if (
-                                isinstance(offender_identity, dict)
-                                and offender_identity.get("start_token")
-                            ):
-                                termination = terminate_rss_offender(
-                                    offender_pid,
-                                    worker_pid=args.pid,
-                                    worker_pgid=int(pgid),
-                                    expected_identity=expected_identity,
-                                    offender_identity=offender_identity,
-                                )
-                                peak_rss_mb = round(worker_rss_peak_kb / 1024.0, 1)
-                                memory_event = {
-                                    "event": "worker_rss_ceiling",
-                                    "dispatch_id": args.dispatch_id,
-                                    "pid": offender_pid,
-                                    "command": str(offender.get("command") or f"pid {offender_pid}"),
-                                    "rss_mb": round(int(offender["rss_kb"]) / 1024.0, 1),
-                                    "peak_rss_mb": peak_rss_mb,
-                                    "ceiling_mb": worker_rss_ceiling_mb,
-                                    **termination,
-                                }
-                                print(
-                                    "WATCHER-RSS-LIMIT "
-                                    + json.dumps(memory_event, sort_keys=True),
-                                    flush=True,
-                                )
-                                if str(termination.get("verdict", "")).endswith("_terminated"):
-                                    worker_rss_event = memory_event
-                                    worker_rss_unresolved_event = None
+                            if str(termination.get("verdict", "")).endswith("_terminated"):
+                                rss_termination_failures.pop(offender_key, None)
+                                worker_rss_event = memory_event
+                                worker_rss_unresolved_event = None
+                            else:
+                                # A failed or identity-vetoed attempt remains
+                                # visible and can be retried. After two failures,
+                                # skip it for the next five samples so another
+                                # offender gets a chance.
+                                failures = rss_termination_failures.get(offender_key, 0) + 1
+                                if failures >= 2:
+                                    rss_termination_failures.pop(offender_key, None)
+                                    rss_offender_cooldowns[offender_key] = 5
                                 else:
-                                    # A failed or identity-vetoed attempt remains
-                                    # visible, but does not suppress the next sample.
-                                    worker_rss_unresolved_event = memory_event
-                                post_worker_memory_event(args.dispatch_id, memory_event)
-                        elif not over_limit_rows:
-                            rss_offender_samples.clear()
-                    else:
+                                    rss_termination_failures[offender_key] = failures
+                                worker_rss_unresolved_event = memory_event
+                            post_worker_memory_event(args.dispatch_id, memory_event)
+                    elif not over_limit_rows:
                         rss_offender_samples.clear()
+                else:
+                    rss_offender_samples.clear()
             except Exception as exc:
                 worker_rss_probe_error = f"{type(exc).__name__}: {exc}"
                 if worker_rss_probe_error != last_worker_rss_probe_error:
@@ -8665,6 +9004,7 @@ def _main_impl() -> int:
             "pgroup_cpu_pct": cpu_pct,
             "worker_rss_ceiling_mb": worker_rss_ceiling_mb,
             "worker_rss_peak_mb": round(worker_rss_peak_kb / 1024.0, 1),
+            "worker_rss_event_count": worker_rss_event_count,
             "worker_rss_sample_interval_s": WORKER_RSS_SAMPLE_INTERVAL_S,
             "seconds_since_event": seconds_since_event,
             "liveness_state": liveness_state,
@@ -8698,6 +9038,8 @@ def _main_impl() -> int:
             payload["worker_rss_probe_error"] = worker_rss_probe_error
         if worker_rss_event:
             payload["worker_rss_event"] = dict(worker_rss_event)
+        if worker_rss_last_offender:
+            payload["worker_rss_last_offender"] = dict(worker_rss_last_offender)
         if worker_rss_unresolved_event:
             payload["worker_rss_unresolved_event"] = dict(worker_rss_unresolved_event)
         if isinstance(dispatch_record, dict):

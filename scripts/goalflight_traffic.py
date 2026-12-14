@@ -19,7 +19,6 @@ import goalflight_ledger
 
 JSON_KEY = "live_workers_by_model"
 MODEL_FLAGS = {
-    "sol": "poor value vs grok",
     "astra": "use sparingly",
 }
 POINTER_FAMILIES = ("luna", "grok", "astra", "sol")

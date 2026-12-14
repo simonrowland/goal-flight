@@ -186,14 +186,14 @@ def _remote() -> dict:
     return {
         "available": True,
         "nodes": [
-            {"node_id": "studio-1.example", "dispatches": 3, "auth_states": ["ok"]},
-            {"node_id": "studio-2.example", "dispatches": 1, "auth_states": ["ok"]},
-            {"node_id": "studio-3.example", "dispatches": 0, "auth_states": ["unknown"]},
+            {"node_id": "studio-1", "dispatches": 3, "auth_states": ["ok"]},
+            {"node_id": "studio-2", "dispatches": 1, "auth_states": ["ok"]},
+            {"node_id": "studio-3", "dispatches": 0, "auth_states": ["unknown"]},
         ],
         "workers": [
             {
                 "dispatch_id": "d-remote-3311",
-                "node_id": "studio-1.example",
+                "node_id": "studio-1",
                 "state": "running",
                 "quarantine_reason": None,
                 "ssh_reachable": True,
@@ -201,7 +201,7 @@ def _remote() -> dict:
             },
             {
                 "dispatch_id": "d-remote-3312",
-                "node_id": "studio-3.example",
+                "node_id": "studio-3",
                 "state": "unknown",
                 "quarantine_reason": "ssh_unreachable",
                 "ssh_reachable": False,
@@ -290,8 +290,8 @@ def scenario_current() -> tuple[dict, dict]:
                     ],
                 ),
                 _project(
-                    "p-sample-repo",
-                    "sample-repo",
+                    "p-sample-loop",
+                    "sample-loop",
                     [
                         _worker(
                             "d-4501",

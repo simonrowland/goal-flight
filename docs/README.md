@@ -8,6 +8,8 @@ root.
 | Document | Purpose |
 | --- | --- |
 | [architecture.md](architecture.md) | Portable core, runtime scripts, capacity, and validation boundaries |
+| [cleanup-tools.md](cleanup-tools.md) | Reclaim and disk-measurement scripts: what each removes, its safety rule, dry run vs apply, exit codes |
+| [disk-stewardship.md](disk-stewardship.md) | Operating practice for keeping fleet disks from filling: APFS measurement, cadence, finding fast writers, approvals |
 | [fleet.md](fleet.md) | Multi-node SSH fleet: bootstrap, dispatch, watch, reconcile |
 | [hosts/cursor.md](hosts/cursor.md) | Cursor install, MCP, and project-local setup |
 | [hosts/grok-bot.md](hosts/grok-bot.md) | Grok Bot controller wrapper, workflows-library install, dual doorbell, and journal-host mail RPC |

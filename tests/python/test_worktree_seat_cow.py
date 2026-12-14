@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
-import hashlib
 import io
 import json
 import os
@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -359,68 +360,58 @@ class _Leases:
             self._leases.pop().release()
 
 
-def test_clonefile_detector_distinguishes_copy() -> None:
+def test_clonefile_clones_directory_and_dangling_symlink() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
         src = root / "src"
-        src.mkdir()
-        (src / "payload.txt").write_bytes(b"xyz" * 100)
-        cloned = root / "cloned"
-        copied = root / "copied"
-        cloned.mkdir()
-        copied.mkdir()
-        assert cow.clone_tree_payload(src, cloned) == "clonefile"
-        result = subprocess.run(
-            ["cp", "-R", "-p", "--", str(src / "payload.txt"), str(copied)],
-            check=False,
+        dst = root / "dst"
+        (src / "nested").mkdir(parents=True)
+        (src / "nested" / "payload.txt").write_bytes(b"xyz" * 100)
+        (src / "dangling").symlink_to("missing")
+        dst.mkdir()
+        real = cow._clone_entry
+        cloned = []
+
+        def clone_entry(source: Path, destination: Path) -> None:
+            cloned.append(source)
+            real(source, destination)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(cow, "_clone_entry", clone_entry)
+            assert cow.clone_tree_payload(src, dst) == "clonefile"
+        assert cloned == [src.resolve()]
+        assert (dst / "nested" / "payload.txt").read_bytes() == b"xyz" * 100
+        assert (dst / "dangling").readlink() == Path("missing")
+        assert cow._clone_id(dst / "nested" / "payload.txt") is not None
+        assert cow._clone_id(dst / "nested" / "payload.txt") == cow._clone_id(
+            src / "nested" / "payload.txt"
         )
-        assert result.returncode == 0
-        assert cow._classify_clone(src, copied) == "full-copy"
 
 
-@pytest.mark.parametrize("entry_count", [1, 64])
-def test_template_copy_launches_one_process_for_any_entry_count(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry_count: int
+def test_template_copy_calls_clonefile_only_for_top_level_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source = tmp_path / "source"
     destination = tmp_path / "destination"
-    source.mkdir()
+    (source / "nested").mkdir(parents=True)
+    (source / "nested" / "leaf").touch()
+    (source / "root-file").touch()
+    (source / ".git").mkdir()
     destination.mkdir()
-    for index in range(entry_count):
-        (source / f"payload-{index:03d}.txt").write_text(
-            f"payload {index}\n", encoding="utf-8"
-        )
-    (source / ".git").write_text("source metadata\n", encoding="utf-8")
-    (destination / ".git").write_text("seat metadata\n", encoding="utf-8")
+    (destination / ".git").write_text("seat metadata", encoding="utf-8")
+    calls = []
 
-    deadline = time.monotonic() + 30.0
-    launches: list[tuple[list[str], dict]] = []
+    def clonefile(src, dst, flags):
+        calls.append((Path(os.fsdecode(src)).relative_to(source), flags))
+        Path(os.fsdecode(dst)).touch()
+        return 0
 
-    def bounded_copy(command: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
-        launches.append((command, kwargs))
-        assert command[:5] == ["cp", "-c", "-R", "-p", "--"]
-        assert command[-1] == str(destination.resolve())
-        assert kwargs["cwd"] == str(source.resolve())
-        assert kwargs["deadline"] == deadline
-        assert kwargs["pass_fds"] == (17,)
-        assert kwargs["kill_process_group_on_failure"] is True
-        assert kwargs["check"] is False
-        for name in command[5:-1]:
-            assert name != ".git"
-            (destination / name).write_bytes((source / name).read_bytes())
-        return subprocess.CompletedProcess(command, 0, "", "")
-
-    monkeypatch.setattr(
-        cow.goalflight_subprocess, "run_with_deadline", bounded_copy
-    )
-    assert cow.clone_tree_payload(
-        source, destination, deadline=deadline, pass_fds=(17,)
-    ) == "full-copy"
-
-    assert len(launches) == 1
-    assert len(launches[0][0][5:-1]) == entry_count
-    assert (destination / ".git").read_text(encoding="utf-8") == "seat metadata\n"
+    monkeypatch.setattr(cow.sys, "platform", "darwin")
+    monkeypatch.setattr(cow.ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace(clonefile=clonefile))
+    assert cow.clone_tree_payload(source, destination) == "clonefile"
+    assert calls == [(Path("nested"), cow._CLONE_NOFOLLOW), (Path("root-file"), cow._CLONE_NOFOLLOW)]
+    assert (destination / ".git").read_text(encoding="utf-8") == "seat metadata"
 
 
 def test_clonefile_support_rejects_non_darwin() -> None:
@@ -558,6 +549,7 @@ def test_cow_seat_matches_plain_seat() -> None:
         leases = _Leases()
         with isolated(root, config):
             try:
+                assert cow.prepare_for_new_seat(repo, base_commit=template, pattern=PATTERN_TEXT) is None
                 at_template = leases.add(
                     pool.acquire_worktree_seat(repo, "cow-template", base=template)
                 )
@@ -573,24 +565,22 @@ def test_cow_seat_matches_plain_seat() -> None:
                     "now a dir\n"
                 )
                 assert stat.S_IMODE((at_base.path / "script.sh").stat().st_mode) & 0o111
-                assert hook_count(log, at_template.path) == 1
-                assert hook_count(log, at_base.path) == 1
+                assert hook_count(log, at_template.path) == 0
+                assert hook_count(log, at_base.path) == 0
                 assert cow.TEMPLATE_DIRNAME not in log.read_text(encoding="utf-8")
                 report = cow.read_seat_cow_report(at_base.path)
                 assert report is not None
                 assert report["population"] == "cow"
                 assert report["clone"] == "clonefile"
                 assert report["template_commit"] == template
-                assert report["behind"] == 13
-                digest = hashlib.sha256(PATTERN_TEXT.encode("utf-8")).hexdigest()
+                assert report["behind"] is not None
+                digest = cow.profile_digest(PATTERN_TEXT)
                 assert report["profile_digest"] == digest
                 generation = cow.generation_payload(repo, digest, report["generation"])
                 assert generation.is_dir()
                 assert not (generation / ".git").exists()
                 assert not (generation / "index").exists()
                 assert (generation / "included.txt").read_text(encoding="utf-8") == "v1\n"
-                assert (generation / "widget").is_file()
-                assert (generation / "dangling").is_symlink()
                 assert all(cow.TEMPLATE_DIRNAME not in path for path in listed_worktrees(repo))
             finally:
                 leases.release()
@@ -607,15 +597,23 @@ def test_cow_checkout_modes_match_umask() -> None:
         with isolated(root, config):
             previous = os.umask(0o022)
             try:
+                cow.refresh_templates_to_head(repo)
                 first = pool.acquire_worktree_seat(repo, "cow-mode-022", base=base)
                 first_report = cow.read_seat_cow_report(first.path)
                 assert first_report is not None and first_report["population"] == "cow"
+                generation = cow.generation_payload(
+                    repo, first_report["profile_digest"], first_report["generation"],
+                )
+                if callable(getattr(os, "lchmod", None)):
+                    assert stat.S_IMODE((generation / "dangling").lstat().st_mode) == 0o755
+                    assert stat.S_IMODE((first.path / "dangling").lstat().st_mode) == 0o755
             finally:
                 os.umask(previous)
 
             previous = os.umask(0o077)
             try:
                 plain_sparse_seat(repo, manual, "plain-mode-077", base, pattern)
+                cow.refresh_templates_to_head(repo)
                 lease = pool.acquire_worktree_seat(repo, "cow-mode-077", base=base)
                 try:
                     assert_same_seat(lease.path, manual, base)
@@ -623,7 +621,8 @@ def test_cow_checkout_modes_match_umask() -> None:
                     assert stat.S_IMODE((lease.path / "script.sh").stat().st_mode) == 0o700
                     report = cow.read_seat_cow_report(lease.path)
                     assert report is not None and report["population"] == "cow"
-                    assert report["generation"] == first_report["generation"]
+                    assert report["generation"] != first_report["generation"]
+                    assert generation.is_dir()
                 finally:
                     lease.release()
             finally:
@@ -681,7 +680,7 @@ def test_cow_normalizes_symlink_and_gitlink_only_directories() -> None:
             assert stat.S_IMODE(os.lstat(link_dir / "link").st_mode) == 0o700
 
 
-def test_shared_repository_modes_use_plain_checkout_for_extended_values() -> None:
+def test_unsupported_shared_repository_modes_fail_closed() -> None:
     for shared_mode in ("group", "true", "all", "world", "everybody", "0660", "0640"):
         for umask in (0o022, 0o077):
             with tempfile.TemporaryDirectory() as td:
@@ -699,26 +698,20 @@ def test_shared_repository_modes_use_plain_checkout_for_extended_values() -> Non
                             cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                         )
                         assert plain.returncode == 0, plain.stderr.decode()
-                        lease = pool.acquire_worktree_seat(
-                            repo, f"shared-{shared_mode}-{umask:o}", base=base
+                        _assert_cow_population_failure(
+                            lambda: pool.acquire_worktree_seat(
+                                repo, f"shared-{shared_mode}-{umask:o}", base=base
+                            ),
                         )
-                        try:
-                            report = cow.read_seat_cow_report(lease.path)
-                            assert report is not None
-                            assert report["population"] == "plain"
-                            assert report["reason"] == "shared-repository-mode-unsupported"
-                            assert lease.path.stat().st_mode == reference.stat().st_mode
-                        finally:
-                            lease.release()
                     finally:
                         os.umask(previous)
-                    subprocess.run(
-                        ["git", "worktree", "remove", "--force", str(reference)],
-                        cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    )
+                        subprocess.run(
+                            ["git", "worktree", "remove", "--force", str(reference)],
+                            cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        )
 
 
-def test_template_reuses_after_empty_commits_until_byte_bound() -> None:
+def test_template_reused_across_empty_commits_and_large_diff() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -727,6 +720,7 @@ def test_template_reuses_after_empty_commits_until_byte_bound() -> None:
         leases = _Leases()
         with isolated(root, config):
             try:
+                cow.refresh_templates_to_head(repo)
                 first = leases.add(
                     pool.acquire_worktree_seat(repo, "refresh-origin", base=template)
                 )
@@ -771,15 +765,15 @@ def test_template_reuses_after_empty_commits_until_byte_bound() -> None:
                 refreshed = cow.read_seat_cow_report(fourth.path)
                 assert refreshed is not None
                 assert refreshed["population"] == "cow"
-                assert refreshed["template_commit"] == far
-                assert refreshed["behind"] == 0
-                assert refreshed["generation"] != origin["generation"]
+                assert refreshed["template_commit"] == template
+                assert refreshed["behind"] > 0
+                assert refreshed["generation"] == origin["generation"]
                 assert git(fourth.path, "rev-parse", "HEAD") == far
                 assert not (fourth.path / EXCLUDED).exists()
                 old = cow.generation_payload(
                     repo, origin["profile_digest"], origin["generation"]
                 )
-                assert not old.exists()
+                assert old.is_dir()
                 new = cow.generation_payload(
                     repo, refreshed["profile_digest"], refreshed["generation"]
                 )
@@ -798,6 +792,7 @@ def test_equal_commits_skip_byte_measurement() -> None:
         leases = _Leases()
         with isolated(root, config):
             try:
+                cow.refresh_templates_to_head(repo)
                 first = leases.add(
                     pool.acquire_worktree_seat(repo, "equal-origin", base=base)
                 )
@@ -898,7 +893,7 @@ def test_zero_byte_template_does_not_rebuild_repeatedly() -> None:
             cow._tree_diff_bytes = real_measurement
 
 
-def test_divergent_bases_reuse_one_generation() -> None:
+def test_divergent_bases_reuse_default_head_generation() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -937,6 +932,7 @@ def test_divergent_bases_reuse_one_generation() -> None:
         leases = _Leases()
         try:
             with isolated(root, config):
+                cow.refresh_templates_to_head(repo)
                 digest = cow.profile_digest(PATTERN_TEXT)
                 generation_id = None
                 for index, commit in enumerate(commits):
@@ -956,10 +952,10 @@ def test_divergent_bases_reuse_one_generation() -> None:
                     assert report["behind"] is not None
                     if generation_id is None:
                         generation_id = report["generation"]
-                        assert report["template_commit"] == commits[0]
+                        assert report["template_commit"] == base
                     else:
                         assert report["generation"] == generation_id
-                        assert report["template_commit"] == commits[0]
+                        assert report["template_commit"] == base
                     generation = cow.open_usable_generation(
                         repo, base_commit=commit, pattern=PATTERN_TEXT
                     )
@@ -967,10 +963,74 @@ def test_divergent_bases_reuse_one_generation() -> None:
                     assert generation.gen_id == generation_id
                     assert generation.behind == report["behind"]
                     generation.release()
-                assert materialized == [commits[0]]
+                assert materialized == [base]
         finally:
             leases.release()
             cow._materialize_sparse_payload = real_materialize
+
+
+def test_writer_templates_choose_nearest_and_evict_least_recently_used(
+    tmp_path: Path,
+) -> None:
+    require_clonefile(tmp_path)
+    repo, main, pattern = make_sparse_repo(tmp_path)
+    config = write_config(tmp_path, repo, pattern, cow=True)
+    git(repo, "update-ref", "refs/remotes/origin/main", main)
+    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+
+    tips = {}
+    for branch in ("hot", "cold", "new"):
+        git(repo, "checkout", "-b", branch, main)
+        (repo / "included.txt").write_text(branch * 4096, encoding="utf-8")
+        git(repo, "add", "included.txt")
+        git(repo, "commit", "-m", branch)
+        tips[branch] = git(repo, "rev-parse", "HEAD")
+
+    def acquire(commit: str, dispatch: str) -> dict:
+        lease = pool.acquire_worktree_seat(repo, dispatch, base=commit)
+        try:
+            report = cow.read_seat_cow_report(lease.path)
+            assert report is not None and report["population"] == "cow"
+            return report
+        finally:
+            finish_seat_holder(lease)
+
+    with isolated(tmp_path, config):
+        cow.refresh_templates_to_head(repo)
+        main_report = acquire(main, "template-main")
+        assert cow.prepare_for_new_seat(
+            repo, base_commit=tips["cold"], pattern=PATTERN_TEXT, force_refresh=True,
+        ) is None
+        cold_report = acquire(tips["cold"], "template-cold")
+        assert cow.prepare_for_new_seat(
+            repo, base_commit=tips["hot"], pattern=PATTERN_TEXT, force_refresh=True,
+        ) is None
+        hot_report = acquire(tips["hot"], "template-hot")
+        assert hot_report["template_commit"] == tips["hot"]
+        assert cold_report["template_commit"] == tips["cold"]
+
+        # Start from a branch tip and add a small sparse edit. Main was just
+        # used, but the hot template requires far fewer bytes to be rewritten.
+        main_again = acquire(main, "template-main-again")
+        assert main_again["generation"] == main_report["generation"]
+        git(repo, "checkout", "hot")
+        (repo / "tracked.txt").write_text("hot follow-up\n", encoding="utf-8")
+        git(repo, "add", "tracked.txt")
+        git(repo, "commit", "-m", "small hot change")
+        follow_up = git(repo, "rev-parse", "HEAD")
+        hot_follow_up = acquire(follow_up, "template-hot-follow-up")
+        assert hot_follow_up["generation"] == hot_report["generation"]
+
+        assert cow.prepare_for_new_seat(
+            repo, base_commit=tips["new"], pattern=PATTERN_TEXT, force_refresh=True,
+        ) is None
+        new_report = acquire(tips["new"], "template-new")
+        assert new_report["template_commit"] == tips["new"]
+        digest = hot_report["profile_digest"]
+        gens = cow.profile_dir(repo, digest) / "gens"
+        assert {child.name for child in gens.iterdir()} == {
+            main_report["generation"], hot_report["generation"], new_report["generation"],
+        }
 
 
 def test_older_base_reuses_current_generation() -> None:
@@ -992,6 +1052,7 @@ def test_older_base_reuses_current_generation() -> None:
         leases = _Leases()
         with isolated(root, config):
             try:
+                cow.refresh_templates_to_head(repo)
                 newer_seat = leases.add(
                     pool.acquire_worktree_seat(repo, "older-template", base=newer)
                 )
@@ -999,9 +1060,19 @@ def test_older_base_reuses_current_generation() -> None:
                 assert initial is not None
                 assert initial["population"] == "cow"
                 generation_id = initial["generation"]
-                older_seat = leases.add(
-                    pool.acquire_worktree_seat(repo, "older-base", base=older)
-                )
+                normalize = cow.normalize_checkout_modes
+                normalized = []
+
+                def record_normalize(path, *args, **kwargs):
+                    normalized.append((path, kwargs.get("paths")))
+                    return normalize(path, *args, **kwargs)
+
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(cow, "normalize_checkout_modes", record_normalize)
+                    older_seat = leases.add(
+                        pool.acquire_worktree_seat(repo, "older-base", base=older)
+                    )
+                assert normalized == [(older_seat.path, (b"tracked.txt",))]
                 manual = root / "manual-older"
                 plain_sparse_seat(repo, manual, "manual-older", older, pattern)
                 assert_same_seat(older_seat.path, manual, older)
@@ -1022,7 +1093,7 @@ def test_older_base_reuses_current_generation() -> None:
                 leases.release()
 
 
-def test_stale_generation_rebuilds_before_fresh_seat_clone() -> None:
+def test_stale_generation_clones_and_moves_to_fresh_seat_target() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -1079,7 +1150,7 @@ def test_stale_generation_rebuilds_before_fresh_seat_clone() -> None:
                 )
                 if stale is not None:
                     stale.release()
-                assert stale is None
+                cow.refresh_templates_to_head(repo)
                 lease = pool.acquire_worktree_seat(
                     repo, "fresh-after-stale-template", base=far
                 )
@@ -1089,7 +1160,7 @@ def test_stale_generation_rebuilds_before_fresh_seat_clone() -> None:
                         repo, cow.profile_digest(pattern_text), new_id
                     )
                     assert new_id != old_id
-                    assert not old_payload.exists()
+                    assert old_payload.is_dir()
                     report = cow.read_seat_cow_report(lease.path)
                     assert report is not None
                     assert report["population"] == "cow"
@@ -1103,9 +1174,7 @@ def test_stale_generation_rebuilds_before_fresh_seat_clone() -> None:
                     assert clones[1][1] == lease.path
                     assert clones[1][2] == "clonefile"
                     for name in ("file-0.bin", "file-1.bin"):
-                        template_clone_id = cow._clone_id(
-                            new_payload / name
-                        )
+                        template_clone_id = cow._clone_id(new_payload / name)
                         seat_clone_id = cow._clone_id(lease.path / name)
                         assert template_clone_id is not None
                         assert seat_clone_id == template_clone_id
@@ -1119,7 +1188,7 @@ def test_stale_generation_rebuilds_before_fresh_seat_clone() -> None:
             cow.clone_tree_payload = real_clone
 
 
-def test_default_refresh_fraction_reuses_small_sparse_diff() -> None:
+def test_small_sparse_diff_uses_default_head_generation() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -1138,6 +1207,7 @@ def test_default_refresh_fraction_reuses_small_sparse_diff() -> None:
         assert diff[0] <= diff[1] * cow.DEFAULT_TEMPLATE_REFRESH_FRACTION
         leases = _Leases()
         with isolated(root, config):
+            assert cow.prepare_for_new_seat(repo, base_commit=base, pattern=PATTERN_TEXT) is None
             try:
                 initial = leases.add(
                     pool.acquire_worktree_seat(repo, "fraction-origin", base=base)
@@ -1154,7 +1224,7 @@ def test_default_refresh_fraction_reuses_small_sparse_diff() -> None:
                 assert target_report["population"] == "cow"
                 assert target_report["template_commit"] == base
                 assert target_report["generation"] == initial_report["generation"]
-                assert target_report["behind"] == len(b"changed\n")
+                assert target_report["behind"] == diff[0]
                 generation = cow.open_usable_generation(
                     repo, base_commit=target, pattern=PATTERN_TEXT
                 )
@@ -1185,6 +1255,7 @@ def test_large_template_refresh_shares_unchanged_files() -> None:
 
         with isolated(root, config):
             try:
+                cow.refresh_templates_to_head(repo)
                 first = leases.add(
                     pool.acquire_worktree_seat(repo, "large-refresh-origin", base=base)
                 )
@@ -1202,6 +1273,7 @@ def test_large_template_refresh_shares_unchanged_files() -> None:
                 assert diff is not None
                 assert diff[0] > diff[1] * cow.DEFAULT_TEMPLATE_REFRESH_FRACTION
 
+                cow.refresh_templates_to_head(repo)
                 second = leases.add(
                     pool.acquire_worktree_seat(
                         repo, "large-refresh-target", base=target
@@ -1215,9 +1287,9 @@ def test_large_template_refresh_shares_unchanged_files() -> None:
                 payload = cow.generation_payload(
                     repo, second_report["profile_digest"], second_report["generation"]
                 )
-                assert not cow.generation_payload(
+                assert cow.generation_payload(
                     repo, first_report["profile_digest"], first_report["generation"]
-                ).exists()
+                ).is_dir()
                 assert cow._clone_id(payload / "shared.bin") == shared_id
                 assert cow._clone_id(second.path / "shared.bin") == shared_id
             finally:
@@ -1255,6 +1327,18 @@ def test_refresh_templates_cli_publishes_default_branch_head() -> None:
             profile = cow.profile_dir(repo, digest)
             old_id = (profile / "current").read_text(encoding="utf-8").strip()
             old_payload = cow.generation_payload(repo, digest, old_id)
+            old_meta_path = profile / "gens" / old_id / "meta.json"
+            old_meta = json.loads(old_meta_path.read_text(encoding="utf-8"))
+            old_meta_path.write_text(json.dumps({
+                key: old_meta[key]
+                for key in (
+                    "version",
+                    "commit",
+                    "profile_digest",
+                    "core.precomposeUnicode",
+                    "core.symlinks",
+                )
+            }))
 
             (repo / "included.txt").write_text("head target\n", encoding="utf-8")
             git(repo, "add", "included.txt")
@@ -1280,10 +1364,21 @@ def test_refresh_templates_cli_publishes_default_branch_head() -> None:
             )
             assert new_id != old_id
             assert meta["commit"] == head
-            assert not old_payload.exists()
+            assert meta["git_build"]
+            assert meta["seed_source"] == "fresh"
+            assert old_payload.is_dir()
+
+            payload = cow.generation_payload(repo, digest, new_id)
+            (payload / "stray.txt").write_text("untracked")
+            assert pool.main(["refresh-seat-cow-templates", "--project-root", str(repo)]) == 0
+            repaired = (profile / "current").read_text().strip()
+            assert repaired != new_id
+            clean = cow.generation_payload(repo, digest, repaired)
+            assert not (clean / "stray.txt").exists()
+            assert (clean / "included.txt").read_text() == "head target\n"
 
 
-def test_dirty_template_is_never_published() -> None:
+def test_dirty_template_is_never_published_or_used_for_plain_checkout() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -1306,81 +1401,61 @@ def test_dirty_template_is_never_published() -> None:
         cow._git_ok = dirty_status
         try:
             with isolated(root, config):
-                lease = pool.acquire_worktree_seat(repo, "dirty-template", base=base)
-                try:
-                    report = cow.read_seat_cow_report(lease.path)
-                    assert report is not None
-                    assert report["population"] == "plain"
-                    assert str(report["reason"]).startswith("template-not-pristine")
-                    assert git(lease.path, "rev-parse", "HEAD") == base
-                    assert git(lease.path, "status", "--porcelain") == ""
-                    assert not (lease.path / EXCLUDED).exists()
-                    assert not (lease.path / "leak.ignored").exists()
-                    assert not (lease.path / "UNTRACKED-LEAK.txt").exists()
-                    assert hook_count(log, lease.path) == 1
-                    assert cow.TEMPLATE_DIRNAME not in log.read_text(encoding="utf-8")
-                    profile = template_root(repo)
-                    assert not any(profile.rglob("current"))
-                    assert not any(profile.rglob("leak.ignored"))
-                    assert not any(profile.rglob("UNTRACKED-LEAK.txt"))
-                finally:
-                    lease.release()
+                with pytest.raises(cow.CowFallback):
+                    cow.refresh_templates_to_head(repo)
+                assert not log.exists()
+                profile = template_root(repo)
+                assert not any(profile.rglob("current"))
+                assert not any(profile.rglob("leak.ignored"))
+                assert not any(profile.rglob("UNTRACKED-LEAK.txt"))
         finally:
             cow._git_ok = real
 
 
-def test_ignored_payload_junk_falls_back_without_inheriting_it() -> None:
+def test_warm_clone_checks_tracked_status_only() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
-        repo, _base, pattern = make_sparse_repo(root)
-        (repo / ".gitignore").write_text("leak.ignored\n", encoding="utf-8")
-        git(repo, "add", "--", ".gitignore")
-        git(repo, "commit", "-m", "ignore payload junk")
-        base = git(repo, "rev-parse", "HEAD")
+        repo, base, pattern = make_sparse_repo(root)
         config = write_config(root, repo, pattern, cow=True)
         leases = _Leases()
-        try:
-            with isolated(root, config):
-                source = leases.add(
-                    pool.acquire_worktree_seat(repo, "payload-origin", base=base)
-                )
-                source_report = cow.read_seat_cow_report(source.path)
-                assert source_report is not None
-                assert source_report["population"] == "cow"
-                payload = cow.generation_payload(
-                    repo,
-                    source_report["profile_digest"],
-                    source_report["generation"],
-                )
-                (payload / "leak.ignored").write_text("template junk\n", encoding="utf-8")
+        status_calls = []
+        real = cow._git_bytes
 
-                seat = leases.add(
-                    pool.acquire_worktree_seat(repo, "payload-junk", base=base)
-                )
+        def record_status(cwd, *args, **kwargs):
+            if "status" in args and cow.linked_git_dir(cwd) is not None:
+                status_calls.append(args)
+            return real(cwd, *args, **kwargs)
+
+        with isolated(root, config):
+            try:
+                cow.refresh_templates_to_head(repo)
+                leases.add(pool.acquire_worktree_seat(repo, "payload-origin", base=base))
+                cow._git_bytes = record_status
+                seat = leases.add(pool.acquire_worktree_seat(repo, "warm-payload", base=base))
                 report = cow.read_seat_cow_report(seat.path)
-                assert report is not None
-                assert report["population"] == "plain"
-                assert str(report["reason"]).startswith("template-not-pristine")
-                assert not (seat.path / "leak.ignored").exists()
-                assert git(
-                    seat.path, "status", "--porcelain", "--ignored", "--untracked-files=all"
-                ) == ""
-        finally:
-            leases.release()
+                assert report is not None and report["population"] == "cow"
+                assert len(status_calls) == 1
+                assert "--untracked-files=no" in status_calls[0]
+                assert "--ignored" not in status_calls[0]
+                local_settings = git(seat.path, "config", "--worktree", "--list")
+                assert "core.checkstat=" not in local_settings
+                assert "core.trustctime=" not in local_settings
+            finally:
+                cow._git_bytes = real
+                leases.release()
 
 
-def _assert_plain_fallback(repo: Path, lease, base: str, reason_prefix: str) -> None:
-    report = cow.read_seat_cow_report(lease.path)
-    assert report is not None, "fallback did not record evidence"
-    assert report["population"] == "plain"
-    assert str(report["reason"]).startswith(reason_prefix)
-    assert git(lease.path, "rev-parse", "HEAD") == base
-    assert git(lease.path, "status", "--porcelain") == ""
-    assert (lease.path / "included.txt").is_file()
-    assert not (lease.path / EXCLUDED).exists()
-    assert not (lease.path / "LEAKED-COW.txt").exists()
-    assert_only_seat(repo, lease.path)
+def _assert_cow_population_failure(attempt):
+    with pytest.raises(pool.WorktreeSeatUnavailable) as caught:
+        attempt()
+    assert caught.value.skipped_slots, str(caught.value)
+    assert all(
+        slot_reason in {"cow_required", "cow_remint_failed"}
+        for _, slot_reason in caught.value.skipped_slots
+    ), caught.value.skipped_slots
+    assert "population=plain" not in str(caught.value)
+    return caught.value
 
 
 def test_flag_off_does_not_reprobe_branch() -> None:
@@ -1410,51 +1485,14 @@ def test_flag_off_does_not_reprobe_branch() -> None:
             pool._git_proc = real
 
 
-def test_fallback_keeps_the_seat_without_a_second_probe() -> None:
+def test_clone_failure_fails_closed_without_plain_checkout() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
         repo, base, pattern = make_sparse_repo(root)
         config = write_config(root, repo, pattern, cow=True)
-        calls = {"n": 0}
-        real_proc = pool._git_proc
-        real_clone = cow.clone_tree_payload
-
-        def counting(cwd, *args, **kwargs):
-            if args[:1] == ("show-ref",):
-                calls["n"] += 1
-            return real_proc(cwd, *args, **kwargs)
-
-        def contaminate(src: Path, dst: Path, **_kwargs) -> str:
-            (dst / "LEAKED-COW.txt").write_text("leak\n", encoding="utf-8")
-            raise OSError("injected clone failure")
-
-        pool._git_proc = counting
-        cow.clone_tree_payload = contaminate
-        try:
-            with isolated(root, config):
-                lease = pool.acquire_worktree_seat(repo, "reprobe", base=base)
-                try:
-                    assert calls["n"] == 1
-                    assert lease.path.name == "s-1"
-                    _assert_plain_fallback(repo, lease, base, "clone-copy-failed")
-                    assert pool._repo_clean_report(repo).clean
-                    assert not any(
-                        "discard" in path.name for path in lease.path.parent.iterdir()
-                    )
-                finally:
-                    lease.release()
-        finally:
-            pool._git_proc = real_proc
-            cow.clone_tree_payload = real_clone
-
-
-def test_clone_failure_falls_back_without_residue() -> None:
-    with tempfile.TemporaryDirectory() as td:
-        root = Path(td)
-        require_clonefile(root)
-        repo, base, pattern = make_sparse_repo(root)
-        config = write_config(root, repo, pattern, cow=True)
+        with isolated(root, config):
+            cow.refresh_templates_to_head(repo)
         real = cow.clone_tree_payload
         stale_path: dict[str, Path] = {}
 
@@ -1484,80 +1522,63 @@ def test_clone_failure_falls_back_without_residue() -> None:
         pool._git_proc = spy
         try:
             with isolated(root, config):
-                lease = pool.acquire_worktree_seat(repo, "clone-fail", base=base)
-                try:
-                    report = cow.read_seat_cow_report(lease.path)
-                    assert report is not None
-                    assert report["population"] == "plain"
-                    assert str(report["reason"]).startswith("clone-copy-failed")
-                    assert git(lease.path, "rev-parse", "HEAD") == base
-                    assert not (lease.path / "LEAKED-COW.txt").exists()
-                    assert lease.path.name == "s-1"
-                    assert stale_path["path"].is_dir()
-                    assert cow.TEMPLATE_DIRNAME not in " ".join(listed_worktrees(repo))
-                    assert removes == []
-                    assert pool._repo_clean_report(repo).clean
-                    assert not any(
-                        "discard" in path.name for path in lease.path.parent.iterdir()
-                    )
-                finally:
-                    lease.release()
+                _assert_cow_population_failure(
+                    lambda: pool.acquire_worktree_seat(repo, "clone-fail", base=base),
+                )
+                assert stale_path["path"].is_dir()
+                assert cow.TEMPLATE_DIRNAME not in " ".join(listed_worktrees(repo))
+                assert pool._repo_clean_report(repo).clean
+                assert not any((repo / "worktrees").glob("s-*"))
         finally:
             cow.clone_tree_payload = real
             pool._git_proc = real_proc
 
 
-def test_read_tree_failure_falls_back_without_residue() -> None:
+def test_read_tree_failure_fails_closed_without_plain_checkout() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
-        repo, base, pattern = make_sparse_repo(root)
+        repo, template, base, pattern = make_transition_repo(root)
         config = write_config(root, repo, pattern, cow=True)
         real = pool._git
+        attempted = []
 
-        def fail_read_tree(cwd: Path, *args: str, **kwargs):
-            if "read-tree" in args:
-                raise pool.WorktreeSeatError("injected read-tree failure")
+        def fail_two_tree(cwd: Path, *args: str, **kwargs):
+            if cow.linked_git_dir(cwd) is not None:
+                assert "checkout" not in args
+                if "read-tree" in args and "-m" in args and "-u" in args:
+                    attempted.append(args[-2:])
+                    raise OSError("injected two-tree move failure")
             return real(cwd, *args, **kwargs)
 
-        pool._git = fail_read_tree
-        try:
-            with isolated(root, config):
-                lease = pool.acquire_worktree_seat(repo, "read-tree-fail", base=base)
-                try:
-                    _assert_plain_fallback(repo, lease, base, "git-error")
-                finally:
-                    lease.release()
-        finally:
-            pool._git = real
+        with isolated(root, config), pytest.MonkeyPatch.context() as patch:
+            assert cow.prepare_for_new_seat(
+                repo, base_commit=template, pattern=PATTERN_TEXT,
+            ) is None
+            patch.setattr(pool, "_git", fail_two_tree)
+            failure = _assert_cow_population_failure(
+                lambda: pool.acquire_worktree_seat(repo, "read-tree-fail", base=base),
+            )
+            assert attempted and set(attempted) == {(template, base)}
+            assert "injected two-tree move failure" in str(failure)
 
 
 def test_missing_template_falls_back_without_residue() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
+        require_clonefile(root)
         repo, base, pattern = make_sparse_repo(root)
         config = write_config(root, repo, pattern, cow=True)
-        real = cow.prepare_for_new_seat
-
-        def fail_build(*_args, **_kwargs):
-            return "template-build-failed: injected"
-
-        cow.prepare_for_new_seat = fail_build
-        try:
-            with isolated(root, config):
-                lease = pool.acquire_worktree_seat(repo, "no-template", base=base)
-                try:
-                    _assert_plain_fallback(repo, lease, base, "template-build-failed")
-                    profile = template_root(repo)
-                    if profile.exists():
-                        assert not any(profile.rglob("current"))
-                finally:
-                    lease.release()
-        finally:
-            cow.prepare_for_new_seat = real
+        with isolated(root, config):
+            with pool.acquire_worktree_seat(repo, "no-template", base=base) as lease:
+                report = cow.read_seat_cow_report(lease.path)
+                assert report is not None and report["population"] == "plain"
+                assert report["reason"].startswith("no-template")
+                assert git(lease.path, "rev-parse", "HEAD") == base
+                assert not any(template_root(repo).rglob("current"))
 
 
-def test_non_apfs_falls_back_without_residue() -> None:
+def test_non_apfs_fails_closed_without_residue() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         repo, base, pattern = make_sparse_repo(root)
@@ -1570,31 +1591,33 @@ def test_non_apfs_falls_back_without_residue() -> None:
         cow.clonefile_support = not_apfs
         try:
             with isolated(root, config):
-                lease = pool.acquire_worktree_seat(repo, "not-apfs", base=base)
-                try:
-                    _assert_plain_fallback(repo, lease, base, "filesystem-not-apfs")
-                    assert not template_root(repo).exists()
-                finally:
-                    lease.release()
+                with pytest.raises(pool.WorktreeSeatUnavailable, match="filesystem-not-apfs") as caught:
+                    pool.acquire_worktree_seat(repo, "not-apfs", base=base)
+                assert caught.value.reason == "cow_required"
+                assert not any((repo / "worktrees").glob("s-*"))
+                assert not template_root(repo).exists()
         finally:
             cow.clonefile_support = real
 
 
-def test_missing_clone_id_is_full_copy() -> None:
-    with tempfile.TemporaryDirectory() as td:
-        root = Path(td)
-        require_clonefile(root)
-        src = root / "src"
-        src.mkdir()
-        (src / "small.txt").write_bytes(b"xyz")
-        dst = root / "dst"
-        dst.mkdir()
-        real = cow._clone_id
-        cow._clone_id = lambda _path: None
-        try:
-            assert cow.clone_tree_payload(src, dst) == "full-copy"
-        finally:
-            cow._clone_id = real
+def test_unsupported_clonefile_refuses_without_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    source.mkdir()
+    (source / "payload").write_text("payload")
+    destination.mkdir()
+
+    def clonefile(*args):
+        cow.ctypes.set_errno(errno.ENOTSUP)
+        return -1
+
+    monkeypatch.setattr(cow.sys, "platform", "darwin")
+    monkeypatch.setattr(cow.ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace(clonefile=clonefile))
+    with pytest.raises(cow.CowFallback, match="clonefile-unsupported"):
+        cow.clone_tree_payload(source, destination)
+    assert list(destination.iterdir()) == []
 
 
 def test_flag_key_uses_resolved_repo_path() -> None:
@@ -1663,27 +1686,15 @@ def test_template_prepare_profile_lock_obeys_deadline(
         assert reason is not None and "template lock deadline expired" in reason
 
 
-def test_template_copy_obeys_population_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_template_copy_checks_population_deadline(tmp_path: Path) -> None:
     source = tmp_path / "source"
     destination = tmp_path / "destination"
-    fake_bin = tmp_path / "bin"
     source.mkdir()
     destination.mkdir()
-    fake_bin.mkdir()
-    (source / "payload").write_text("payload", encoding="utf-8")
-    fake_cp = fake_bin / "cp"
-    fake_cp.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
-    fake_cp.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
-    deadline = time.monotonic() + 0.2
-    started = time.monotonic()
-    with pytest.raises(subprocess.TimeoutExpired):
-        cow.clone_tree_payload(
-            source, destination, deadline=deadline, pass_fds=()
-        )
-    assert time.monotonic() - started < 2.0
+    (source / "payload").touch()
+    with pytest.raises(TimeoutError, match="deadline expired"):
+        cow.clone_tree_payload(source, destination, deadline=time.monotonic() - 1)
+    assert list(destination.iterdir()) == []
 
 
 def test_retired_profile_keeps_lock_inode_and_drops_crashed_staging() -> None:
@@ -1696,7 +1707,7 @@ def test_retired_profile_keeps_lock_inode_and_drops_crashed_staging() -> None:
         stale.mkdir(parents=True)
         (stale / "gitdir").write_text(str(repo.resolve() / ".git") + "\n", encoding="utf-8")
         (stale / "commondir").write_text("../..\n", encoding="utf-8")
-        digest = hashlib.sha256(PATTERN_TEXT.encode("utf-8")).hexdigest()
+        digest = cow.profile_digest(PATTERN_TEXT)
         crashed = cow.profile_dir(repo, digest) / "building" / "gen-crashed"
         crashed.mkdir(parents=True)
         (crashed / "LEAKED-STAGING.txt").write_text("x\n", encoding="utf-8")
@@ -1704,6 +1715,7 @@ def test_retired_profile_keeps_lock_inode_and_drops_crashed_staging() -> None:
         leases = _Leases()
         try:
             with isolated(root, config):
+                cow.refresh_templates_to_head(repo)
                 first = leases.add(
                     pool.acquire_worktree_seat(repo, "profile-first", base=base)
                 )
@@ -1717,6 +1729,7 @@ def test_retired_profile_keeps_lock_inode_and_drops_crashed_staging() -> None:
                 lock = cow.profile_lock_path(repo, digest)
                 inode = lock.stat().st_ino
                 pattern.write_text(PATTERN_TEXT + "!/unconfigured-name\n", encoding="utf-8")
+                cow.refresh_templates_to_head(repo)
                 second = leases.add(
                     pool.acquire_worktree_seat(repo, "profile-second", base=base)
                 )
@@ -1769,6 +1782,7 @@ def test_evidence_write_failure_keeps_verified_seat() -> None:
         stderr = io.StringIO()
         try:
             with isolated(root, config):
+                cow.refresh_templates_to_head(repo)
                 with contextlib.redirect_stderr(stderr):
                     lease = pool.acquire_worktree_seat(repo, "evidence-fail", base=base)
                 try:
@@ -1777,7 +1791,7 @@ def test_evidence_write_failure_keeps_verified_seat() -> None:
                     assert git(lease.path, "status", "--porcelain") == ""
                     assert not (lease.path / EXCLUDED).exists()
                     assert cow.read_seat_cow_report(lease.path) is None
-                    assert hook_count(log, lease.path) == 1
+                    assert hook_count(log, lease.path) == 0
                     assert "evidence write failed" in stderr.getvalue()
                 finally:
                     lease.release()
@@ -1809,62 +1823,6 @@ def _skip_reason(lease, seat_name: str) -> str:
     return matches[0]
 
 
-def test_repair_failure_skips_slot_without_removing_it() -> None:
-    with tempfile.TemporaryDirectory() as td:
-        root = Path(td)
-        require_clonefile(root)
-        repo, base, pattern = make_sparse_repo(root)
-        log = install_hook(
-            root,
-            repo,
-            "#!/bin/sh\n" + f"printf '%s\\n' \"$PWD\" >> {shlex.quote(str(root / 'hook.log'))}\n",
-        )
-        config = write_config(root, repo, pattern, cow=True, seats=4)
-        real_clone = cow.clone_tree_payload
-        real_clear = pool._clear_fresh_seat_payload
-        state = {"clones": 0}
-
-        def contaminate(src: Path, dst: Path, **_kwargs) -> str:
-            state["clones"] += 1
-            (dst / "LEAKED-COW.txt").write_text("leak\n", encoding="utf-8")
-            raise OSError("injected clone failure")
-
-        def fail_clear(worktree_path: Path) -> None:
-            raise OSError("injected repair failure")
-
-        cow.clone_tree_payload = contaminate
-        pool._clear_fresh_seat_payload = fail_clear
-        try:
-            with isolated(root, config):
-                with pytest.raises(pool.WorktreeSeatUnavailable) as caught:
-                    pool.acquire_worktree_seat(repo, "repair-fail", base=base)
-                stuck = repo / "worktrees" / "s-1"
-                skipped = caught.value.skipped_slots
-                assert any(
-                    name == "s-1" and "operator must inspect" in reason
-                    for name, reason in skipped
-                ), skipped
-                text = str(caught.value)
-                assert "seat_preparation_failed" not in text
-                assert "repo_not_clean" not in text
-                assert stuck.is_dir()
-                assert (stuck / ".git").is_file()
-                assert (stuck / "LEAKED-COW.txt").is_file()
-                admin = _gitdir_admin(stuck)
-                assert admin.is_dir()
-                assert (admin / "gitdir").is_file()
-                assert git(stuck, "rev-parse", "--abbrev-ref", "HEAD") == (
-                    pool.seat_branch_name("repair-fail")
-                )
-                assert hook_count(log, stuck) == 0
-                assert pool._repo_clean_report(repo).clean
-                assert not any("discard" in path.name for path in stuck.parent.iterdir())
-                assert not (repo / "worktrees" / "s-2").exists()
-        finally:
-            cow.clone_tree_payload = real_clone
-            pool._clear_fresh_seat_payload = real_clear
-
-
 def test_undeletable_checkout_stays_put_and_keeps_the_repo_clean() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -1885,9 +1843,12 @@ def test_undeletable_checkout_stays_put_and_keeps_the_repo_clean() -> None:
                 raise OSError("injected clone failure")
             return real_clone(src, dst, **kwargs)
 
-        cow.clone_tree_payload = contaminate
         try:
             with isolated(root, config):
+                assert cow.prepare_for_new_seat(
+                    repo, base_commit=base, pattern=PATTERN_TEXT
+                ) is None
+                cow.clone_tree_payload = contaminate
                 with pytest.raises(pool.WorktreeSeatUnavailable) as caught:
                     pool.acquire_worktree_seat(repo, "uchg-checkout", base=base)
                 stuck = repo / "worktrees" / "s-1"
@@ -1898,7 +1859,7 @@ def test_undeletable_checkout_stays_put_and_keeps_the_repo_clean() -> None:
                 assert (admin / "gitdir").is_file()
                 assert not (repo / "worktrees" / "s-2").exists()
                 text = str(caught.value)
-                assert "operator must inspect" in text
+                assert "injected clone failure" in text
                 assert "repo_not_clean" not in text
                 assert "prune" not in text
                 assert pool._repo_clean_report(repo).clean
@@ -1909,7 +1870,7 @@ def test_undeletable_checkout_stays_put_and_keeps_the_repo_clean() -> None:
                 _chflags(path, "nouchg")
 
 
-def test_undeletable_admin_file_repairs_the_same_seat() -> None:
+def test_undeletable_admin_file_keeps_failed_cow_seat_for_inspection() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -1930,23 +1891,23 @@ def test_undeletable_admin_file_repairs_the_same_seat() -> None:
                 raise OSError("injected clone failure")
             return real_clone(src, dst, **kwargs)
 
-        cow.clone_tree_payload = contaminate
         try:
             with isolated(root, config):
-                lease = pool.acquire_worktree_seat(repo, "uchg-admin", base=base)
-                try:
-                    assert lease.path.name == "s-1"
-                    _assert_plain_fallback(repo, lease, base, "clone-copy-failed")
-                    admin = _gitdir_admin(lease.path)
-                    assert admin.is_dir()
-                    assert (admin / "gitdir").is_file()
-                    assert (admin / "commondir").is_file()
-                    assert pool._repo_clean_report(repo).clean
-                    assert not any(
-                        "discard" in path.name for path in lease.path.parent.iterdir()
-                    )
-                finally:
-                    lease.release()
+                assert cow.prepare_for_new_seat(
+                    repo, base_commit=base, pattern=PATTERN_TEXT
+                ) is None
+                cow.clone_tree_payload = contaminate
+                with pytest.raises(pool.WorktreeSeatUnavailable) as caught:
+                    pool.acquire_worktree_seat(repo, "uchg-admin", base=base)
+                assert "operator must inspect" in str(caught.value)
+                stuck = repo / "worktrees" / "s-1"
+                admin = _gitdir_admin(stuck)
+                assert stuck.is_dir() and (stuck / "LEAKED-COW.txt").is_file()
+                assert admin.is_dir()
+                assert (admin / "gitdir").is_file()
+                assert (admin / "commondir").is_file()
+                assert pool._repo_clean_report(repo).clean
+                assert not any("discard" in path.name for path in stuck.parent.iterdir())
         finally:
             cow.clone_tree_payload = real_clone
             for path in flagged:
@@ -2055,7 +2016,7 @@ def test_conversion_config_ignores_git_config_but_keeps_count_overrides() -> Non
                     os.environ[key] = value
 
 
-def test_template_config_change_during_checkout_uses_plain_bytes() -> None:
+def test_template_config_change_during_checkout_fails_closed() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -2065,35 +2026,28 @@ def test_template_config_change_during_checkout_uses_plain_bytes() -> None:
         git(repo, "commit", "-m", "use core.eol for text")
         base = git(repo, "rev-parse", "HEAD")
         git(repo, "config", "core.eol", "lf")
-        real_git = cow._git_ok
-        real_materialize = cow._materialize_sparse_payload
+        real_clone = cow.clone_tree_payload
 
-        def change_before_checkout(cwd, *args, **kwargs):
-            if args[-2:] == ("checkout-index", "--all"):
+        def change_during_clone(src, dst, **kwargs):
+            result = real_clone(src, dst, **kwargs)
+            if dst.name.startswith("s-"):
                 git(repo, "config", "core.eol", "crlf")
-            return real_git(cwd, *args, **kwargs)
-
-        def restore_after_materialization(*args, **kwargs):
-            try:
-                return real_materialize(*args, **kwargs)
-            finally:
-                git(repo, "config", "core.eol", "lf")
+            return result
 
         config = write_config(root, repo, pattern, cow=True)
         with isolated(root, config), pytest.MonkeyPatch.context() as patch:
-            patch.setattr(cow, "_git_ok", change_before_checkout)
-            patch.setattr(cow, "_materialize_sparse_payload", restore_after_materialization)
-            with pool.acquire_worktree_seat(repo, "racy-template", base=base) as lease:
-                _assert_plain_fallback(
-                    repo, lease, base, "conversion:checkout-config-changed",
-                )
-                manual = root / "manual"
-                plain_sparse_seat(repo, manual, "plain-racy-template", base, pattern)
-                assert_same_seat(lease.path, manual, base)
-                assert (lease.path / "included.txt").read_bytes() == b"keep me\n"
+            assert cow.prepare_for_new_seat(
+                repo, base_commit=base, pattern=PATTERN_TEXT
+            ) is None
+            patch.setattr(cow, "clone_tree_payload", change_during_clone)
+            _assert_cow_population_failure(
+                lambda: pool.acquire_worktree_seat(
+                    repo, "racy-template", base=base
+                ),
+            )
 
 
-def test_seat_config_change_during_checkout_uses_plain_bytes() -> None:
+def test_seat_config_change_during_checkout_fails_closed() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -2113,17 +2067,12 @@ def test_seat_config_change_during_checkout_uses_plain_bytes() -> None:
         config = write_config(root, repo, pattern, cow=True)
         with isolated(root, config), pytest.MonkeyPatch.context() as patch:
             patch.setattr(cow, "prime_sparse_worktree", change_after_prime)
-            with pool.acquire_worktree_seat(repo, "racy-seat", base=base) as lease:
-                _assert_plain_fallback(
-                    repo, lease, base, "conversion:checkout-config-changed",
-                )
-                manual = root / "manual"
-                plain_sparse_seat(repo, manual, "plain-racy-seat", base, pattern)
-                assert_same_seat(lease.path, manual, base)
-                assert (lease.path / "included.txt").read_bytes() == b"keep me\r\n"
+            _assert_cow_population_failure(
+                lambda: pool.acquire_worktree_seat(repo, "racy-seat", base=base),
+            )
 
 
-def test_context_mismatch_keeps_ready_generation() -> None:
+def test_legacy_template_context_rebuilds_before_dispatch_seat() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         repo, base, pattern = make_sparse_repo(root)
@@ -2139,21 +2088,51 @@ def test_context_mismatch_keeps_ready_generation() -> None:
                 old_generation = (profile / "current").read_text(encoding="utf-8").strip()
                 meta_path = profile / "gens" / old_generation / "meta.json"
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                meta.pop("checkout_config")
-                broken_meta = json.dumps(meta).encode("utf-8")
-                meta_path.write_bytes(broken_meta)
+                legacy_meta = {
+                    key: meta[key]
+                    for key in (
+                        "version",
+                        "commit",
+                        "profile_digest",
+                        "core.precomposeUnicode",
+                        "core.symlinks",
+                    )
+                }
+                assert "git_build" not in legacy_meta
+                meta_path.write_text(json.dumps(legacy_meta), encoding="utf-8")
+                failure_path = cow._template_build_failure_path(profile, base)
+                failure_path.parent.mkdir(parents=True, exist_ok=True)
+                failure_path.write_text(json.dumps({
+                    "commit": base,
+                    "failed_at": time.time(),
+                    "reason": "template-seed-context: conversion:template-git",
+                    "source_generation": old_generation,
+                }))
 
-                reason = cow.prepare_for_new_seat(
-                    repo, base_commit=base, pattern=PATTERN_TEXT
+                with pool.acquire_worktree_seat(
+                    repo, "unverified-legacy-template", base=base
+                ) as lease:
+                    plain = cow.read_seat_cow_report(lease.path)
+                    assert plain is not None and plain["population"] == "plain"
+                assert (profile / "current").read_text().strip() == old_generation
+
+                cow.refresh_templates_to_head(repo)
+                with pool.acquire_worktree_seat(
+                    repo, "refreshed-template-context", base=base
+                ) as lease:
+                    report = cow.read_seat_cow_report(lease.path)
+                    assert report is not None and report["population"] == "cow"
+                current = (profile / "current").read_text(encoding="utf-8").strip()
+                fresh_meta = json.loads(
+                    (profile / "gens" / current / "meta.json").read_text(
+                        encoding="utf-8"
+                    )
                 )
-                assert reason == "template-seed-context: conversion:template-config"
-                assert cow.retryable_failure(reason) is True
-                assert (
-                    (profile / "current").read_text(encoding="utf-8").strip()
-                    == old_generation
-                )
-                assert (profile / "gens" / old_generation).is_dir()
-                assert meta_path.read_bytes() == broken_meta
+                assert current != old_generation
+                assert fresh_meta["git_build"]
+                assert fresh_meta["seed_source"] == "fresh"
+                assert report["generation"] == current
+                assert not failure_path.exists()
 
 
 def test_attribute_diff_error_fails_retryably_without_retiring_parent() -> None:
@@ -2224,6 +2203,7 @@ def test_repo_wide_text_eol_cow_seat_matches_fresh_checkout() -> None:
         config = write_config(root, repo, pattern, cow=True)
         manual = root / "manual"
         with isolated(root, config):
+            cow.refresh_templates_to_head(repo)
             lease = pool.acquire_worktree_seat(repo, "text-lf-bytes", base=base)
             try:
                 plain_sparse_seat(repo, manual, "plain-text-lf", base, pattern)
@@ -2259,7 +2239,7 @@ def test_repo_wide_text_eol_cow_seat_matches_fresh_checkout() -> None:
                 lease.release()
 
 
-def test_template_git_mismatch_falls_back_to_fresh_checkout() -> None:
+def test_template_git_mismatch_fails_closed() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -2272,14 +2252,248 @@ def test_template_git_mismatch_falls_back_to_fresh_checkout() -> None:
             meta = json.loads(meta_path.read_text())
             meta["git_build"] = "different Git build"
             meta_path.write_text(json.dumps(meta))
-            lease = pool.acquire_worktree_seat(repo, "git-build-mismatch", base=base)
-            try:
-                _assert_plain_fallback(repo, lease, base, "conversion:template-git")
-                manual = root / "manual"
-                plain_sparse_seat(repo, manual, "manual-git-build-mismatch", base, pattern)
-                assert_same_seat(lease.path, manual, base)
-            finally:
-                lease.release()
+            _assert_cow_population_failure(
+                lambda: pool.acquire_worktree_seat(
+                    repo, "git-build-mismatch", base=base
+                ),
+            )
+
+
+def _prepare_template_in_child(
+    repo: Path, base_commit: str, pattern: str
+) -> str:
+    """Model a second dispatch publishing an uncached generation."""
+    replacement = git(
+        repo, "commit-tree", f"{base_commit}^{{tree}}", "-p", base_commit,
+        "-m", "publish concurrent seat template",
+    )
+    code = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
+        "from pathlib import Path\n"
+        "import goalflight_seat_cow as cow\n"
+        f"reason = cow.prepare_for_new_seat(Path({str(repo)!r}), "
+        f"base_commit={replacement!r}, pattern={pattern!r}, force_refresh=True)\n"
+        "if reason is not None:\n"
+        "    raise SystemExit(reason)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+    return replacement
+
+
+def test_no_template_rebuild_pins_generation_while_current_changes() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        require_clonefile(root)
+        repo, base, pattern = make_sparse_repo(root)
+        config = write_config(root, repo, pattern, cow=True)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(cow, "_template_refresh_fraction", lambda _root: 0.0)
+            patch.setenv("HOME", str(root / "home"))
+            with isolated(root, config):
+                assert not pool._remint_cow_flag_path().exists()
+                assert cow.prepare_for_new_seat(
+                    repo,
+                    base_commit=base,
+                    pattern=PATTERN_TEXT,
+                    force_refresh=True,
+                ) is None
+                digest = cow.profile_digest(PATTERN_TEXT)
+                profile = cow.profile_dir(repo, digest)
+                initial_id = (profile / "current").read_text().strip()
+                initial_meta = json.loads(
+                    (profile / "gens" / initial_id / "meta.json").read_text()
+                )
+                assert initial_meta["commit"] == base
+
+                (repo / "later.txt").write_text(
+                    "later\n" + "x" * 4096, encoding="utf-8"
+                )
+                git(repo, "add", "--", "later.txt")
+                git(repo, "commit", "-m", "advance template")
+                later = git(repo, "rev-parse", "HEAD")
+                cow.refresh_templates_to_head(repo)
+
+                seat = root / "seat"
+                git(
+                    repo,
+                    "worktree",
+                    "add",
+                    "--no-checkout",
+                    "--detach",
+                    str(seat),
+                    later,
+                )
+                real_clone = cow.clone_tree_payload
+                replacement: dict[str, str] = {}
+
+                def replace_current_before_seed(
+                    source: Path, destination: Path, **kwargs
+                ) -> str:
+                    if destination.resolve() == seat.resolve() and not replacement:
+                        pinned_id = (profile / "current").read_text().strip()
+                        pinned_meta = json.loads(
+                            (profile / "gens" / pinned_id / "meta.json").read_text()
+                        )
+                        assert pinned_meta["commit"] == later
+                        reused = cow.prepare_for_new_seat(
+                            repo,
+                            base_commit=later,
+                            pattern=PATTERN_TEXT,
+                            force_refresh=True,
+                            _acquire_generation=True,
+                        )
+                        assert isinstance(reused, cow._Generation)
+                        try:
+                            assert reused.gen_id == pinned_id
+                        finally:
+                            reused.release()
+                        assert (profile / "current").read_text().strip() == pinned_id
+                        assert cow.generation_payload(
+                            repo, digest, pinned_id
+                        ).is_dir()
+
+                        replacement_commit = _prepare_template_in_child(repo, base, PATTERN_TEXT)
+                        new_current = (profile / "current").read_text().strip()
+                        new_meta = json.loads(
+                            (profile / "gens" / new_current / "meta.json").read_text()
+                        )
+                        assert new_current != pinned_id
+                        assert new_meta["commit"] == replacement_commit
+                        assert cow.generation_payload(
+                            repo, digest, pinned_id
+                        ).is_dir()
+                        replacement["pinned"] = pinned_id
+                        replacement["current"] = new_current
+                    return real_clone(source, destination, **kwargs)
+
+                patch.setattr(cow, "clone_tree_payload", replace_current_before_seed)
+                report = cow.prime_sparse_worktree(
+                    repo,
+                    seat,
+                    base_commit=later,
+                    pattern=PATTERN_TEXT,
+                )
+
+                assert report["population"] == "cow"
+                assert report["generation"] == replacement["pinned"]
+                assert report["template_commit"] == later
+                assert (
+                    (profile / "current").read_text().strip()
+                    == replacement["current"]
+                )
+                assert git(seat, "rev-parse", "HEAD") == later
+                assert (
+                    (seat / "included.txt").read_text(encoding="utf-8")
+                    == "keep me\n"
+                )
+
+
+def test_overlay_prime_keeps_caller_and_clone_generations_alive() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        require_clonefile(root)
+        repo, base, pattern = make_sparse_repo(root)
+        config = write_config(root, repo, pattern, cow=True)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(cow, "_template_refresh_fraction", lambda _root: 0.0)
+            home = root / "home"
+            patch.setenv("HOME", str(home))
+            with isolated(root, config):
+                assert not pool._remint_cow_flag_path().exists()
+                assert cow.prepare_for_new_seat(
+                    repo, base_commit=base, pattern=PATTERN_TEXT,
+                    force_refresh=True,
+                ) is None
+                digest = cow.profile_digest(PATTERN_TEXT)
+                profile = cow.profile_dir(repo, digest)
+                held = cow.open_usable_generation(
+                    repo, base_commit=base, pattern=PATTERN_TEXT
+                )
+                assert held is not None
+                try:
+                    (repo / "later.txt").write_text(
+                        "later\n" + "x" * 4096, encoding="utf-8"
+                    )
+                    git(repo, "add", "--", "later.txt")
+                    git(repo, "commit", "-m", "advance overlay template")
+                    later = git(repo, "rev-parse", "HEAD")
+                    cow.refresh_templates_to_head(repo)
+                    seat = root / "seat"
+                    git(
+                        repo,
+                        "worktree",
+                        "add",
+                        "--no-checkout",
+                        "--detach",
+                        str(seat),
+                        later,
+                    )
+                    real_clone = cow.clone_tree_payload
+                    rebuilt: dict[str, str] = {}
+
+                    def change_current_during_overlay_clone(
+                        source: Path,
+                        destination: Path,
+                        *,
+                        overlay: bool = False,
+                        **kwargs,
+                    ) -> str:
+                        if destination.resolve() == seat.resolve() and overlay:
+                            pinned_id = (profile / "current").read_text().strip()
+                            assert source == cow.generation_payload(
+                                repo, digest, pinned_id
+                            )
+                            assert source.is_dir() and held.payload.is_dir()
+                            _prepare_template_in_child(repo, base, PATTERN_TEXT)
+                            assert (profile / "current").read_text().strip() != pinned_id
+                            assert source.is_dir() and held.payload.is_dir()
+                            rebuilt["prime_generation"] = pinned_id
+                            rebuilt["replacement"] = (
+                                (profile / "current").read_text().strip()
+                            )
+                        kind = real_clone(
+                            source, destination, overlay=overlay, **kwargs
+                        )
+                        if destination.resolve() == seat.resolve() and overlay:
+                            assert source.is_dir() and held.payload.is_dir()
+                        return kind
+
+                    patch.setattr(
+                        cow, "clone_tree_payload", change_current_during_overlay_clone
+                    )
+                    report = cow.prime_sparse_worktree(
+                        repo,
+                        seat,
+                        base_commit=later,
+                        pattern=PATTERN_TEXT,
+                        overlay=True,
+                        operation="reuse",
+                    )
+
+                    assert report["population"] == "cow"
+                    assert report["generation"] == rebuilt["prime_generation"]
+                    assert report["template_commit"] == later
+                    assert (
+                        (profile / "current").read_text().strip()
+                        == rebuilt["replacement"]
+                    )
+                    assert held.payload.is_dir()
+                    assert git(seat, "rev-parse", "HEAD") == later
+                    assert (seat / "later.txt").read_text(encoding="utf-8").startswith(
+                        "later\n"
+                    )
+                finally:
+                    held.release()
 
 
 def test_cow_repairs_changed_payload_path() -> None:
@@ -2306,7 +2520,148 @@ def test_cow_repairs_changed_payload_path() -> None:
                 lease.release()
 
 
-def test_attributes_change_matches_plain_seat_bytes() -> None:
+@pytest.mark.parametrize("outcome", ["remint", "timeout", "initial_report_enospc", "report_enospc"])
+def test_new_dispatch_remints_divergent_seat(
+    tmp_path: Path, monkeypatch, caplog, capsys, outcome: str,
+) -> None:
+    require_clonefile(tmp_path)
+    repo, base, pattern = make_sparse_repo(tmp_path)
+    config = write_config(tmp_path, repo, pattern, cow=True, seats=1)
+    settings = json.loads(config.read_text())
+    settings["seat_cow_remint_private_bytes"] = 64 * 1024
+    config.write_text(json.dumps(settings))
+    (repo / ".git" / "info" / "exclude").write_text("__pycache__/\n.pytest_cache\n")
+    with isolated(tmp_path, config):
+        cow.refresh_templates_to_head(repo)
+        lease = pool.acquire_worktree_seat(repo, "divergent-holder", base=base)
+        seat = lease.path
+        original = cow.read_seat_cow_report(seat)
+        assert original["population"] == "cow"
+        changed = seat / "tracked.txt"
+        changed_bytes = os.urandom(96 * 1024)
+        changed.write_bytes(changed_bytes)
+        git(seat, "commit", "-am", "diverge from template")
+        head = git(seat, "rev-parse", "HEAD")
+        cache = seat / "__pycache__" / "build.pyc"
+        cache.parent.mkdir()
+        cache.write_bytes(os.urandom(128 * 1024))
+        cache_file = seat / ".pytest_cache"
+        cache_file.write_bytes(b"ignored regular file\x00\xff")
+        seat_notes = seat / ".goal-flight" / "seat" / ".pytest_cache" / "session.json"
+        seat_notes.parent.mkdir(parents=True)
+        seat_notes.write_text('{"session": "keep"}\n')
+        untracked = seat / "untracked.txt"
+        untracked.write_text("untracked work\n")
+        index = cow.linked_git_dir(seat) / "index"
+        finish_seat_holder(lease)
+
+        def refuse_resume_measurement(*_args, **_kwargs):
+            pytest.fail("resuming a seat must not measure divergence")
+
+        with monkeypatch.context() as resume_patch:
+            resume_patch.setattr(cow, "seat_private_bytes", refuse_resume_measurement)
+            resumed = pool.acquire_worktree_seat(
+                repo, "divergent-resume", base=head, reset=False, occupy_path=seat,
+            )
+            try:
+                assert resumed.path == seat
+                assert cow.read_seat_cow_report(seat) == original
+                assert cache.exists()
+                assert untracked.read_text() == "untracked work\n"
+            finally:
+                finish_seat_holder(resumed)
+
+        expected = sum(
+            dedupe._private_bytes(p)
+            for p in (changed, cache, cache_file, seat_notes, untracked, index)
+        )
+        if outcome == "timeout":
+            pid_path = tmp_path / "stalled-probe.pid"
+            stalled_probe = tmp_path / "stalled_probe.py"
+            stalled_probe.write_text(
+                "import os, time\n"
+                "from pathlib import Path\n"
+                f"Path({str(pid_path)!r}).write_text(str(os.getpid()))\n"
+                "time.sleep(60)\n"
+            )
+            monkeypatch.setattr(cow, "__file__", str(stalled_probe))
+        elif outcome in {"initial_report_enospc", "report_enospc"}:
+            write_report = cow.write_seat_cow_report
+
+            def fail_remint_report(path, report):
+                post_remint = "private_bytes_before_remint" in report
+                if report.get("operation") == "remint-on-reuse" and post_remint == (outcome == "report_enospc"):
+                    raise OSError(errno.ENOSPC, "test report disk full")
+                write_report(path, report)
+
+            monkeypatch.setattr(cow, "write_seat_cow_report", fail_remint_report)
+
+        # Reacquire at the same HEAD so a base change cannot trigger the remint.
+        with pool.acquire_worktree_seat(repo, "new-dispatch", base=head) as replacement:
+            assert replacement.path == seat
+            assert changed.read_bytes() == changed_bytes
+            assert seat_notes.read_text() == '{"session": "keep"}\n'
+            assert cache_file.read_bytes() == b"ignored regular file\x00\xff"
+            assert cache.stat().st_size == 128 * 1024
+            report = cow.read_seat_cow_report(seat)
+            if outcome == "timeout":
+                with pytest.raises(ProcessLookupError):
+                    os.kill(int(pid_path.read_text()), 0)
+                assert "private_bytes_before_remint" not in report
+                assert cache.exists()
+            else:
+                assert report["operation"] == "remint-on-reuse"
+                assert report["population"] == "cow"
+                if outcome == "report_enospc":
+                    assert "cannot write reminted seat report" in caplog.text
+                    assert "private_bytes_before_remint" not in report
+                else:
+                    assert report["private_bytes_before_remint"] == expected
+                    assert 0 <= report["private_bytes_after_remint"] < expected
+                if outcome == "initial_report_enospc":
+                    assert "evidence write failed:" in capsys.readouterr().err
+                assert git(repo, "rev-parse", f"refs/keep/seat-retired/{head}") == head
+
+
+@pytest.mark.parametrize("has_marker", [True, False])
+def test_new_dispatch_remints_plain_seat(tmp_path: Path, monkeypatch, has_marker: bool) -> None:
+    require_clonefile(tmp_path)
+    repo, base, pattern = make_sparse_repo(tmp_path)
+    config = write_config(tmp_path, repo, pattern, cow=False, seats=1)
+    with isolated(tmp_path, config):
+        lease = pool.acquire_worktree_seat(repo, "plain-holder", base=base)
+        seat = lease.path
+        if has_marker:
+            cow.write_plain_report(seat, reason="existing plain seat", pattern=PATTERN_TEXT)
+        else:
+            assert cow.read_seat_cow_report(seat) is None
+        original = cow.read_seat_cow_report(seat)
+        finish_seat_holder(lease)
+        write_config(tmp_path, repo, pattern, cow=True, seats=1)
+        cow.refresh_templates_to_head(repo)
+
+        def fail_measurement(*_args, **_kwargs):
+            pytest.fail("a plain seat does not need a private-byte measurement")
+
+        monkeypatch.setattr(cow, "seat_private_bytes", fail_measurement)
+        resumed = pool.acquire_worktree_seat(
+            repo, "plain-resume", base=base, reset=False, occupy_path=seat,
+        )
+        try:
+            assert resumed.path == seat
+            assert cow.read_seat_cow_report(seat) == original
+        finally:
+            finish_seat_holder(resumed)
+
+        with pool.acquire_worktree_seat(repo, "new-after-plain", base=base) as replacement:
+            assert replacement.path == seat
+            report = cow.read_seat_cow_report(seat)
+            assert report["population"] == "cow"
+            assert report["operation"] == "remint-on-reuse"
+            assert git(repo, "rev-parse", f"refs/keep/seat-retired/{base}") == base
+
+
+def test_attributes_change_reuse_clones_and_moves_to_target() -> None:
     for text_dir in (Path("."), Path("nested")):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2319,6 +2674,7 @@ def test_attributes_change_matches_plain_seat_bytes() -> None:
             config = write_config(root, repo, pattern, cow=True, seats=2)
             manual = root / "manual"
             with isolated(root, config):
+                assert cow.prepare_for_new_seat(repo, base_commit=template, pattern=PATTERN_TEXT) is None
                 with pool.acquire_worktree_seat(repo, "eol-template", base=template) as first:
                     assert (first.path / path).read_bytes() == b"line\n"
                     # The reset must still rewrite bytes after Git has warmed the index.
@@ -2331,12 +2687,16 @@ def test_attributes_change_matches_plain_seat_bytes() -> None:
                             assert reused.path == first.path
                             for seat in (new, reused):
                                 assert_same_seat(seat.path, manual, base)
-                                assert (seat.path / path).read_bytes() == b"line\r\n"
+                                assert (seat.path / path).read_bytes() == b"line\r\n", (
+                                    f"target bytes differ for text_dir={text_dir} "
+                                    f"seat={seat.path.name}"
+                                )
                                 report = cow.read_seat_cow_report(seat.path)
                                 assert report is not None
                                 if seat is reused:
-                                    assert report["population"] == "plain"
-                                    assert report["reason"] == "conversion:template-attributes"
+                                    assert report["population"] == "cow"
+                                    assert report["reason"] is None
+                                    assert report["base_commit"] == base
                                 else:
                                     assert report["population"] == "cow"
                                     assert report["reason"] is None
@@ -2571,9 +2931,10 @@ def test_dirty_remint_clone_repairs_from_index_and_stays_seeded() -> None:
                     return result
 
                 patch.setattr(cow, "clone_tree_payload", dirty_clone)
+                git(repo, "commit", "--allow-empty", "-m", "advance template")
                 assert cow.prepare_for_new_seat(
                     repo,
-                    base_commit=base,
+                    base_commit=git(repo, "rev-parse", "HEAD"),
                     pattern=PATTERN_TEXT,
                     force_refresh=True,
                 ) is None
@@ -2589,7 +2950,7 @@ def test_dirty_remint_clone_repairs_from_index_and_stays_seeded() -> None:
                 assert (generation / "included.txt").read_bytes() == b"keep me\n"
 
 
-def test_generation_lookup_failure_falls_back() -> None:
+def test_generation_lookup_failure_fails_closed() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -2609,22 +2970,18 @@ def test_generation_lookup_failure_falls_back() -> None:
         leases = _Leases()
         try:
             with isolated(root, config):
+                cow.refresh_templates_to_head(repo)
                 try:
                     leases.add(
                         pool.acquire_worktree_seat(repo, "lookup-origin", base=template)
                     )
                     git(repo, "commit", "--allow-empty", "-m", "ahead")
                     ahead = git(repo, "rev-parse", "HEAD")
-                    seat = leases.add(
-                        pool.acquire_worktree_seat(repo, "lookup-ahead", base=ahead)
+                    _assert_cow_population_failure(
+                        lambda: pool.acquire_worktree_seat(
+                            repo, "lookup-ahead", base=ahead
+                        ),
                     )
-                    report = cow.read_seat_cow_report(seat.path)
-                    assert report is not None
-                    assert report["population"] == "plain"
-                    assert str(report["reason"]).startswith("git-error")
-                    assert git(seat.path, "rev-parse", "HEAD") == ahead
-                    assert git(seat.path, "status", "--porcelain") == ""
-                    assert not (seat.path / EXCLUDED).exists()
                     assert calls["n"] == 2
                 finally:
                     leases.release()
@@ -2720,8 +3077,54 @@ else:
     assert "timed out" in report["reason"].lower()
 
 
+def test_late_reader_cannot_revive_superseded_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    require_clonefile(tmp_path)
+    repo, base, pattern = make_sparse_repo(tmp_path)
+    config = write_config(tmp_path, repo, pattern, cow=True)
+    flag = tmp_path / "remint-cow.flag"
+    monkeypatch.setattr(pool, "_remint_cow_flag_path", lambda: flag)
+    with isolated(tmp_path, config):
+        assert cow.prepare_for_new_seat(repo, base_commit=base, pattern=PATTERN_TEXT) is None
+        old = cow.open_usable_generation(repo, base_commit=base, pattern=PATTERN_TEXT)
+        assert old is not None
+        profile = cow.profile_dir(repo, old.digest)
+        try:
+            flag.touch()
+            assert cow.prepare_for_new_seat(
+                repo, base_commit=base, pattern=PATTERN_TEXT, force_refresh=True
+            ) is None
+            assert (profile / "current").read_text(encoding="utf-8").strip() == old.gen_id
+            flag.unlink()
+            (old.payload / "unexpected").write_text("invalid template payload\n")
+            assert cow.refresh_templates_to_head(repo) == base
+            replacement = (profile / "current").read_text(encoding="utf-8").strip()
+            assert replacement != old.gen_id
+            assert old.payload.is_dir()
+
+            (repo / "included.txt").write_bytes(b"new template" * 1024)
+            git(repo, "add", "included.txt")
+            git(repo, "commit", "-m", "publish another commit")
+            other = git(repo, "rev-parse", "HEAD")
+            assert cow.prepare_for_new_seat(repo, base_commit=other, pattern=PATTERN_TEXT) is None
+            old.touch()
+        finally:
+            old.release()
+
+        assert cow.prepare_for_new_seat(repo, base_commit=other, pattern=PATTERN_TEXT) is None
+        assert not old.payload.exists()
+        selected = cow.open_usable_generation(repo, base_commit=base, pattern=PATTERN_TEXT)
+        assert selected is not None
+        try:
+            assert selected.gen_id == replacement
+        finally:
+            selected.release()
+
+
 def test_concurrent_build_does_not_tear_a_clone() -> None:
-    with tempfile.TemporaryDirectory() as td:
+    with pytest.MonkeyPatch.context() as patch, tempfile.TemporaryDirectory() as td:
+        patch.setattr(cow, "_MAX_TEMPLATE_GENERATIONS", 1)
         root = Path(td)
         require_clonefile(root)
         repo, template, pattern = make_sparse_repo(root)
@@ -2772,73 +3175,80 @@ def test_concurrent_build_does_not_tear_a_clone() -> None:
             assert not held_lock.exists()
 
 
-def test_refresh_failure_repairs_in_place() -> None:
+def test_persistent_index_refresh_failure_fails_closed() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
         repo, base, pattern = make_sparse_repo(root)
         config = write_config(root, repo, pattern, cow=True)
-        real = pool._git_proc
+        real = cow._git_bytes
 
-        def fail_refresh(cwd, *args, **kwargs):
-            if "update-index" in args:
+        def fail_status(cwd, *args, **kwargs):
+            if "status" in args and cow.linked_git_dir(cwd) is not None:
                 return subprocess.CompletedProcess(
                     args=["git", *args],
                     returncode=2,
-                    stdout="",
-                    stderr="injected refresh failure",
+                    stdout=b"",
+                    stderr=b"injected status failure",
                 )
             return real(cwd, *args, **kwargs)
 
-        pool._git_proc = fail_refresh
         try:
             with isolated(root, config):
-                lease = pool.acquire_worktree_seat(repo, "refresh-fail", base=base)
-                try:
-                    assert lease.path.name == "s-1"
-                    _assert_plain_fallback(repo, lease, base, "git-error")
-                    manual = root / "manual"
-                    plain_sparse_seat(repo, manual, "manual-refresh", base, pattern)
-                    assert_same_seat(lease.path, manual, base)
-                    assert pool._repo_clean_report(repo).clean
-                finally:
-                    lease.release()
+                assert cow.prepare_for_new_seat(
+                    repo, base_commit=base, pattern=PATTERN_TEXT
+                ) is None
+                cow._git_bytes = fail_status
+                _assert_cow_population_failure(
+                    lambda: pool.acquire_worktree_seat(
+                        repo, "refresh-fail", base=base
+                    ),
+                )
         finally:
-            pool._git_proc = real
+            cow._git_bytes = real
 
 
-def test_failing_post_checkout_hook_runs_once() -> None:
+def test_sparse_population_disables_fsmonitor() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
         repo, base, pattern = make_sparse_repo(root)
-        log = install_hook(
-            root,
-            repo,
-            "#!/bin/sh\n"
-            + f"printf '%s\\n' \"$PWD\" >> {shlex.quote(str(root / 'hook.log'))}\n"
-            + "exit 1\n",
-        )
-        config = write_config(root, repo, pattern, cow=True, seats=4)
+        config = write_config(root, repo, pattern, cow=True)
+        monitor = root / "monitor"
+        marker = root / "monitor-ran"
+        monitor.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\n", encoding="utf-8")
+        monitor.chmod(0o755)
+        git(repo, "config", "core.fsmonitor", str(monitor))
         with isolated(root, config):
-            with pytest.raises(pool.WorktreeSeatUnavailable) as caught:
-                pool.acquire_worktree_seat(repo, "hook-fail", base=base)
-            stuck = repo / "worktrees" / "s-1"
-            assert stuck.is_dir()
-            assert (stuck / ".git").is_file()
-            assert hook_count(log, stuck) == 1
-            assert any(
-                name == "s-1" and "operator must inspect" in reason
-                for name, reason in caught.value.skipped_slots
-            )
-            text = str(caught.value)
-            assert "seat_preparation_failed" not in text
-            assert "repo_not_clean" not in text
-            assert pool._repo_clean_report(repo).clean
-            assert not any("discard" in path.name for path in stuck.parent.iterdir())
+            cow.refresh_templates_to_head(repo)
+            lease = pool.acquire_worktree_seat(repo, "skip-monitor", base=base)
+            try:
+                assert cow.read_seat_cow_report(lease.path)["population"] == "cow"
+                assert not marker.exists()
+                git(lease.path, "status", "--porcelain")
+                assert marker.exists()
+            finally:
+                lease.release()
 
 
-def test_verification_failure_falls_back_to_full_seat() -> None:
+def test_sparse_population_skips_post_checkout_hook() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        require_clonefile(root)
+        repo, base, pattern = make_sparse_repo(root)
+        install_hook(root, repo, "#!/bin/sh\ntouch hook-created\n")
+        config = write_config(root, repo, pattern, cow=True)
+        with isolated(root, config):
+            cow.refresh_templates_to_head(repo)
+            lease = pool.acquire_worktree_seat(repo, "skip-hook", base=base)
+            try:
+                assert not (lease.path / "hook-created").exists()
+                assert not git(lease.path, "status", "--porcelain")
+            finally:
+                lease.release()
+
+
+def test_verification_failure_retries_with_a_fresh_template_clone() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -2853,14 +3263,12 @@ def test_verification_failure_falls_back_to_full_seat() -> None:
         state = {"status": 0, "checkout": 0}
 
         def fail_first_status(cwd, *args, **kwargs):
-            if (
-                len(args) >= 3
-                and args[0] == "-c"
-                and args[2] == "checkout"
-                and "worktrees" in str(cwd)
-            ):
+            command = args
+            while command[:1] == ("-c",):
+                command = command[2:]
+            if command[:1] == ("checkout",) and "worktrees" in str(cwd):
                 state["checkout"] += 1
-            if args == ("status", "--porcelain") and "worktrees" in str(cwd):
+            if command[:2] == ("status", "--porcelain") and "worktrees" in str(cwd):
                 state["status"] += 1
                 if state["status"] == 1:
                     raise pool.WorktreeSeatError("injected verification failure")
@@ -2869,18 +3277,16 @@ def test_verification_failure_falls_back_to_full_seat() -> None:
         pool._git = fail_first_status
         try:
             with isolated(root, config):
+                cow.refresh_templates_to_head(repo)
                 lease = pool.acquire_worktree_seat(repo, "verify-fail", base=base)
                 try:
                     assert git(lease.path, "rev-parse", "HEAD") == base
                     assert not git(lease.path, "status", "--porcelain")
-                    assert "S " not in git(lease.path, "ls-files", "-t")
-                    assert (
-                        lease.path / "docs-private" / "build" / "remote-pytest" / "evidence.txt"
-                    ).is_file()
+                    assert "S " in git(lease.path, "ls-files", "-t")
                     report = cow.read_seat_cow_report(lease.path)
-                    assert report is not None and report["population"] == "plain"
-                    assert state["checkout"] == 2
-                    assert hook_count(log, lease.path) == 2
+                    assert report is not None and report["population"] == "cow"
+                    assert state["checkout"] == 0
+                    assert hook_count(log, lease.path) == 0
                 finally:
                     lease.release()
                 assert pool._repo_clean_report(repo).clean
@@ -2888,7 +3294,7 @@ def test_verification_failure_falls_back_to_full_seat() -> None:
             pool._git = real
 
 
-def test_persistent_checkout_failure_skips_without_removing_the_seat() -> None:
+def test_cow_population_never_runs_a_plain_checkout() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -2896,40 +3302,32 @@ def test_persistent_checkout_failure_skips_without_removing_the_seat() -> None:
         config = write_config(root, repo, pattern, cow=True, seats=4)
         real = pool._git
 
-        def always_fail(cwd, *args, **kwargs):
+        checkout_calls = []
+
+        def reject_checkout(cwd, *args, **kwargs):
             if (
-                len(args) >= 3
-                and args[0] == "-c"
-                and args[2] == "checkout"
+                "checkout" in args
                 and "worktrees" in str(cwd)
             ):
-                raise pool.WorktreeSeatError("injected checkout failure")
+                checkout_calls.append(tuple(args))
+                raise AssertionError("CoW population attempted a plain checkout")
             return real(cwd, *args, **kwargs)
 
-        pool._git = always_fail
+        pool._git = reject_checkout
         try:
             with isolated(root, config):
-                with pytest.raises(pool.WorktreeSeatUnavailable) as caught:
-                    pool.acquire_worktree_seat(repo, "checkout-stuck", base=base)
-                stuck = repo / "worktrees" / "s-1"
-                assert stuck.is_dir()
-                assert (stuck / ".git").is_file()
-                admin = _gitdir_admin(stuck)
-                assert (admin / "gitdir").is_file()
-                text = str(caught.value)
-                assert "seat_preparation_failed" not in text
-                assert "repo_not_clean" not in text
-                assert any(
-                    "operator must inspect" in reason
-                    for _name, reason in caught.value.skipped_slots
-                )
-                assert pool._repo_clean_report(repo).clean
-                assert not any("discard" in path.name for path in stuck.parent.iterdir())
+                cow.refresh_templates_to_head(repo)
+                with pool.acquire_worktree_seat(repo, "no-plain-checkout", base=base) as lease:
+                    assert git(lease.path, "rev-parse", "HEAD") == base
+                    assert git(lease.path, "status", "--porcelain") == ""
+                    report = cow.read_seat_cow_report(lease.path)
+                    assert report is not None and report["population"] == "cow"
+                assert checkout_calls == []
         finally:
             pool._git = real
 
 
-def test_info_attributes_filter_uses_plain() -> None:
+def test_info_attributes_filter_fails_closed() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -2941,25 +3339,13 @@ def test_info_attributes_filter_uses_plain() -> None:
         (info / "attributes").write_text("*.txt filter=mark\n", encoding="utf-8")
         git(repo, "config", "filter.mark.smudge", "sed 's/^/MARK:/'")
         git(repo, "config", "filter.mark.clean", "sed 's/^MARK://'")
-        manual = root / "manual"
-        leases = _Leases()
         with isolated(root, config):
-            try:
-                seat = leases.add(
-                    pool.acquire_worktree_seat(repo, "info-filter", base=base)
-                )
-                plain_sparse_seat(repo, manual, "manual-info", base, pattern)
-                assert_same_seat(seat.path, manual, base)
-                assert (seat.path / "included.txt").read_bytes().startswith(b"MARK:")
-                report = cow.read_seat_cow_report(seat.path)
-                assert report is not None
-                assert report["population"] == "plain"
-                assert str(report["reason"]).startswith("conversion:filter")
-            finally:
-                leases.release()
+            _assert_cow_population_failure(
+                lambda: pool.acquire_worktree_seat(repo, "info-filter", base=base),
+            )
 
 
-def test_filter_named_unspecified_uses_plain() -> None:
+def test_filter_named_unspecified_fails_closed() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -2971,22 +3357,12 @@ def test_filter_named_unspecified_uses_plain() -> None:
         git(repo, "config", "filter.unspecified.smudge", "sed 's/^/SMUDGE:/'")
         git(repo, "config", "filter.unspecified.clean", "sed 's/^SMUDGE://'")
         config = write_config(root, repo, pattern, cow=True)
-        manual = root / "manual"
-        leases = _Leases()
         with isolated(root, config):
-            try:
-                seat = leases.add(
-                    pool.acquire_worktree_seat(repo, "filter-unspecified", base=base)
-                )
-                plain_sparse_seat(repo, manual, "manual-unspecified", base, pattern)
-                assert_same_seat(seat.path, manual, base)
-                assert (seat.path / "included.txt").read_bytes().startswith(b"SMUDGE:")
-                report = cow.read_seat_cow_report(seat.path)
-                assert report is not None
-                assert report["population"] == "plain"
-                assert str(report["reason"]).startswith("conversion:filter")
-            finally:
-                leases.release()
+            _assert_cow_population_failure(
+                lambda: pool.acquire_worktree_seat(
+                    repo, "filter-unspecified", base=base
+                ),
+            )
 
 
 def test_global_attributes_eol_uses_cow() -> None:
@@ -3005,6 +3381,7 @@ def test_global_attributes_eol_uses_cow() -> None:
         try:
             with isolated(root, config):
                 try:
+                    cow.refresh_templates_to_head(repo)
                     seat = leases.add(
                         pool.acquire_worktree_seat(repo, "global-eol", base=base)
                     )
@@ -3014,6 +3391,17 @@ def test_global_attributes_eol_uses_cow() -> None:
                     report = cow.read_seat_cow_report(seat.path)
                     assert report is not None
                     assert report["population"] == "cow"
+
+                    (xdg / "git" / "attributes").write_text("*.txt eol=lf\n", encoding="utf-8")
+                    changed = leases.add(
+                        pool.acquire_worktree_seat(repo, "changed-global-eol", base=base)
+                    )
+                    changed_report = cow.read_seat_cow_report(changed.path)
+                    assert changed_report is not None and changed_report["population"] == "plain"
+                    assert changed_report["reason"] == "conversion:template-attributes"
+                    profile = cow.profile_dir(repo, report["profile_digest"])
+                    assert (profile / "current").read_text().strip() == report["generation"]
+                    assert (changed.path / "included.txt").read_bytes() == b"keep me\n"
                 finally:
                     leases.release()
         finally:
@@ -3023,34 +3411,41 @@ def test_global_attributes_eol_uses_cow() -> None:
                 os.environ["XDG_CONFIG_HOME"] = prior
 
 
-def test_autocrlf_uses_plain_checkout_for_new_and_reused_seats() -> None:
+def test_autocrlf_change_fails_closed_for_new_and_reused_seats() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
         repo, base, pattern = make_sparse_repo(root)
         config = write_config(root, repo, pattern, cow=True, seats=2)
-        manual = root / "manual"
         with isolated(root, config):
-            with pool.acquire_worktree_seat(repo, "before-autocrlf", base=base) as first:
-                assert (first.path / "included.txt").read_bytes() == b"keep me\n"
-                git(repo, "config", "core.autocrlf", "true")
-                assert git(first.path, "status", "--porcelain") == ""
-                plain_sparse_seat(repo, manual, "manual-autocrlf", base, pattern)
-                with pool.acquire_worktree_seat(repo, "autocrlf", base=base) as new:
-                    assert new.created
-                    finish_seat_holder(first)
-                    with pool.acquire_worktree_seat(repo, "reuse-autocrlf", base=base) as reused:
-                        assert reused.path == first.path
-                        for seat in (new, reused):
-                            assert_same_seat(seat.path, manual, base)
-                            assert (seat.path / "included.txt").read_bytes() == b"keep me\r\n"
-                            report = cow.read_seat_cow_report(seat.path)
-                            assert report is not None
-                            assert report["population"] == "plain"
-                            assert report["reason"] == "conversion:autocrlf"
+            cow.refresh_templates_to_head(repo)
+            first = pool.acquire_worktree_seat(repo, "before-autocrlf", base=base)
+            assert (first.path / "included.txt").read_bytes() == b"keep me\n"
+            git(repo, "config", "core.autocrlf", "true")
+            assert pool.seat_cow_enabled(repo)
+            assert cow._config_get(
+                repo, "core.autocrlf", value_type="bool-or-str"
+            ) == "true"
+            with pytest.raises(cow.CowFallback, match="conversion:autocrlf"):
+                cow._checkout_config(repo)
+            (repo / "included.txt").write_text("changed after config\n", encoding="utf-8")
+            git(repo, "add", "included.txt")
+            git(repo, "commit", "-m", "advance checkout target")
+            target = git(repo, "rev-parse", "HEAD")
+            _assert_cow_population_failure(
+                lambda: pool.acquire_worktree_seat(
+                    repo, "autocrlf-new", base=target
+                ),
+            )
+            finish_seat_holder(first)
+            _assert_cow_population_failure(
+                lambda: pool.acquire_worktree_seat(
+                    repo, "autocrlf-reuse", base=target
+                ),
+            )
 
 
-def test_attr_tree_uses_plain() -> None:
+def test_attr_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -3064,22 +3459,10 @@ def test_attr_tree_uses_plain() -> None:
         base = git(repo, "rev-parse", "HEAD")
         git(repo, "config", "attr.tree", attr)
         config = write_config(root, repo, pattern, cow=True)
-        manual = root / "manual"
-        leases = _Leases()
         with isolated(root, config):
-            try:
-                seat = leases.add(
-                    pool.acquire_worktree_seat(repo, "attr-tree", base=base)
-                )
-                plain_sparse_seat(repo, manual, "manual-attr-tree", base, pattern)
-                assert_same_seat(seat.path, manual, base)
-                assert (seat.path / "included.txt").read_bytes() == b"keep me\r\n"
-                report = cow.read_seat_cow_report(seat.path)
-                assert report is not None
-                assert report["population"] == "plain"
-                assert str(report["reason"]).startswith("conversion:attr-tree")
-            finally:
-                leases.release()
+            _assert_cow_population_failure(
+                lambda: pool.acquire_worktree_seat(repo, "attr-tree", base=base),
+            )
 
 
 def test_quoted_attribute_uses_cow() -> None:
@@ -3098,6 +3481,7 @@ def test_quoted_attribute_uses_cow() -> None:
         leases = _Leases()
         with isolated(root, config):
             try:
+                cow.refresh_templates_to_head(repo)
                 seat = leases.add(
                     pool.acquire_worktree_seat(repo, "quoted-attr", base=base)
                 )
@@ -3125,6 +3509,7 @@ def test_bare_cr_attribute_separator_uses_cow() -> None:
         leases = _Leases()
         with isolated(root, config):
             try:
+                cow.refresh_templates_to_head(repo)
                 seat = leases.add(
                     pool.acquire_worktree_seat(repo, "bare-cr", base=base)
                 )
@@ -3160,6 +3545,7 @@ def test_attributes_file_trailing_space_uses_cow() -> None:
         leases = _Leases()
         with isolated(root, config):
             try:
+                cow.refresh_templates_to_head(repo)
                 seat = leases.add(
                     pool.acquire_worktree_seat(repo, "attr-space", base=base)
                 )
@@ -3173,7 +3559,7 @@ def test_attributes_file_trailing_space_uses_cow() -> None:
                 leases.release()
 
 
-def test_includeif_symlinks_false_uses_plain() -> None:
+def test_includeif_symlinks_false_fails_closed() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -3187,34 +3573,16 @@ def test_includeif_symlinks_false_uses_plain() -> None:
         common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
         git(repo, "config", f"includeIf.gitdir:{common}/worktrees/.path", str(extra))
         config = write_config(root, repo, pattern, cow=True)
-        manual = root / "manual"
-        leases = _Leases()
         with isolated(root, config):
-            try:
-                seat = leases.add(
-                    pool.acquire_worktree_seat(repo, "includeif-symlinks", base=base)
-                )
-                plain_sparse_seat(repo, manual, "manual-symlinks", base, pattern)
-                assert_same_seat(seat.path, manual, base)
-                link = seat.path / "link"
-                assert link.is_file() and not link.is_symlink()
-                assert link.read_bytes() == b"included.txt"
-                report = cow.read_seat_cow_report(seat.path)
-                assert report is not None
-                assert report["population"] == "plain"
-                assert str(report["reason"]).startswith("conversion:symlinks")
-                digest = hashlib.sha256(PATTERN_TEXT.encode("utf-8")).hexdigest()
-                gen_id = (cow.profile_dir(repo, digest) / "current").read_text(
-                    encoding="utf-8"
-                ).strip()
-                template_link = cow.generation_payload(repo, digest, gen_id) / "link"
-                assert template_link.is_symlink()
-                assert os.readlink(template_link) == "included.txt"
-            finally:
-                leases.release()
+            cow.refresh_templates_to_head(repo)
+            _assert_cow_population_failure(
+                lambda: pool.acquire_worktree_seat(
+                    repo, "includeif-symlinks", base=base
+                ),
+            )
 
 
-def test_smudge_filter_config_uses_plain() -> None:
+def test_smudge_filter_config_fails_closed() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         require_clonefile(root)
@@ -3224,47 +3592,12 @@ def test_smudge_filter_config_uses_plain() -> None:
         git(repo, "commit", "-m", "mark filter attribute")
         base = git(repo, "rev-parse", "HEAD")
         config = write_config(root, repo, pattern, cow=True)
-        leases = _Leases()
         with isolated(root, config):
-            try:
-                origin = leases.add(
-                    pool.acquire_worktree_seat(repo, "smudge-origin", base=base)
-                )
-                origin_report = cow.read_seat_cow_report(origin.path)
-                assert origin_report is not None
-                assert origin_report["population"] == "plain"
-                assert str(origin_report["reason"]).startswith("conversion:filter")
-                manual_raw = root / "manual-raw"
-                plain_sparse_seat(repo, manual_raw, "manual-smudge-raw", base, pattern)
-                assert_same_seat(origin.path, manual_raw, base)
-                git(repo, "config", "filter.mark.smudge", "sed 's/^/OLD:/'")
-                git(repo, "config", "filter.mark.clean", "sed 's/^OLD://'")
-                changed = leases.add(
-                    pool.acquire_worktree_seat(repo, "smudge-old", base=base)
-                )
-                manual = root / "manual-old"
-                plain_sparse_seat(repo, manual, "manual-smudge-old", base, pattern)
-                assert_same_seat(changed.path, manual, base)
-                assert (changed.path / "included.txt").read_bytes().startswith(b"OLD:")
-                report = cow.read_seat_cow_report(changed.path)
-                assert report is not None
-                assert report["population"] == "plain"
-                assert str(report["reason"]).startswith("conversion:filter")
-                git(repo, "config", "filter.mark.smudge", "sed 's/^/NEW:/'")
-                git(repo, "config", "filter.mark.clean", "sed 's/^NEW://'")
-                renamed = leases.add(
-                    pool.acquire_worktree_seat(repo, "smudge-new", base=base)
-                )
-                manual_new = root / "manual-new"
-                plain_sparse_seat(repo, manual_new, "manual-smudge-new", base, pattern)
-                assert_same_seat(renamed.path, manual_new, base)
-                assert (renamed.path / "included.txt").read_bytes().startswith(b"NEW:")
-                later = cow.read_seat_cow_report(renamed.path)
-                assert later is not None
-                assert later["population"] == "plain"
-                assert str(later["reason"]).startswith("conversion:filter")
-            finally:
-                leases.release()
+            _assert_cow_population_failure(
+                lambda: pool.acquire_worktree_seat(
+                    repo, "smudge-filter", base=base
+                ),
+            )
 
 
 def test_missing_reader_lock_is_not_recreated() -> None:
@@ -3495,7 +3828,9 @@ def test_check_attr_never_passes_paths_on_stdin() -> None:
     argv = seen["argv"]
     assert "--stdin" not in argv, f"check-attr must not read paths from a pipe: {argv}"
     assert seen["stdin"] is cow.subprocess.DEVNULL, seen["stdin"]
-    assert argv[:2] == ["git", "check-attr"], argv
+    assert argv[:8] == [
+        "git", *cow._POPULATION_GIT_CONFIG, "-c", "submodule.recurse=false", "check-attr",
+    ], argv
     # Paths follow a literal "--" so a pathname starting with "-" is never
     # mistaken for an option.
     assert "--" in argv, argv
@@ -3557,7 +3892,7 @@ def test_checkout_attributes_returns_on_a_tree_that_deadlocked_the_pipe() -> Non
             shard.mkdir(exist_ok=True)
             (shard / f"file{index:05d}.txt").write_text(f"{index}\n", encoding="utf-8")
         git(repo, "add", "-A")
-        git(repo, "commit", "-m", "many files")
+        git(repo, "-c", "maintenance.auto=false", "commit", "-m", "many files")
         commit = git(repo, "rev-parse", "HEAD").strip()
 
         probe = (
@@ -3593,7 +3928,7 @@ def test_checkout_attributes_returns_on_a_tree_that_deadlocked_the_pipe() -> Non
 
 def main() -> None:
     tests = [
-        test_clonefile_detector_distinguishes_copy,
+        test_clonefile_clones_directory_and_dangling_symlink,
         test_check_attr_batches_bound_by_bytes_not_count,
         test_check_attr_never_passes_paths_on_stdin,
         test_checkout_attributes_returns_on_a_tree_that_deadlocked_the_pipe,
@@ -3605,59 +3940,57 @@ def main() -> None:
         test_cow_seat_matches_plain_seat,
         test_cow_checkout_modes_match_umask,
         test_cow_normalizes_symlink_and_gitlink_only_directories,
-        test_shared_repository_modes_use_plain_checkout_for_extended_values,
-        test_template_reuses_after_empty_commits_until_byte_bound,
+        test_unsupported_shared_repository_modes_fail_closed,
+        test_template_reused_across_empty_commits_and_large_diff,
         test_equal_commits_skip_byte_measurement,
         test_zero_byte_template_does_not_rebuild_repeatedly,
-        test_divergent_bases_reuse_one_generation,
+        test_divergent_bases_reuse_default_head_generation,
         test_older_base_reuses_current_generation,
-        test_stale_generation_rebuilds_before_fresh_seat_clone,
-        test_dirty_template_is_never_published,
-        test_ignored_payload_junk_falls_back_without_inheriting_it,
+        test_stale_generation_clones_and_moves_to_fresh_seat_target,
+        test_dirty_template_is_never_published_or_used_for_plain_checkout,
+        test_warm_clone_checks_tracked_status_only,
         test_flag_off_does_not_reprobe_branch,
-        test_fallback_keeps_the_seat_without_a_second_probe,
-        test_clone_failure_falls_back_without_residue,
-        test_read_tree_failure_falls_back_without_residue,
-        test_refresh_failure_repairs_in_place,
+        test_clone_failure_fails_closed_without_plain_checkout,
+        test_read_tree_failure_fails_closed_without_plain_checkout,
+        test_persistent_index_refresh_failure_fails_closed,
         test_missing_template_falls_back_without_residue,
-        test_non_apfs_falls_back_without_residue,
-        test_missing_clone_id_is_full_copy,
+        test_non_apfs_fails_closed_without_residue,
         test_flag_key_uses_resolved_repo_path,
         test_retired_profile_keeps_lock_inode_and_drops_crashed_staging,
         test_evidence_write_failure_keeps_verified_seat,
-        test_repair_failure_skips_slot_without_removing_it,
         test_undeletable_checkout_stays_put_and_keeps_the_repo_clean,
-        test_undeletable_admin_file_repairs_the_same_seat,
+        test_undeletable_admin_file_keeps_failed_cow_seat_for_inspection,
         test_working_tree_encoding_attribute_is_blocked,
         test_eol_lf_preserves_crlf_blob_on_real_checkout,
         test_conversion_config_ignores_git_config_but_keeps_count_overrides,
-        test_template_config_change_during_checkout_uses_plain_bytes,
-        test_seat_config_change_during_checkout_uses_plain_bytes,
-        test_context_mismatch_keeps_ready_generation,
+        test_template_config_change_during_checkout_fails_closed,
+        test_seat_config_change_during_checkout_fails_closed,
+        test_legacy_template_context_rebuilds_before_dispatch_seat,
         test_attribute_diff_error_fails_retryably_without_retiring_parent,
         test_repo_wide_text_eol_cow_seat_matches_fresh_checkout,
-        test_template_git_mismatch_falls_back_to_fresh_checkout,
+        test_template_git_mismatch_fails_closed,
         test_cow_repairs_changed_payload_path,
-        test_attributes_change_matches_plain_seat_bytes,
+        test_attributes_change_reuse_clones_and_moves_to_target,
         test_nested_attribute_changes_seed_and_match_fresh_checkout,
         test_root_attribute_changes_seed_and_match_fresh_checkout,
         test_parent_attribute_macros_rewrite_effective_paths,
         test_dirty_remint_clone_repairs_from_index_and_stays_seeded,
-        test_info_attributes_filter_uses_plain,
-        test_filter_named_unspecified_uses_plain,
+        test_info_attributes_filter_fails_closed,
+        test_filter_named_unspecified_fails_closed,
         test_global_attributes_eol_uses_cow,
-        test_autocrlf_uses_plain_checkout_for_new_and_reused_seats,
-        test_attr_tree_uses_plain,
+        test_autocrlf_change_fails_closed_for_new_and_reused_seats,
+        test_attr_tree_fails_closed,
         test_quoted_attribute_uses_cow,
         test_bare_cr_attribute_separator_uses_cow,
         test_attributes_file_trailing_space_uses_cow,
-        test_includeif_symlinks_false_uses_plain,
-        test_smudge_filter_config_uses_plain,
-        test_failing_post_checkout_hook_runs_once,
-        test_verification_failure_falls_back_to_full_seat,
-        test_persistent_checkout_failure_skips_without_removing_the_seat,
+        test_includeif_symlinks_false_fails_closed,
+        test_smudge_filter_config_fails_closed,
+        test_sparse_population_disables_fsmonitor,
+        test_sparse_population_skips_post_checkout_hook,
+        test_verification_failure_retries_with_a_fresh_template_clone,
+        test_cow_population_never_runs_a_plain_checkout,
         test_missing_reader_lock_is_not_recreated,
-        test_generation_lookup_failure_falls_back,
+        test_generation_lookup_failure_fails_closed,
         test_concurrent_build_does_not_tear_a_clone,
         test_measured_write_bytes_for_three_thousand_file_seat,
     ]

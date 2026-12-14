@@ -175,6 +175,7 @@ _UNFINISHED_GIT_OPERATION_PATHS = (
 # matching the separately retained dispatch scratch window. Branch and keep
 # refs preserve committed work after the checkout is reclaimed.
 RESUMABLE_TERMINAL_HORIZON_S = 24.0 * 60.0 * 60.0
+_MAX_RESUME_LINEAGE_DEPTH = 64
 
 # Ledger rows whose ``state`` / ``terminal_state`` looks settled but may still
 # name a live process. ``idle_timeout`` in particular has been observed on a
@@ -2398,6 +2399,7 @@ def check_unowned(
     read_only_allocation_lock_held: bool = False,
     exclude_dispatch_id: str | None = None,
     gc_worktree_branch: str | None = None,
+    resume_conflicts_only: bool = False,
 ) -> dict[str, str]:
     """Condition 3: no non-terminal dispatch has this path as its cwd.
 
@@ -2410,6 +2412,9 @@ def check_unowned(
     searcher itself). Do not drop this check as slow, and do not let an
     unreadable ledger collapse into a green light: an unreadable record may be
     exactly the live dispatch that owns this path, so UNKNOWN retains.
+
+    Resume revalidation can set ``resume_conflicts_only`` to require a matching
+    seat, branch, lineage, or owner identity before a pathless row blocks it.
     """
     if ledger_index is None:
         ledger_index = ledger_index_for_dir(ledger_dir)
@@ -2431,16 +2436,120 @@ def check_unowned(
         not _record_states(record) or "unreadable" in _record_states(record)
         for record in records
     )
+    if resume_conflicts_only and has_unreadable_rows:
+        return _condition(
+            UNKNOWN,
+            "dispatch ledger contains an unreadable row; cannot scope resume ownership",
+        )
+    resume_target_branch = gc_worktree_branch
+    resume_target_ids: set[str] = set()
+    records_by_dispatch_id: dict[str, dict[str, Any]] = {}
+    if resume_conflicts_only:
+        for record in records:
+            record_dispatch_id = record.get("dispatch_id")
+            if isinstance(record_dispatch_id, str) and record_dispatch_id:
+                records_by_dispatch_id.setdefault(record_dispatch_id, record)
+        if resume_target_branch is None:
+            try:
+                branch = _git(
+                    Path(path), "symbolic-ref", "--short", "HEAD",
+                    timeout=_remaining_timeout(identity_deadline),
+                    deadline=identity_deadline,
+                )
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                branch = None
+            if branch is not None and branch.returncode == 0:
+                resume_target_branch = branch.stdout.strip()
+        try:
+            seat_named_ids = _seat_named_dispatch_ids(path, project_root)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            seat_named_ids = None
+        if seat_named_ids is None:
+            return _condition(
+                UNKNOWN,
+                "resume seat branch or lock owner could not be inspected; "
+                "cannot scope dispatch ownership",
+            )
+        if seat_named_ids:
+            resume_target_ids = seat_named_ids
+        if exclude_dispatch_id:
+            resume_target_ids.add(exclude_dispatch_id)
+            resume_record = records_by_dispatch_id.get(exclude_dispatch_id)
+            lineage_ids = (
+                resume_record.get("resume_lineage_exempt_ids")
+                if isinstance(resume_record, dict)
+                else None
+            )
+            parent_id = (
+                resume_record.get("parent_dispatch_id")
+                if isinstance(resume_record, dict)
+                else None
+            )
+            visited_lineage_ids: set[str] = set()
+            while isinstance(parent_id, str) and parent_id.strip():
+                parent_id = parent_id.strip()
+                if parent_id in visited_lineage_ids:
+                    break
+                if len(visited_lineage_ids) >= _MAX_RESUME_LINEAGE_DEPTH:
+                    return _condition(
+                        UNKNOWN,
+                        "resume dispatch lineage exceeds the maximum depth; "
+                        "cannot prove no live dispatch owns this path",
+                    )
+                visited_lineage_ids.add(parent_id)
+                resume_target_ids.add(parent_id)
+                parent_record = records_by_dispatch_id.get(parent_id)
+                parent_id = (
+                    parent_record.get("parent_dispatch_id")
+                    if isinstance(parent_record, dict)
+                    else None
+                )
+            if isinstance(lineage_ids, list):
+                resume_target_ids.update(
+                    item.strip()
+                    for item in lineage_ids
+                    if isinstance(item, str) and item.strip()
+                )
+            home_owner = (
+                resume_record.get("codex_home_owner_dispatch_id")
+                if isinstance(resume_record, dict)
+                else None
+            )
+            if isinstance(home_owner, str) and home_owner.strip():
+                resume_target_ids.add(home_owner.strip())
+
+    def row_names_resume_target(record: dict[str, Any]) -> bool:
+        return (
+            _record_cwd_matches(record, path, ledger_index=ledger_index)
+            or _pathless_record_names_worktree(
+                record, path, resume_target_branch or ""
+            )
+            or any(
+                _pathless_record_names_worktree(
+                    record,
+                    path,
+                    resume_target_branch or "",
+                    lock_dispatch_id=target_id,
+                )
+                for target_id in resume_target_ids
+            )
+        )
+
     named_ids = _seat_named_dispatch_ids(path, project_root) if has_unreadable_rows else set()
     if named_ids is None:
         return _condition(
             UNKNOWN,
             "seat branch or lock owner could not be inspected while checking unreadable ledger rows",
         )
+    named_ids = named_ids or set()
     vanished_unarchived = [
         record for record in records
         if record.get("vanished_unarchived") is True
-        and str(record.get("dispatch_id") or "") in named_ids
+        and (
+            row_names_resume_target(record)
+            if resume_conflicts_only
+            else str(record.get("dispatch_id") or "") in named_ids
+        )
     ]
     vanished_owners_proven_dead = bool(vanished_unarchived) and _seat_named_owners_proven_dead(
         project_root, {str(record.get("dispatch_id")) for record in vanished_unarchived},
@@ -2467,7 +2576,10 @@ def check_unowned(
             continue
         if states and not any(state == "unreadable" for state in states):
             continue
-        if str(record.get("dispatch_id") or "") not in named_ids:
+        if resume_conflicts_only:
+            if not row_names_resume_target(record):
+                continue
+        elif str(record.get("dispatch_id") or "") not in named_ids:
             continue
         project_match = _record_project_root_matches(
             record,
@@ -2489,6 +2601,7 @@ def check_unowned(
             + "; cannot prove no live dispatch owns this path",
         )
     incomplete: list[str] = []
+    released_prelaunch_claimants: list[str] = []
     for record in records:
         if exclude_dispatch_id and record.get("dispatch_id") == exclude_dispatch_id:
             continue
@@ -2516,6 +2629,8 @@ def check_unowned(
             # that dispatch cannot own this seat; unregistered paths and
             # registered paths whose lock GC cannot take still fail closed.
             continue
+        if resume_conflicts_only and not row_names_resume_target(record):
+            continue
         project_match = _record_project_root_matches(
             record,
             project_root,
@@ -2542,7 +2657,36 @@ def check_unowned(
             and _pathless_orphan_safe(record, ledger_index)
         ):
             continue
-        incomplete.append(str(record.get("dispatch_id") or "<unknown>"))
+        dispatch_id = str(record.get("dispatch_id") or "<unknown>")
+        claimant_liveness = None
+        prelaunch_candidate = record.get("state") in {
+            "waiting_capacity",
+            "starting",
+        }
+        if prelaunch_candidate:
+            claimant_liveness = (
+                goalflight_dispatch.goalflight_capacity._prelaunch_claimant_liveness(
+                    record, record
+                )
+            )
+            if (
+                claimant_liveness == "dead"
+                and not _record_checkout_raw_values(record)
+                and goalflight_dispatch._record_proves_never_launched(
+                    record, [], allow_prepared_attempt=True
+                )
+            ):
+                released_prelaunch_claimants.append(dispatch_id)
+                continue
+        if claimant_liveness == "live":
+            detail = "claimant identity is live"
+        elif claimant_liveness == "dead":
+            detail = "claimant is dead but no-worker proof is incomplete"
+        elif prelaunch_candidate:
+            detail = "claimant identity is unverifiable"
+        else:
+            detail = "non-terminal dispatch ownership is unresolved"
+        incomplete.append(f"{dispatch_id} ({detail})")
     if incomplete:
         return _condition(
             UNKNOWN,
@@ -2632,7 +2776,14 @@ def check_unowned(
         if resumable:
             parts.append("; ".join(sorted(resumable)))
         return _condition(NO, "; ".join(parts))
-    return _condition(YES, "no non-terminal dispatch records this path")
+    reason = "no non-terminal dispatch records this path"
+    if released_prelaunch_claimants:
+        ordered = sorted(released_prelaunch_claimants)
+        preview = ", ".join(ordered[:3])
+        remainder = len(ordered) - len(ordered[:3])
+        suffix = f" (+{remainder} more)" if remainder else ""
+        reason += "; skipped proven-dead prelaunch rows: " + preview + suffix
+    return _condition(YES, reason)
 
 
 def check_pool_unlocked(
@@ -4814,8 +4965,7 @@ def classify(
             repo, path, ledger_dir=ledger_dir, ledger_index=ledger_index,
             held_lock=pool_lock, deadline=seat_deadline,
             registered_branch=(
-                str(entry.get("branch") or "")
-                if filesystem_hollow_first and hollow_seat else None
+                str(entry.get("branch") or "") if hollow_seat else None
             ),
             **census_kwargs,
         )
@@ -7850,6 +8000,7 @@ def main(
     argv: list[str] | None = None,
     *,
     goalflight_managed_only: bool = False,
+    _exclude_pool_seats: bool = False,
     _initial_ledger_index: LedgerIndex | None = None,
     deadline: float | None = None,
     _process_cwd_census: Callable[[], list[tuple[int, str]] | None] | None = None,
@@ -8006,6 +8157,17 @@ def main(
         listed if only_paths is None
         else [item for item in listed if _resolve(item["path"]) in only_paths]
     )
+    if _exclude_pool_seats:
+        managed_root = goalflight_worktree_pool.repository_worktree_root(repo).resolve()
+        candidates = [
+            item for item in candidates
+            if not (
+                Path(item["path"]).resolve().parent == managed_root
+                and goalflight_worktree_pool.is_captive_seat_name(
+                    Path(item["path"]).name
+                )
+            )
+        ]
     listed_heads = {
         str(item.get("head"))
         for item in candidates

@@ -2951,14 +2951,6 @@ async def _run_acp_dispatch_impl(
             project_root=project_root,
             dispatch_id=dispatch_id,
         )
-    elif getattr(cfg, "account", None) and getattr(cfg, "_codex_retry_home", None):
-        import goalflight_dispatch
-
-        goalflight_dispatch._refuse_walled_codex_account(
-            str(cfg.account),
-            allow_unknown=bool(getattr(cfg, "occupied_worktree_forced", False)),
-        )
-
     # Lease TTL covers the worst-case run length. Derive from idle-timeout.
     lease_ttl_s = max(int(cfg.idle_timeout or (36000 if cfg.mode == "goal" else 300)) * 4, 3600)
     codex_selected_account = getattr(cfg, "_codex_selected_account", None)
@@ -4601,12 +4593,28 @@ async def _run_acp_dispatch_impl(
                 )
             else:
                 try:
-                    codex_home, effective_account = dispatch_module.resolve_codex_home(
-                        project_root,
+                    selected_account = (
                         getattr(cfg, "_codex_selected_account", None)
-                        or getattr(cfg, "account", None),
-                        dispatch_id,
-                        model=getattr(cfg, "model", None),
+                        or getattr(cfg, "account", None)
+                    )
+                    usage_rows = (
+                        dispatch_module._codex_recent_usage_probe_rows(
+                            cfg, selected_account
+                        )
+                        if selected_account
+                        else None
+                    )
+                    codex_home, effective_account = (
+                        dispatch_module._resolve_codex_home_after_admission(
+                            project_root,
+                            selected_account,
+                            dispatch_id,
+                            model=getattr(cfg, "model", None),
+                            allow_unknown_explicit=bool(
+                                getattr(cfg, "occupied_worktree_forced", False)
+                            ),
+                            usage_rows=usage_rows,
+                        )
                     )
                 except Exception as exc:
                     recorded_home = getattr(cfg, "_codex_recorded_home", None)
@@ -4721,6 +4729,15 @@ async def _run_acp_dispatch_impl(
                 Path(str(scratch_dir)).mkdir(
                     parents=True, exist_ok=True, mode=0o700
                 )
+        except goalflight_worktree_pool.SeatPreparationDeadlineExceeded as e:
+            status_launch_admission_deferred = preserve_capacity_refusal_attempt
+            await update_status(
+                state="queued" if status_launch_admission_deferred else "failed_worktree",
+                ok=False,
+                status_launch_admission_deferred=status_launch_admission_deferred,
+                error=str(e),
+            )
+            return payload
         except Exception as e:
             # waiting_capacity already committed this attempt. Keep its ledger
             # row so the finalizer can terminalize it instead of leaving a
@@ -4728,7 +4745,10 @@ async def _run_acp_dispatch_impl(
             if getattr(cfg, "_worktree_occupancy_refused", False):
                 payload["reason"] = "worktree_occupied"
                 print(f"goalflight_acp_run: {e}", file=sys.stderr, flush=True)
-            if getattr(cfg, "_worktree_admission_refused", False):
+            if goalflight_dispatch._is_cow_preparation_refusal(e):
+                payload["reason"] = "cow_required"
+                goalflight_dispatch._emit_transient_dispatch_refusal(dispatch_id, e)
+            elif getattr(cfg, "_worktree_admission_refused", False):
                 payload["dispatch_refused"] = True
             if worktree_seat is not None:
                 goalflight_dispatch._release_unlaunched_worktree_seat(
@@ -5867,6 +5887,8 @@ def normalized_acp_dispatch_cfg(args: argparse.Namespace) -> argparse.Namespace:
 
 
 def acp_dispatch_exit_code(payload: dict) -> int:
+    if payload.get("state") == "failed_worktree" and payload.get("reason") == "cow_required":
+        return os.EX_TEMPFAIL
     if payload.get("dispatch_refused"):
         return 64
     if payload.get("state") == "failed_worktree" and payload.get("reason") == "worktree_occupied":
@@ -6254,6 +6276,7 @@ def main(argv: list[str] | None = None) -> int:
         from goalflight_dispatch import (
             DispatchUsageError,
             _admit_dispatch_disk_floor,
+            _emit_acp_seat_deadline,
             _emit_permanent_dispatch_refusal,
             _refuse_configured_model,
         )
@@ -6279,8 +6302,10 @@ def main(argv: list[str] | None = None) -> int:
     # safe wedge-detector ceiling (10h of TOTAL silence = genuinely stuck).
     cfg = normalized_acp_dispatch_cfg(args)
     payload = asyncio.run(run_acp_dispatch(cfg))
-    if getattr(cfg, "_worktree_admission_refused", False) or payload.get(
-        "dispatch_refused"
+    if _emit_acp_seat_deadline(cfg.dispatch_id, payload):
+        return 75
+    if payload.get("reason") != "cow_required" and (
+        getattr(cfg, "_worktree_admission_refused", False) or payload.get("dispatch_refused")
     ):
         reason = payload.get("error") or payload.get("reason") or (
             "worktree admission refused"

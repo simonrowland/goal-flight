@@ -29,11 +29,13 @@ IdentityInactive = Callable[[dict[str, Any], InactiveProbe], tuple[bool, str]]
 _APFS_LIB: Any = None
 _ATTR_CMNEXT_PRIVATESIZE = 0x00000008
 _FSOPT_ATTR_CMN_EXTENDED = 0x00000020
+_FSOPT_NOFOLLOW_ANY = 0x00000800
 _ACL_TYPE_EXTENDED = 0x00000100
 _RECENT_SECONDS = 10 * 60
 _PASS_BUDGET_SECONDS = 15 * 60
 # Resume waits up to 120 s for a seat, so the sweep gives one back within 60 s.
 _SEAT_BUDGET_SECONDS = 60
+_PRIVATE_BYTES_MAX_WALK_DIRS = 50_000
 _PROVENANCE_XATTR = b"com.apple.provenance"
 _SEAT_SKIP_REASONS = (
     "live", "unknown_liveness", "lock_busy", "lock_missing", "lsof_busy",
@@ -106,12 +108,12 @@ def _clone_apfs_file(source: Path, destination: Path) -> None:
         raise OSError(error, os.strerror(error), str(destination))
 
 
-def _private_bytes(path: Path) -> int:
+def _private_bytes_file(path: Path, *, nofollow: bool = False) -> int:
     attributes = _AttrList(5, 0, 0, 0, 0, 0, _ATTR_CMNEXT_PRIVATESIZE)
     buffer = ctypes.create_string_buffer(32)
     result = _apfs_library().getattrlist(
         os.fsencode(path), ctypes.byref(attributes), buffer, len(buffer),
-        _FSOPT_ATTR_CMN_EXTENDED,
+        _FSOPT_ATTR_CMN_EXTENDED | (_FSOPT_NOFOLLOW_ANY if nofollow else 0),
     )
     if result != 0:
         error = ctypes.get_errno()
@@ -122,6 +124,60 @@ def _private_bytes(path: Path) -> int:
     if value < 0:
         raise OSError(f"unknown ATTR_CMNEXT_PRIVATESIZE result for {path}")
     return value
+
+
+def _private_bytes(
+    path: Path,
+    *,
+    stop_after: int | None = None,
+    deadline: float | None = None,
+    progress: Callable[[], None] | None = None,
+) -> int:
+    """Return private bytes for one file or the regular files below a directory."""
+    try:
+        mode = path.lstat().st_mode
+    except OSError:
+        raise
+    if stat.S_ISREG(mode):
+        return _private_bytes_file(path)
+    if not stat.S_ISDIR(mode):
+        raise OSError(f"not a regular file or directory: {path}")
+
+    total = 0
+    walked_dirs = 0
+
+    def onerror(error: OSError) -> None:
+        raise error
+
+    for current, directories, files in os.walk(
+        path, topdown=True, followlinks=False, onerror=onerror,
+    ):
+        if progress is not None:
+            progress()
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("private-size scan deadline expired")
+        walked_dirs += 1
+        if walked_dirs > _PRIVATE_BYTES_MAX_WALK_DIRS:
+            raise OSError(f"private-size walk limit exceeded for {path}")
+        here = Path(current)
+        directories[:] = [
+            name for name in directories if not (here / name).is_symlink()
+        ]
+        for name in files:
+            if progress is not None:
+                progress()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("private-size scan deadline expired")
+            candidate = here / name
+            try:
+                if not stat.S_ISREG(candidate.lstat().st_mode):
+                    continue
+            except OSError:
+                raise
+            total += _private_bytes_file(candidate)
+            if stop_after is not None and total > stop_after:
+                return total
+    return total
 
 
 def _has_acl(path: Path) -> bool:
@@ -409,26 +465,47 @@ def _try_hold_seat_locks(
 
 
 def _seat_has_open_handles(
-    seat: Path, timeout: float, *, deadline: float | None = None, all_users: bool = False
+    seat: Path, timeout: float, *, deadline: float | None = None, all_users: bool = False,
+    allow_eperm_reprobe: bool = True,
 ) -> bool:
-    user_filter = [] if all_users else ["-u", str(os.getuid())]
-    result = goalflight_subprocess.run_with_deadline(
-        ["lsof", "-a", *user_filter, "+D", str(seat), "-Fp0"],
-        check=False, capture_output=True, timeout=timeout,
-        deadline=deadline,
-    )
-    if (
-        result.returncode == 1
-        and not result.stdout
-        and goalflight_subprocess.lsof_stderr_is_mount_stat_warnings_only(result.stderr or b"")
-    ):
+    import goalflight_reap_dispatch_homes as reaper
+
+    path_key = os.path.abspath(seat)
+    scan_deadline = deadline
+    if scan_deadline is None:
+        scan_deadline = time.monotonic() + max(0.0, timeout)
+    if sys.platform == "darwin":
+        diagnostics: dict[str, Any] = {}
+        result = reaper._native_open_file_snapshot(
+            {path_key: seat},
+            diagnostics,
+            deadline=scan_deadline,
+            candidate_home_ids={path_key: seat.name} if all_users else None,
+            foreign_uid_paths_must_be_checked=all_users,
+            allow_system_eperm_exemption=False,
+            allow_eperm_reprobe=allow_eperm_reprobe,
+        )
+        if result is None:
+            reason = diagnostics.get("unavailable_reason") or "incomplete"
+            raise OSError(f"native open-path snapshot unavailable: {reason}")
+    else:
+        diagnostics = {}
+        result = reaper._home_process_snapshot(
+            [seat],
+            deadline=scan_deadline,
+            census_diagnostics=diagnostics,
+            process_path_cache={},
+        )
+
+    state = result.get(path_key)
+    if state is None:
+        raise OSError("open-path snapshot did not cover the worktree")
+    clear, reason = state
+    if clear:
         return False
-    # Any reported handle means busy. The -F records also carry fd fields and
-    # newlines (b"p123\0\nfcwd\0\n"), so busy needs no parse.
-    if result.stdout or result.returncode == 0:
+    if reason == "lsof_hit":
         return True
-    detail = result.stderr.decode("utf-8", "replace").strip()
-    raise OSError(f"lsof exited {result.returncode}: {detail}")
+    raise OSError(f"open-path snapshot incomplete: {reason or 'unknown'}")
 
 
 def _file_info(

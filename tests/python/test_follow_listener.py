@@ -2374,7 +2374,7 @@ def test_every_record_is_structural_and_below_pipe_buf_with_long_frontier(
     frontier = messages._follow_frontier_record(
         {
             "id": "t-very-long-frontier",
-            "title": "sample project 🚀 " * 10_000,
+            "title": "sample-sim 🚀 " * 10_000,
             "derived_status": "pending",
         }
     )

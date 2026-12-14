@@ -48,7 +48,7 @@ import goalflight_terminal  # noqa: E402
 CODEX_BANNER_14 = (
     "OpenAI Codex v0.137.0\n"
     "--------\n"
-    "workdir: /Users/example-user/Repos/goal-flight\n"
+    "workdir: /Users/me/Repos/goal-flight\n"
     "model: gpt-5.5\n"
     "provider: openai\n"
     "approval: never\n"
@@ -1527,41 +1527,42 @@ def test_superseded_terminal_does_not_project_task_completion() -> None:
         assert json.loads(derived.stdout)["items"][0]["derived_status"] == "pending"
 
 
-BARE_COMPLETE_OBSERVED_TAIL = """
-RESULT: W-sample-task-2
-- The fixture contains a generic summary line.
-- A second line confirms this is synthetic parser input.
-- Follow-up review remains pending; no unsupported result is claimed.
+EXAMPLEONE_OBSERVED_TAIL = """
+RESULT: W-exampleone-fixes-2
+- `short_dipole`: max_gain_dbi `1.7496324917822492`, directivity/gain linear `1.4961090471558036`
+- `half_wave_dipole`: max_gain_dbi `2.17743874914555`, directivity/gain linear `1.6509878413064911`
+- `small_loop_screen`: max_gain_dbi `1.7429620750016896`, gain linear `1.4938129068081143`
+- Grading remains honestly `BLOCKED(exampleone-source-unresolved)` / `REPORT_ONLY`; no literature numbers fabricated.
 
-COMPLETE: W-sample-task-2
+COMPLETE: W-exampleone-fixes-2
 
-Additional output after the marker does not change its result.
+No commit made. `GOALFLIGHT_STEER_FILE` was unset in this process, so no steer ack was possible.
 
 """
 
-STATUS_COMPLETE_OBSERVED_TRAILER = """- [sample-report.md](docs/example/sample-report.md)
+SAMPLE_B5_OBSERVED_TRAILER = """- [example-report.md](/Users/me/Repos/sample-loop/docs-private/research/example-project/sample-b5/example-report.md)
 
 Verification:
-- `python3 -m pytest tests/example_parser.py -q`
-- `2 passed`
+- `PYTHONPATH=$PWD:$HOME/Repos python3 -m pytest templates/tests/test_example_configuration.py -q`
+- `48 passed, 11 skipped`
 - `git diff --check` clean
 
-Controller review can check the configured examples in sequence and report any missing input.
+Production controller should run production SAMPLE-B5 variants: base, half-ne, double-ne, double-b, flip-b, vacuum, then grade with `grade_example` in an environment with `h5py`.
 
-No source files outside the selected tests were touched; follow-up can confirm the shared parser rule.
+EXAMPLEAPP/ExampleOne files were not touched; EXAMPLEAPP P1 must align to this family Faraday sign convention in follow-up.
 
 """
 
-BACKTICK_COMPLETE_OBSERVED_TAIL = """- Environment-configuration coverage.
-- Missing-dependency fail-closed behavior.
+EXAMPLETWO_OBSERVED_TAIL = """- Run-spec env coverage.
+- No-device fail-closed test without real `pyopencl`.
 
 Verification:
-- `python3 -m pytest tests/example_configuration.py -q` -> `3 passed`
+- `PYTHONPATH=$PWD:$HOME/Repos python3 -m pytest templates/tests/test_exampletwo_configuration.py -q` -> `12 passed in 0.75s`
 - `git diff --check` clean for target files.
-- `RESULT: W-sample-task-4 pytest exit=0`
-- `COMPLETE: W-sample-task-4 tests`
+- `RESULT: W-exampletwo-ctx pytest exit=0`
+- `COMPLETE: W-exampletwo-ctx tests`
 
-No external service was contacted.
+No live ExampleTwo run. No commit. `$GOALFLIGHT_STEER_FILE` was unset in tool env, so no steer messages to ack.
 
 """
 
@@ -3835,15 +3836,15 @@ def case_dead_pid_usage_limit_mentions_with_failure_markers_stay_blocked() -> No
 
 def case_worker_dead_final_reconciliation_observed_shapes() -> None:
     cases = [
-        ("bare completion marker", BARE_COMPLETE_OBSERVED_TAIL, "W-sample-task-2"),
+        ("exampleone bare complete", EXAMPLEONE_OBSERVED_TAIL, "W-exampleone-fixes-2"),
         (
-            "status completion marker",
-            "STATUS: COMPLETE: W-sample-task-3\n"
+            "rf status complete",
+            "STATUS: COMPLETE: W-sample-b5-round5\n"
             + "".join(f"post-marker summary line {idx}\n" for idx in range(1, 13))
-            + STATUS_COMPLETE_OBSERVED_TRAILER,
-            "W-sample-task-3",
+            + SAMPLE_B5_OBSERVED_TRAILER,
+            "W-sample-b5-round5",
         ),
-        ("bullet completion marker", BACKTICK_COMPLETE_OBSERVED_TAIL, "W-sample-task-4 tests"),
+        ("exampletwo bullet backtick complete", EXAMPLETWO_OBSERVED_TAIL, "W-exampletwo-ctx tests"),
     ]
     for label, tail_text, expected_text in cases:
         rc, _elapsed, term, payload = _run_dead_worker_tail(tail_text)

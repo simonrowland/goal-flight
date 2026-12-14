@@ -596,7 +596,22 @@ def case_b723_active_question_is_one_open_wait() -> None:
                 else:
                     raise AssertionError("resume must refuse the live open question")
 
-            reply = _run_steer(tmp, dispatch_id, "approved", "--reply-to", wait_id)
+            mailbox = _mailbox(tmp, dispatch_id)
+            with mailbox.open("ab") as handle:
+                handle.write(b"!STEER-ACK: 1")
+
+            refused = _run_steer(tmp, dispatch_id, "approved")
+            assert refused.returncode == 64, refused.stdout + refused.stderr
+            command = _reply_command_from_refusal(refused.stderr)
+            assert "--reply-to" in command and wait_id in command, command
+
+            reply = _run_steer(
+                tmp,
+                dispatch_id,
+                "approved",
+                "--reply-to",
+                wait_id,
+            )
             assert reply.returncode == 0, reply.stdout + reply.stderr
             assert "steer appended:" in reply.stdout, reply.stdout
             worker.wait(timeout=10)
@@ -604,6 +619,18 @@ def case_b723_active_question_is_one_open_wait() -> None:
             assert watcher.returncode == 0, (watcher.returncode, output)
             payload = json.loads(status.read_text(encoding="utf-8"))
             assert payload.get("state") == "complete", payload
+            raw_mailbox = mailbox.read_bytes()
+            assert b"!STEER-ACK: 1\n{\"awake_mono_ns\":" in raw_mailbox, raw_mailbox
+            with contextlib.redirect_stderr(io.StringIO()):
+                entries = goalflight_steer_mailbox.read_steer_entries(mailbox)
+            typed_replies = [
+                entry
+                for entry in entries
+                if entry.get("kind") == goalflight_steer_mailbox.WORKER_WAIT_REPLY_KIND
+            ]
+            assert len(typed_replies) == 1, entries
+            assert typed_replies[0]["reply_to"] == wait_id, typed_replies
+            assert typed_replies[0]["text"].startswith("approved"), typed_replies
             with _state_dir(tmp):
                 record = goalflight_dispatch._find_dispatch_record(dispatch_id)
             assert record and record.get("terminal_state") == "complete", record
@@ -1267,6 +1294,132 @@ def case_worker_wait_accepts_generic_backlog() -> None:
         assert not questions, questions
 
 
+def case_steer_append_preserves_unterminated_foreign_bytes() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        dispatch_id = "steer-foreign-append"
+        mailbox = _mailbox(tmp, dispatch_id)
+        mailbox.parent.mkdir(parents=True)
+        foreign = b"!STEER-ACK: 1"
+        mailbox.write_bytes(foreign)
+
+        warning = io.StringIO()
+        with contextlib.redirect_stderr(warning):
+            entry = goalflight_steer_mailbox.append_steer_entry(
+                mailbox,
+                "valid steer after foreign bytes",
+                dispatch_id=dispatch_id,
+            )
+        raw = mailbox.read_bytes()
+        assert raw.startswith(foreign + b"\n{\"awake_mono_ns\":"), raw
+        assert warning.getvalue().count("WARNING: carrier corruption:") == 1
+        with contextlib.redirect_stderr(io.StringIO()):
+            entries = goalflight_steer_mailbox.read_steer_entries(mailbox)
+        assert entries == [entry], entries
+        quarantine = goalflight_messages.quarantine_path(mailbox)
+        rows = [json.loads(line) for line in quarantine.read_text().splitlines()]
+        assert len(rows) == 1 and rows[0]["bytes"] == list(foreign), rows
+
+
+def case_steer_append_separator_uses_actual_eof() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        dispatch_id = "steer-append-live-eof"
+        mailbox = _mailbox(tmp, dispatch_id)
+        real_append_fsync = goalflight_messages._append_fsync
+        injected = False
+
+        def append_foreign_bytes_then_write(path, data, **kwargs):
+            nonlocal injected
+            if not injected:
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                try:
+                    os.write(fd, b"!STEER-ACK: 1")
+                finally:
+                    os.close(fd)
+                injected = True
+            return real_append_fsync(path, data, **kwargs)
+
+        goalflight_messages._append_fsync = append_foreign_bytes_then_write
+        try:
+            entry = goalflight_steer_mailbox.append_steer_entry(
+                mailbox,
+                "valid steer after concurrent foreign append",
+                dispatch_id=dispatch_id,
+            )
+        finally:
+            goalflight_messages._append_fsync = real_append_fsync
+
+        raw = mailbox.read_bytes()
+        assert raw.startswith(b"!STEER-ACK: 1\n{\"awake_mono_ns\":"), raw
+        with contextlib.redirect_stderr(io.StringIO()):
+            entries = goalflight_steer_mailbox.read_steer_entries(mailbox)
+        assert entries == [entry], entries
+
+
+def case_steer_corruption_warning_is_once_per_quarantined_hash() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        mailbox = _mailbox(tmp, "steer-warning-once")
+        mailbox.parent.mkdir(parents=True)
+        mailbox.write_bytes(b"!STEER-ACK: 1\n")
+        warnings = io.StringIO()
+        with contextlib.redirect_stderr(warnings):
+            goalflight_steer_mailbox.read_steer_entries(mailbox)
+            goalflight_steer_mailbox.read_steer_entries(mailbox)
+            goalflight_steer_mailbox.read_steer_entries(mailbox)
+        assert warnings.getvalue().count("WARNING: carrier corruption:") == 1
+
+
+def case_plain_steer_refuses_multiple_open_waits() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        dispatch_id = "plain-steer-multiple-waits"
+        _record(tmp, dispatch_id, worker_pid=os.getpid())
+        mailbox = _mailbox(tmp, dispatch_id)
+        with _state_dir(tmp):
+            attempt = goalflight_journal.Journal(ROOT).attempt_for_dispatch(dispatch_id)
+            assert attempt is not None
+            identity = goalflight_compat.process_start_identity(os.getpid()) or {}
+            started_ns = int(goalflight_steer_mailbox.active_monotonic() * 1_000_000_000)
+            for wait_id in ("wait-one", "wait-two"):
+                goalflight_steer_mailbox.append_steer_entry(
+                    mailbox,
+                    "worker waiting for controller reply",
+                    direction=goalflight_steer_mailbox.TO_CONTROLLER,
+                    dispatch_id=dispatch_id,
+                    kind=goalflight_steer_mailbox.WORKER_WAIT_STARTED_KIND,
+                    question_id=wait_id,
+                    awake_mono_ns=started_ns,
+                    context={
+                        "attempt_id": attempt.attempt_id,
+                        "deadline_awake_mono_ns": started_ns + 30_000_000_000,
+                        "question_kind": "USER-NEED",
+                        "question_text": f"answer {wait_id}",
+                        "waiter_pid": os.getpid(),
+                        "waiter_start_token": identity.get("start_token"),
+                        "waiter_pgid": os.getpgrp(),
+                    },
+                )
+
+        refused = _run_steer(tmp, dispatch_id, "plain update")
+        assert refused.returncode == 64, refused.stdout + refused.stderr
+        assert "several worker waits are open" in refused.stderr, refused.stderr
+        for wait_id in ("wait-one", "wait-two"):
+            command = goalflight_steer_mailbox.worker_wait_reply_command(
+                dispatch_id,
+                wait_id,
+                "USER-NEED",
+            )
+            assert f"use: {command}" in refused.stderr, refused.stderr
+        entries = _read_mailbox(tmp, dispatch_id)
+        assert len(entries) == 2, entries
+        assert all(
+            entry.get("kind") == goalflight_steer_mailbox.WORKER_WAIT_STARTED_KIND
+            for entry in entries
+        ), entries
+
+
 def case_acked_backlog_does_not_suppress_a_new_question() -> None:
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -1465,6 +1618,184 @@ def case_worker_wait_atomic_question_has_own_deadline() -> None:
         question = json.loads(questions[0].read_text(encoding="utf-8"))
         assert question["question"] == "authorize the guarded action?", question
         assert question["timeout_s"] == 0.2, question
+
+
+def case_wait_timeout_marker_is_suppressed_after_worker_progress() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        dispatch_id = "wait-progress-message"
+        _record(tmp, dispatch_id, worker_pid=os.getpid())
+        env = _worker_wait_env(tmp, dispatch_id)
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                str(DISPATCH),
+                "steer",
+                dispatch_id,
+                "--wait",
+                "--question-kind",
+                "USER-NEED",
+                "need a decision",
+                "--timeout-secs",
+                "2",
+                "--poll-secs",
+                "0.02",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            outbox = Path(env["GOALFLIGHT_QUESTION_OUTBOX_DIR"])
+            deadline = time.monotonic() + 5
+            requests: list[Path] = []
+            while time.monotonic() < deadline:
+                requests = [
+                    path
+                    for path in outbox.glob("*.json")
+                    if not path.name.endswith(".settled.json")
+                ]
+                if requests:
+                    break
+                time.sleep(0.01)
+            assert len(requests) == 1, requests
+            request = json.loads(requests[0].read_text(encoding="utf-8"))
+            mailbox = _mailbox(tmp, dispatch_id)
+            with _state_dir(tmp):
+                arm = goalflight_steer_mailbox.append_worker_wait_started(
+                    mailbox,
+                    dispatch_id=dispatch_id,
+                    timeout_secs=2,
+                    question_kind="USER-NEED",
+                    question_text="need a decision",
+                    wait_id=request["wait_id"],
+                    attempt_id=request["attempt_id"],
+                    waiter_pid=os.getpid(),
+                )
+                message_envelope = {
+                    "schema": "goalflight.message.v1",
+                    "schema_version": 1,
+                    "id": "00000000-0000-4000-8000-000000000001",
+                    "dispatch_id": dispatch_id,
+                    "seq": 1,
+                    "ts": "2026-12-09T12:00:00Z",
+                    "source": {
+                        "node": "local",
+                        "adapter": "goalflight-dispatch",
+                        "transport": "steer",
+                    },
+                    "type": "controller-notice",
+                    "priority": "normal",
+                    "payload": {"text": "continue with the updated instruction"},
+                }
+                message = goalflight_steer_mailbox.append_steer_entry(
+                    mailbox,
+                    "continue with the updated instruction",
+                    dispatch_id=dispatch_id,
+                    kind="message",
+                    context={"message_envelope": message_envelope},
+                )
+            assert message["seq"] > arm["seq"]
+            Path(env["GOALFLIGHT_WORKER_TAIL_FILE"]).write_text(
+                f"!STEER-ACK: {message['seq']}\n",
+                encoding="utf-8",
+            )
+            stdout, stderr = process.communicate(timeout=10)
+            assert process.returncode == 1, stdout + stderr
+            assert f"STEER-WAIT: dispatch_id={dispatch_id} deadline reached" in stdout
+            assert f"!BLOCKED: {dispatch_id} - wait timed out;" not in stdout, stdout
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+
+def case_watcher_suppresses_blocked_after_later_message_ack() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        dispatch_id = "watcher-later-message-ack"
+        _record(tmp, dispatch_id, worker_pid=os.getpid())
+        mailbox = _mailbox(tmp, dispatch_id)
+        outbox = tmp / "dispatch" / f"{dispatch_id}.questions"
+        outbox.mkdir(parents=True)
+        tail = tmp / f"{dispatch_id}.tail"
+        with _state_dir(tmp):
+            attempt = goalflight_journal.Journal(ROOT).attempt_for_dispatch(dispatch_id)
+            assert attempt is not None
+            identity = goalflight_compat.process_start_identity(os.getpid()) or {}
+            prior = goalflight_steer_mailbox.append_worker_wait_started(
+                mailbox,
+                dispatch_id=dispatch_id,
+                timeout_secs=30,
+                question_kind="USER-NEED",
+                question_text="the existing question",
+                wait_id="prior-question",
+                attempt_id=attempt.attempt_id,
+                waiter_pid=os.getpid(),
+                waiter_start_token=identity.get("start_token"),
+                waiter_pgid=os.getpgrp(),
+            )
+            request = goalflight_steer_mailbox.write_worker_question_request(
+                outbox,
+                dispatch_id=dispatch_id,
+                attempt_id=attempt.attempt_id,
+                wait_id="rejected-renewal",
+                question_kind="USER-NEED",
+                question="a later question",
+                timeout_s=30,
+            )
+            envelope = {
+                "schema": "goalflight.message.v1",
+                "schema_version": 1,
+                "id": "00000000-0000-4000-8000-000000000002",
+                "dispatch_id": dispatch_id,
+                "seq": 1,
+                "ts": "2026-12-09T12:00:00Z",
+                "source": {
+                    "node": "local",
+                    "adapter": "goalflight-dispatch",
+                    "transport": "steer",
+                },
+                "type": "controller-notice",
+                "priority": "normal",
+                "payload": {"text": "continue with the updated instruction"},
+            }
+            message = goalflight_steer_mailbox.append_steer_entry(
+                mailbox,
+                "continue with the updated instruction",
+                dispatch_id=dispatch_id,
+                kind="message",
+                context={"message_envelope": envelope},
+            )
+            assert message["kind"] == "message" and message["seq"] > prior["seq"]
+            tail.write_text(f"!STEER-ACK: {message['seq']}\n", encoding="utf-8")
+
+            result = goalflight_watch.consume_worker_question_outbox(
+                outbox,
+                mailbox,
+                dispatch_id,
+                worker_pid=os.getpid(),
+                worker_start_token=identity.get("start_token"),
+                worker_pgid=os.getpgrp(),
+                worker_tail_path=tail,
+                active_attempt_id=attempt.attempt_id,
+            )
+            assert result is not None
+            assert goalflight_steer_mailbox.worker_question_rejection_path(
+                outbox,
+                request["wait_id"],
+            ).exists()
+            inbox = goalflight_messages.inbox_path(
+                goalflight_messages.default_messages_dir(),
+                dispatch_id,
+            )
+            assert not inbox.exists(), inbox
+        entries = _read_mailbox(tmp, dispatch_id)
+        assert [entry.get("kind") for entry in entries] == [
+            goalflight_steer_mailbox.WORKER_WAIT_STARTED_KIND,
+            "message",
+        ], entries
 
 
 def case_worker_wait_question_is_written_before_waiting() -> None:
@@ -2090,11 +2421,68 @@ def test_plain_steer_rechecks_confirm_wait_under_append_lock() -> None:
         assert entries[0].get("question_id") == "confirm-append-lock-race", entries
 
 
-def test_watcher_rss_steer_is_delivered_during_confirm_wait() -> None:
+def test_plain_steer_rechecks_user_need_wait_under_append_lock() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        dispatch_id = "plain-steer-user-need-append-lock-race"
+        _record(tmp, dispatch_id, worker_pid=os.getpid())
+        mailbox = _mailbox(tmp, dispatch_id)
+        wait_id = "need-append-lock-race"
+        with _state_dir(tmp):
+            attempt = goalflight_journal.Journal(ROOT).attempt_for_dispatch(dispatch_id)
+            assert attempt is not None
+            identity = goalflight_compat.process_start_identity(os.getpid()) or {}
+            goalflight_steer_mailbox.append_worker_wait_started(
+                mailbox,
+                dispatch_id=dispatch_id,
+                timeout_secs=30,
+                question_kind="USER-NEED",
+                question_text="need a controller decision",
+                wait_id=wait_id,
+                attempt_id=attempt.attempt_id,
+                waiter_pid=os.getpid(),
+                waiter_start_token=identity.get("start_token"),
+                waiter_pgid=os.getpgrp(),
+            )
+            try:
+                goalflight_steer_mailbox.append_message_view(
+                    dispatch_id,
+                    {
+                        "id": "plain-steer-user-need-append-lock-message",
+                        "type": "controller-notice",
+                        "payload": {"text": "plain update during the race"},
+                        "source": {
+                            "transport": "steer",
+                            "sender": {
+                                "controller_label": "test",
+                                "controller_pid": os.getpid(),
+                                "project_root": str(ROOT),
+                            },
+                        },
+                    },
+                )
+            except goalflight_messages.MessageError as exc:
+                assert "active USER-NEED wait" in str(exc), exc
+                assert "use: " in str(exc) and "--reply-to" in str(exc), exc
+                assert wait_id in str(exc), exc
+            else:
+                raise AssertionError("append-lock USER-NEED recheck did not refuse the steer")
+
+        entries = _read_mailbox(tmp, dispatch_id)
+        assert len(entries) == 1, entries
+        assert entries[0].get("question_id") == wait_id, entries
+
+
+def test_watcher_memory_notice_uses_controller_mail_during_confirm_wait() -> None:
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         dispatch_id = "watcher-rss-during-confirm"
-        _record(tmp, dispatch_id, worker_pid=os.getpid())
+        _record(
+            tmp,
+            dispatch_id,
+            worker_pid=os.getpid(),
+            controller_label="watcher-memory-test-controller",
+        )
         mailbox = _mailbox(tmp, dispatch_id)
         with _state_dir(tmp):
             attempt = goalflight_journal.Journal(ROOT).attempt_for_dispatch(dispatch_id)
@@ -2116,16 +2504,28 @@ def test_watcher_rss_steer_is_delivered_during_confirm_wait() -> None:
             goalflight_watch.post_worker_memory_event(
                 dispatch_id,
                 {
+                    "pid": os.getpid() + 1,
                     "command": "memory-child --alloc",
-                    "peak_rss_mb": 64.0,
+                    "identity": {"pid": os.getpid() + 1, "start_token": "child"},
+                    "rss_mb": 64.0,
+                    "group_rss_mb": 70.0,
                     "ceiling_mb": 16,
+                    "limit": "per-process",
                     "verdict": "descendant_terminated",
                 },
             )
 
         entries = _read_mailbox(tmp, dispatch_id)
-        assert entries[-1]["kind"] == "message", entries
-        assert entries[-1]["text"].startswith("worker RSS ceiling exceeded:"), entries
+        assert len(entries) == 1, entries
+        messages = _read_messages(tmp, dispatch_id)
+        assert len(messages) == 1, messages
+        assert messages[0]["type"] == "controller-notice", messages
+        assert messages[0]["addressee"]["label"] == (
+            "watcher-memory-test-controller"
+        ), messages
+        assert messages[0]["payload"]["text"].startswith(
+            "worker memory ceiling exceeded:"
+        ), messages
         assert not any(
             entry.get("kind") == goalflight_steer_mailbox.WORKER_WAIT_REPLY_KIND
             for entry in entries
@@ -2586,6 +2986,7 @@ def case_prompt_preamble_is_materialized() -> None:
             + "\n\n"
         ), text
         assert "`!STEER-ACK: <seq>`" in text, text
+        assert "in your worker OUTPUT, never in `$GOALFLIGHT_STEER_FILE`" in text, text
         assert "$GOALFLIGHT_DISPATCH_SCRIPT" in text, text
         assert "$GOALFLIGHT_PROMPT_FILE" in text, text
         assert "Re-read it after any internal compaction/summarization" in text, text
@@ -3009,17 +3410,24 @@ def case_preamble_routing_matrix() -> None:
             assert line in doc, (path, line)
     for path in ("SKILL.md", "templates/codex-goal-prompt.md.tpl", "protocols/subagent-preamble.md",
                  "protocols/worker-context-package.md", "protocols/scout.md"):
-        doc = (ROOT / path).read_text(encoding="utf-8")
+        doc = " ".join((ROOT / path).read_text(encoding="utf-8").split())
         for phrase in (
             "`$TMPDIR` for scratch files, logs and browser profiles",
-            "git diff <rev>",
-            "git clone -q <repo>",
-            "cp -cR <src>",
+            "git -C <seat> show <rev>:<path>",
+            "git -C <seat> diff",
+            "git -C <seat> grep",
+            "git -C <seat> ls-tree",
+            "git -C <repo> rev-parse --is-shallow-repository",
+            "prints `true`, do not clone; read in place or use an APFS clone with `cp -c -R` below.",
+            "When code must run at another commit in a non-shallow repo",
+            "git clone --shared -q --no-hardlinks <repo>",
+            "cp -c -R <src>",
             "Delete every copy you made before your final response",
             "/tmp/<name>",
             "/private/tmp/<name>",
         ):
             assert phrase in doc, (path, phrase)
+        assert "objects are hardlinked" not in doc, path
     orientation = " ".join(
         (ROOT / "templates/worker-orientation.md").read_text(encoding="utf-8").split()
     )
@@ -3032,8 +3440,8 @@ def case_preamble_routing_matrix() -> None:
     ):
         assert phrase in orientation, phrase
     for phrase in (
-        "git clone -q <repo>",
-        "cp -cR <src>",
+        "git clone --shared -q --no-hardlinks <repo>",
+        "cp -c -R <src>",
         "Delete every copy you made before your final response",
     ):
         assert phrase not in orientation, phrase
@@ -3372,10 +3780,16 @@ _RUNNER_REGISTRY = (
     case_worker_view_failure_reports_replay_command,
     case_steer_is_no_worker_early_exit,
     case_worker_wait_accepts_generic_backlog,
+    case_steer_append_preserves_unterminated_foreign_bytes,
+    case_steer_append_separator_uses_actual_eof,
+    case_steer_corruption_warning_is_once_per_quarantined_hash,
+    case_plain_steer_refuses_multiple_open_waits,
     case_acked_backlog_does_not_suppress_a_new_question,
     case_identified_late_reply_resumes_across_attempts,
     case_worker_confirm_does_not_accept_decision_free_backlog,
     case_worker_wait_atomic_question_has_own_deadline,
+    case_wait_timeout_marker_is_suppressed_after_worker_progress,
+    case_watcher_suppresses_blocked_after_later_message_ack,
     case_worker_wait_question_is_written_before_waiting,
     case_controller_reply_reaches_waiter,
     case_worker_wait_requires_an_atomic_question,
@@ -3387,7 +3801,8 @@ _RUNNER_REGISTRY = (
     test_plain_steer_refusal_requires_current_live_confirm_wait,
     test_plain_steer_refusal_command_delivers_typed_reply,
     test_plain_steer_rechecks_confirm_wait_under_append_lock,
-    test_watcher_rss_steer_is_delivered_during_confirm_wait,
+    test_plain_steer_rechecks_user_need_wait_under_append_lock,
+    test_watcher_memory_notice_uses_controller_mail_during_confirm_wait,
     test_distinct_refused_wait_renewals_notify_once_each_without_retry,
     case_b723_timed_out_question_does_not_hide_completion,
     case_b723_active_question_is_one_open_wait,

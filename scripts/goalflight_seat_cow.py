@@ -37,6 +37,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import goalflight_subprocess
@@ -63,15 +64,29 @@ _TEMPLATE_BUILD_FAILURE_BACKOFF_S = 600.0
 # the ratio and seat count are unitless.
 DEFAULT_TEMPLATE_REFRESH_FRACTION = 0.01
 TEMPLATE_REFRESH_FRACTION_CONFIG = "seat_cow_template_refresh_fraction"
+_MAX_TEMPLATE_GENERATIONS = 3
+# MiB uses 2**20 bytes. The release threshold and the filesystem attribute
+# are both in bytes, so no conversion or rounding is needed when comparing.
+DEFAULT_SEAT_REMINT_PRIVATE_BYTES = 256 * 2**20
+SEAT_REMINT_PRIVATE_BYTES_CONFIG = "seat_cow_remint_private_bytes"
 
 _ATTR_BIT_MAP_COUNT = 5
 _ATTR_CMNEXT_CLONEID = 0x00000100
 _FSOPT_ATTR_CMN_EXTENDED = 0x00000020
 _FSOPT_NOFOLLOW = 0x00000001
+_CLONE_NOFOLLOW = 0x00000001
+_RENAME_EXCL = 0x00000004
+_POPULATION_GIT_CONFIG = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
+_TEMPLATE_STATUS = ("status", "--porcelain", "--no-renames", "--ignored", "--untracked-files=all")
+_CLONE_STAT_CONFIG = ("-c", "core.checkStat=minimal", "-c", "core.trustctime=false")
+
+_shared_lock_guard = threading.RLock()
+_shared_lock_fds: dict[str, set[int]] = {}
+_shared_lock_path_by_fd: dict[int, str] = {}
 
 
 class CowFallback(Exception):
-    """Population cannot use a template. The caller checks out the same seat."""
+    """Population cannot use a template; CoW-enabled callers must fail closed."""
 
     def __init__(
         self,
@@ -94,7 +109,7 @@ class _Generation:
         commit: str,
         gen_id: str,
         digest: str,
-        behind: int | None,
+        diff: tuple[int, int],
         fd: int,
         meta: dict,
     ) -> None:
@@ -102,19 +117,24 @@ class _Generation:
         self.commit = commit
         self.gen_id = gen_id
         self.digest = digest
-        self.behind = behind
+        self.diff = diff
+        # Keep the report's existing changed-byte measure.
+        self.behind = diff[0]
         self.meta = meta
         self._fd = fd
+
+    def touch(self) -> None:
+        # Store recency on the existing lock inode. Updating it by descriptor
+        # cannot recreate a retired lock.
+        with contextlib.suppress(OSError):
+            os.utime(self._fd, None)
 
     def release(self) -> None:
         fd = self._fd
         self._fd = -1
         if fd < 0:
             return
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        _unlock(fd)
 
 
 def _short(text: object, limit: int = 400) -> str:
@@ -133,10 +153,10 @@ def _population_deadline(deadline: float | None = None) -> float:
     """Return the CoW population deadline for the active mode."""
     pool = _pool()
     if pool._remint_cow_flag_path().is_file():
-        return max(
+        return pool._cap_seat_deadline(max(
             deadline or 0.0,
             time.monotonic() + pool.READ_ONLY_POPULATION_TIMEOUT_S,
-        )
+        ))
     # One fresh sample-kb population took 115.742 s at load 42, leaving 4.258 s
     # under the old cap. Twice that sample is 231.484 s; round up to a
     # PROVISIONAL 240 s cap until repeated loaded runs establish more headroom.
@@ -146,12 +166,13 @@ def _population_deadline(deadline: float | None = None) -> float:
     # mutation lock before population (:9434; remint :7135). Only the seat claim
     # remains held, plus remint's occupancy lock and transition fence.
     ceiling = time.monotonic() + 240.0
-    return ceiling if deadline is None else min(deadline, ceiling)
+    return pool._cap_seat_deadline(ceiling if deadline is None else min(deadline, ceiling))
 
 
 def profile_digest(pattern: str) -> str:
-    """Digest the sparse pattern text. The pattern filename is not the key."""
-    return hashlib.sha256(pattern.encode("utf-8")).hexdigest()
+    """Partition the sparse pattern cache by effective checkout permissions."""
+    key = f"{_checkout_directory_mode():03o}\0{pattern}"
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
 def _template_refresh_fraction(project_root: Path) -> float:
@@ -204,15 +225,11 @@ def _git_out(
     deadline: float | None = None,
     pass_fds: tuple[int, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
-    if deadline is not None and args[:2] != ("-c", "core.hooksPath=/dev/null"):
-        args = (
-            "-c", "core.hooksPath=/dev/null",
-            "-c", "submodule.recurse=false",
-            *args,
-        )
+    args = (*_POPULATION_GIT_CONFIG, "-c", "submodule.recurse=false", *args)
     kwargs = {
         "cwd": str(cwd), "text": True, "encoding": "utf-8", "errors": "replace",
-        "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "env": env,
+        "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+        "env": _pool()._seat_git_env(cwd, env),
         "check": False,
     }
     if deadline is not None:
@@ -282,11 +299,7 @@ def _statfs_fstype(path: Path) -> str | None:
 
 
 def clonefile_support(path: Path) -> tuple[bool, str | None, str | None]:
-    """Whether ``cp -c`` can be asked to clone onto this volume.
-
-    Non-Darwin and non-APFS volumes never take the copy-on-write path.
-    ``cp -c`` can still copy instead of clone; that is reported after the copy.
-    """
+    """Whether this volume supports the copy-on-write population path."""
     if sys.platform != "darwin":
         return False, "platform-not-darwin", None
     fstype = _statfs_fstype(path)
@@ -337,6 +350,54 @@ def _clone_id(path: Path) -> int | None:
     if value == 0:
         return None
     return value
+
+
+def seat_remint_private_bytes_limit() -> int:
+    config_path, config = _pool()._load_local_overrides()
+    limit = config.get(SEAT_REMINT_PRIVATE_BYTES_CONFIG, DEFAULT_SEAT_REMINT_PRIVATE_BYTES)
+    if type(limit) is not int or limit < 0:
+        raise OSError(
+            f"{config_path}: {SEAT_REMINT_PRIVATE_BYTES_CONFIG} must be a nonnegative integer"
+        )
+    return limit
+
+
+def seat_private_bytes(worktree_path: Path, template_commit: str, *, deadline: float) -> int:
+    """Sum exclusive allocation among changed paths, extra files and the index."""
+    result = goalflight_subprocess.run_with_deadline(
+        [sys.executable, __file__, str(worktree_path), template_commit],
+        deadline=deadline, check=True, capture_output=True,
+    )
+    return int(result.stdout)
+
+
+def _measure_seat_private_bytes(worktree_path: Path, template_commit: str) -> int:
+    from goalflight_seat_dedupe import _private_bytes_file
+
+    worktree_path = worktree_path.resolve()
+    if not clonefile_support(worktree_path)[0]:
+        raise OSError(f"{worktree_path}: private size requires APFS")
+    pool = _pool()
+    # The parent bounds this read-only probe. Git inherits its process group
+    # so a single timeout also kills any Git command still running.
+    changed = pool._git_nul(
+        worktree_path, "diff", "--name-only", "--no-renames", "--no-ext-diff", "-z",
+        f"{template_commit}..HEAD", "--",
+    )
+    # Without exclude rules, ls-files --others includes ignored paths too.
+    extras = pool._git_nul(worktree_path, "ls-files", "--others", "-z")
+    paths = set(pool._nul_paths(changed)) | set(pool._nul_paths(extras))
+    index = pool._git_dir(worktree_path) / "index"
+    total = _private_bytes_file(index, nofollow=True)
+    for name in paths:
+        try:
+            total += _private_bytes_file(worktree_path / name, nofollow=True)
+        except OSError as exc:
+            # Deleted paths and sparse exclusions lack a file. A changed path
+            # can also now sit beneath a symlink or a non-directory.
+            if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise
+    return total
 
 
 def templates_root(
@@ -405,30 +466,71 @@ def _open_lock(path: Path, *, create: bool) -> int:
 def _lock(
     path: Path, operation: int, *, create: bool, deadline: float | None = None
 ) -> int:
-    fd = _open_lock(path, create=create)
-    try:
-        if deadline is None:
-            fcntl.flock(fd, operation)
-        else:
-            while True:
-                try:
-                    fcntl.flock(fd, operation | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("template lock deadline expired")
-                    time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
+    shared = bool(operation & fcntl.LOCK_SH) and not bool(
+        operation & fcntl.LOCK_EX
+    )
+    guard = _shared_lock_guard if shared else contextlib.nullcontext()
+    with guard:
+        key = os.path.abspath(os.fspath(path)) if shared else None
+        readers = _shared_lock_fds.get(key) if key is not None else None
+        if readers:
+            # Reuse the open file description: LOCK_UN on a second open of the
+            # same inode can drop this process's lock while another caller
+            # still holds its reader fd (notably on macOS).
+            fd = os.dup(next(iter(readers)))
+            readers.add(fd)
+            _shared_lock_path_by_fd[fd] = key
+            return fd
+
+        fd = _open_lock(path, create=create)
+        try:
+            if deadline is None:
+                fcntl.flock(fd, operation)
+            else:
+                while True:
+                    try:
+                        fcntl.flock(fd, operation | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("template lock deadline expired")
+                        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        except BaseException:
+            os.close(fd)
+            raise
+        if key is not None:
+            _shared_lock_fds[key] = {fd}
+            _shared_lock_path_by_fd[fd] = key
+        return fd
 
 
 def _unlock(fd: int) -> None:
+    with _shared_lock_guard:
+        key = _shared_lock_path_by_fd.pop(fd, None)
+        if key is not None:
+            readers = _shared_lock_fds[key]
+            readers.remove(fd)
+            last_reader = not readers
+            if last_reader:
+                _shared_lock_fds.pop(key, None)
+            try:
+                if last_reader:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+            return
     try:
         fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+def _shared_lock_held(path: Path) -> bool:
+    """Return whether this process holds a shared fd for ``path``.
+
+    Callers hold ``_shared_lock_guard`` while checking and deleting generations.
+    """
+    return os.path.abspath(os.fspath(path)) in _shared_lock_fds
 
 
 def _try_exclusive(path: Path, *, create: bool) -> tuple[str, int | None]:
@@ -447,13 +549,6 @@ def _try_exclusive(path: Path, *, create: bool) -> tuple[str, int | None]:
     except OSError:
         return "busy", None
     return "free", fd
-
-
-def _read_text(path: Path) -> str | None:
-    try:
-        return path.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeError):
-        return None
 
 
 def _write_json_atomic(path: Path, payload: dict) -> None:
@@ -645,212 +740,127 @@ def _rm_real_dir(path: Path) -> None:
     shutil.rmtree(path)
 
 
-def _tree_rows(root: Path) -> list[tuple[str, str, str | None, int | None]]:
-    rows: list[tuple[str, str, str | None, int | None]] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        base = Path(dirpath)
-        relative = base.relative_to(root)
-        dirnames.sort()
-        filenames.sort()
-        for name in list(dirnames):
-            path = base / name
-            rel = (relative / name).as_posix()
-            if path.is_symlink():
-                rows.append((rel, "symlink", os.readlink(path), None))
-                dirnames.remove(name)
-            else:
-                rows.append((rel, "dir", None, None))
-        for name in filenames:
-            if relative == Path(".") and name == ".git":
-                continue
-            path = base / name
-            rel = name if relative == Path(".") else (relative / name).as_posix()
-            if path.is_symlink():
-                rows.append((rel, "symlink", os.readlink(path), None))
-            elif path.is_file():
-                rows.append((rel, "file", None, path.stat().st_size))
-            else:
-                rows.append((rel, "other", None, None))
-    rows.sort()
-    return rows
-
-
-def _classify_clone(
-    src: Path,
-    dst: Path,
-    rows: list[tuple[str, str, str | None, int | None]] | None = None,
-) -> str:
-    matches = 0
-    unproven = 0
-    for rel, kind, _link, size in rows if rows is not None else _tree_rows(src):
-        if kind != "file":
-            continue
-        src_path = src / rel
-        dst_path = dst / rel
-        src_id = _clone_id(src_path)
-        dst_file = dst_path.is_file() and not dst_path.is_symlink()
-        dst_id = _clone_id(dst_path) if dst_file else None
-        if src_id is not None and src_id == dst_id:
-            matches += 1
-            continue
-        if size == 0 and dst_file and dst_path.stat().st_size == 0:
-            continue
-        if src_id is None or dst_id is None:
-            unproven += 1
-        else:
-            return "full-copy"
-    if matches and not unproven:
-        return "clonefile"
-    return "full-copy"
-
-
-def _check_overlay_layout(src: Path, dst: Path) -> None:
-    """Refuse cp's ambiguous file/directory and symlink replacement cases."""
-    for rel, kind, _link, _size in _tree_rows(src):
-        source = src / rel
-        target = dst / rel
-        for parent in source.parents:
-            if parent == src:
-                break
-            target_parent = dst / parent.relative_to(src)
-            try:
-                mode = target_parent.lstat().st_mode
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISDIR(mode):
-                raise OSError(f"overlay parent is not a directory: {target_parent}")
-        try:
-            mode = target.lstat().st_mode
-        except FileNotFoundError:
-            continue
-        if kind == "dir":
-            compatible = stat.S_ISDIR(mode)
-        elif kind == "symlink":
-            compatible = stat.S_ISLNK(mode)
-        elif kind == "file":
-            compatible = stat.S_ISREG(mode)
-        else:
-            compatible = False
-        if not compatible:
-            raise OSError(f"overlay path type differs: {target}")
-
-
-def _clone_matches_source(
-    src_rows: list[tuple[str, str, str | None, int | None]],
-    dst: Path,
-    *,
-    allow_extra: bool,
-) -> bool:
-    dst_by_path = {row[0]: row[1:] for row in _tree_rows(dst)}
-    for rel, kind, link, size in src_rows:
-        if dst_by_path.get(rel) != (kind, link, size):
-            return False
-    return allow_extra or _tree_rows(dst) == src_rows
-
-
-def _template_fits_base(
-    project_root: Path,
-    payload: Path,
-    base_commit: str,
-    *,
-    deadline: float,
-    pass_fds: tuple[int, ...] = (),
-) -> bool:
-    result = _git_bytes(
-        project_root, "ls-tree", "-rz", "--full-tree", base_commit,
-        deadline=deadline, pass_fds=pass_fds,
-    )
-    if result.returncode != 0:
-        return False
-    target: dict[str, str] = {}
-    for row in result.stdout.split(b"\0"):
-        if not row:
-            continue
-        try:
-            header, raw_path = row.split(b"\t", 1)
-            mode, object_type, _oid = header.decode("ascii").split()
-            path = os.fsdecode(raw_path)
-        except (ValueError, UnicodeError):
-            return False
-        kind = "symlink" if mode == "120000" else "gitlink" if object_type == "commit" else "file"
-        target[path] = kind
-    for rel, kind, _link, _size in _tree_rows(payload):
-        if kind == "dir":
-            if rel in target and target[rel] != "gitlink":
-                return False
-            continue
-        if kind not in {"file", "symlink"} or target.get(rel) != kind:
-            return False
-        components = rel.split("/")
-        if any("/".join(components[:end]) in target for end in range(1, len(components))):
-            return False
-    return True
+def _clone_entry(src: Path, dst: Path) -> None:
+    if sys.platform != "darwin":
+        raise CowFallback("clonefile-unsupported: macOS required")
+    clonefile = ctypes.CDLL(None, use_errno=True).clonefile
+    clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+    clonefile.restype = ctypes.c_int
+    if clonefile(os.fsencode(src), os.fsencode(dst), _CLONE_NOFOLLOW):
+        error = ctypes.get_errno()
+        failure = OSError(error, os.strerror(error), str(dst))
+        if error in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EXDEV}:
+            raise CowFallback(f"clonefile-unsupported: {_short(failure)}") from failure
+        raise CowFallback(f"clonefile-failed: {_short(failure)}") from failure
 
 
 def clone_tree_payload(
     src: Path, dst: Path, *, overlay: bool = False,
     deadline: float | None = None, pass_fds: tuple[int, ...] = (),
 ) -> str:
-    """Clone a template payload into a new checkout or a cleaned seat."""
-    if overlay:
-        _check_overlay_layout(src, dst)
-    entries: list[str] = []
-    with os.scandir(src) as source_entries:
-        for entry in source_entries:
+    """Clone the payload directory once and install its entries without Git metadata."""
+    _check_deadline(deadline)
+    source_entries = set(os.listdir(src))
+    source_names = source_entries - {".git"}
+    destination_names = set(os.listdir(dst)) - {".git"}
+    if not source_names:
+        raise OSError(errno.EINVAL, "template payload is empty", str(src))
+    if destination_names and (not overlay or source_names & destination_names):
+        raise OSError("clone destination overlaps existing payload")
+    if src.stat().st_dev != dst.stat().st_dev:
+        raise CowFallback("clonefile-unsupported: template and seat are on different volumes")
+    if ".git" in source_entries:
+        for name in sorted(source_names):
             _check_deadline(deadline)
-            if entry.name != ".git":
-                entries.append(entry.name)
-    if not entries:
-        raise OSError("template payload is empty")
+            _clone_entry(src / name, dst / name)
+    else:
+        # Published payloads contain no Git metadata. Clone the directory in
+        # one call, then move just its root entries into the reserved seat.
+        with tempfile.TemporaryDirectory(prefix=".goalflight-clone-", dir=dst) as temporary:
+            staged = Path(temporary) / "payload"
+            _clone_entry(src.resolve(), staged)
+            _check_deadline(deadline)
+            if set(os.listdir(staged)) != source_names:
+                raise OSError("cloned directory does not match the template entries")
+            rename = ctypes.CDLL(None, use_errno=True).renamex_np
+            rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+            rename.restype = ctypes.c_int
+            for name in sorted(source_names):
+                target = dst / name
+                if rename(os.fsencode(staged / name), os.fsencode(target), _RENAME_EXCL):
+                    error = ctypes.get_errno()
+                    raise CowFallback(
+                        f"clonefile-failed: cannot install {target}: {os.strerror(error)}"
+                    )
+    _check_deadline(deadline)
+    if set(os.listdir(dst)) - {".git"} != source_names | destination_names:
+        raise OSError("cloned payload does not match the template entries")
+    return "clonefile"
 
-    command = ["cp", "-c", "-R", "-p", "--", *entries, str(dst.resolve())]
-    run = subprocess.run if deadline is None else goalflight_subprocess.run_with_deadline
-    kwargs = {"cwd": str(src.resolve())}
-    if deadline is not None:
-        kwargs.update(
-            deadline=deadline, pass_fds=pass_fds,
-            kill_process_group_on_failure=True,
-        )
-    result = run(
-        command,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        **kwargs,
-    )
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip() or f"exit {result.returncode}"
-        raise OSError(f"cp -c payload failed: {detail}")
-    src_rows = _tree_rows(src)
-    if not _clone_matches_source(src_rows, dst, allow_extra=overlay):
-        raise OSError("cloned payload does not match the template tree")
-    return _classify_clone(src, dst, src_rows)
+
+def _invalidate_generation(payload: Path) -> None:
+    # Invalidate only the pinned generation, never a newer publication.
+    generation = payload.parent
+    try:
+        (generation / "clone-failed").touch()
+    except OSError:
+        try:
+            generation.rename(generation.with_suffix(".failed"))
+        except FileNotFoundError:
+            pass  # Another reader already retired it.
+        except OSError as exc:
+            raise CowFallback(f"clonefile-failed: cannot retire generation: {exc}") from exc
+
+
+def _clone_generation(src: Path, dst: Path, **kwargs) -> str:
+    try:
+        if src.stat().st_dev != dst.parent.stat().st_dev:
+            raise CowFallback("clonefile-unsupported: template and seat are on different volumes")
+        kind = clone_tree_payload(src, dst, **kwargs)
+        if kind != "clonefile":
+            raise CowFallback("clonefile-failed: clone was not verified")
+        return kind
+    except OSError as exc:
+        # Destination and unattributed clone errors say nothing about the source.
+        if exc.filename is not None and Path(os.fsdecode(exc.filename)).is_relative_to(src):
+            _invalidate_generation(src)
+        raise CowFallback(f"clonefile-failed: {_short(exc)}") from exc
+
+
+def _checkout_directory_mode() -> int:
+    umask = os.umask(0)
+    os.umask(umask)
+    return 0o777 & ~umask
 
 
 def normalize_checkout_modes(
-    worktree_path: Path, *, preserve_root_mode: bool = False,
+    worktree_path: Path, *git_prefix: str, preserve_root_mode: bool = False,
+    paths: tuple[bytes, ...] | None = None,
     deadline: float | None = None, pass_fds: tuple[int, ...] = (),
 ) -> None:
     """Apply the current checkout's umask modes to tracked files and directories."""
     shared = _config_get(
-        worktree_path, "core.sharedRepository", deadline=deadline, pass_fds=pass_fds
+        worktree_path, "core.sharedRepository", *git_prefix,
+        deadline=deadline, pass_fds=pass_fds,
     )
     preserve_root_mode = preserve_root_mode or (
         shared is not None
         and shared.lower() not in {"false", "umask"}
     )
-    umask = os.umask(0)
-    os.umask(umask)
-    listed = _git_bytes(
-        worktree_path, "ls-files", "-s", "-z", deadline=deadline,
-        pass_fds=pass_fds,
-    )
-    if listed.returncode != 0:
-        detail = listed.stderr.decode("utf-8", "replace").strip() or "git ls-files failed"
-        raise OSError(detail)
+    directory_mode = _checkout_directory_mode()
+    rows = []
+    batches = ((),) if paths is None else _check_attr_batches(list(paths))
+    for batch in batches:
+        listed = _git_bytes(
+            worktree_path, *git_prefix, "--literal-pathspecs", "ls-files", "-s", "-z",
+            "--", *map(os.fsdecode, batch), deadline=deadline, pass_fds=pass_fds,
+        )
+        if listed.returncode != 0:
+            detail = listed.stderr.decode("utf-8", "replace").strip() or "git ls-files failed"
+            raise OSError(detail)
+        rows.extend(listed.stdout.split(b"\0"))
     directories = set() if preserve_root_mode else {worktree_path}
-    for row in listed.stdout.split(b"\0"):
+    for row in rows:
         _check_deadline(deadline)
         if not row:
             continue
@@ -867,12 +877,12 @@ def normalize_checkout_modes(
         if mode in {b"100644", b"100755"}:
             if path.is_file() and not path.is_symlink():
                 base_mode = 0o777 if mode == b"100755" else 0o666
-                os.chmod(path, base_mode & ~umask)
+                os.chmod(path, base_mode & directory_mode)
         elif mode == b"120000" and path.is_symlink():
             lchmod = getattr(os, "lchmod", None)
             if lchmod is not None:
                 try:
-                    lchmod(path, 0o777 & ~umask)
+                    lchmod(path, directory_mode)
                 except NotImplementedError:
                     pass
                 except OSError as exc:
@@ -887,9 +897,91 @@ def normalize_checkout_modes(
     for directory in sorted(directories, key=lambda item: len(item.parts), reverse=True):
         _check_deadline(deadline)
         if directory.is_dir() and not directory.is_symlink():
-            os.chmod(directory, 0o777 & ~umask)
-    if not preserve_root_mode:
-        os.chmod(worktree_path, 0o777 & ~umask)
+            os.chmod(directory, directory_mode)
+
+
+def _template_git_prefix(
+    private: Path, common: Path, payload: Path, commit: str, pattern: str,
+) -> tuple[str, ...]:
+    info = private / "info"
+    info.mkdir(parents=True, exist_ok=True)
+    (private / "commondir").write_text(str(common) + "\n", encoding="utf-8")
+    (private / "HEAD").write_text(commit + "\n", encoding="utf-8")
+    (info / "sparse-checkout").write_text(pattern, encoding="utf-8")
+    return (
+        "--git-dir", str(private), "--work-tree", str(payload),
+        "-c", "core.splitIndex=false",
+        "-c", "core.untrackedCache=false",
+    )
+
+
+def _rewrite_index_paths(
+    payload: Path, paths: tuple[bytes, ...], *prefix: str,
+    deadline: float | None, pass_fds: tuple[int, ...], env: dict[str, str] | None = None,
+    failure_reason: str | None = None,
+) -> None:
+    for path in paths:
+        target = payload / os.fsdecode(path)
+        if os.path.lexists(target) and stat.S_ISREG(target.lstat().st_mode):
+            target.unlink()
+    if not paths:
+        return
+    rewritten = _git_bytes(
+        payload,
+        *prefix,
+        "-c",
+        "core.sparseCheckout=true",
+        "-c",
+        "core.sparseCheckoutCone=false",
+        "checkout-index",
+        "-f",
+        "-u",
+        "--ignore-skip-worktree-bits",
+        "-z",
+        "--stdin",
+        input_bytes=b"".join(path + b"\0" for path in paths),
+        deadline=deadline,
+        pass_fds=pass_fds,
+        env=env,
+    )
+    if rewritten.returncode != 0:
+        detail = (rewritten.stderr or rewritten.stdout).decode(
+            "utf-8", "replace"
+        ).strip()
+        if failure_reason is not None:
+            raise CowFallback(f"{failure_reason}: {_short(detail)}")
+        raise OSError(f"git checkout-index failed: {_short(detail)}")
+
+
+def _drop_untracked_caches(
+    payload: Path, *prefix: str, deadline: float | None, pass_fds: tuple[int, ...],
+) -> None:
+    pool = _pool()
+    listed = _git_bytes(
+        payload, *prefix, "ls-files", "--others", "-z", deadline=deadline, pass_fds=pass_fds,
+    )
+    if listed.returncode != 0:
+        detail = listed.stderr.decode("utf-8", "replace").strip()
+        raise CowFallback(f"git-error: {_short(detail or 'git ls-files failed')}")
+    cache_dirs = set()
+    for raw_path in listed.stdout.split(b"\0"):
+        _check_deadline(deadline)
+        relative = os.fsdecode(raw_path)
+        if not pool._is_cache_payload_path(relative):
+            continue
+        path = payload / relative
+        _unlink_file(path)
+        for parent in path.parents:
+            if parent == payload:
+                break
+            if pool._is_cache_payload_path(parent.relative_to(payload).as_posix()):
+                cache_dirs.add(parent)
+    for directory in sorted(cache_dirs, key=lambda path: len(path.parts), reverse=True):
+        try:
+            directory.rmdir()
+        except OSError as exc:
+            if exc.errno not in {errno.ENOTEMPTY, errno.ENOENT}:
+                raise
 
 
 def _materialize_sparse_payload(
@@ -905,30 +997,18 @@ def _materialize_sparse_payload(
     deadline: float | None = None,
     pass_fds: tuple[int, ...] = (),
 ) -> tuple[dict, dict | str]:
-    """Write ``commit``'s sparse files into ``payload`` without registering a worktree.
-
-    Hooks do not run: the private git directory is not a checkout, and every
-    command points ``core.hooksPath`` at an empty directory that is deleted
-    with it.
-    """
+    """Write ``commit``'s sparse files into ``payload`` without registering a worktree."""
     pool = _pool()
     common = common_dir or pool._git_common_dir(
         project_root, deadline=deadline, pass_fds=pass_fds
     )
     remint_flagged = pool._remint_cow_flag_path().is_file()
-    hooks = private / "no-hooks"
-    info = private / "info"
-    info.mkdir(parents=True, exist_ok=True)
-    hooks.mkdir(exist_ok=True)
     payload.mkdir(parents=True, exist_ok=True)
-    (private / "commondir").write_text(str(common) + "\n", encoding="utf-8")
-    (private / "HEAD").write_text(commit + "\n", encoding="utf-8")
-    (info / "sparse-checkout").write_text(pattern, encoding="utf-8")
-    prefix = ("--git-dir", str(private), "--work-tree", str(payload))
+    prefix = _template_git_prefix(private, common, payload, commit, pattern)
     if remint_flagged:
         prefix += ("-c", "core.filemode=true")
     probe_kwargs = {"deadline": deadline, "pass_fds": pass_fds}
-    context = _checkout_context(payload, commit, *prefix, **probe_kwargs)
+    context = _checkout_context(payload, commit, *prefix, validate_attributes=True, **probe_kwargs)
     source_commit = None
     source_generation = None
     changed_attribute_paths: tuple[bytes, ...] = ()
@@ -941,20 +1021,28 @@ def _materialize_sparse_payload(
                 *prefix,
                 target_attributes_checked=True,
                 allow_attribute_changes=True,
+                legacy_attributes=not (source_payload.parent / "index").is_file(),
                 **probe_kwargs,
             )
-        except CowFallback as exc:
-            raise CowFallback(f"template-seed-context: {exc.reason}") from exc
-        clone_tree_payload(source_payload, payload, **probe_kwargs)
-        source_commit = source_meta["commit"]
-        source_generation = source_payload.parent.name
+        except CowFallback:
+            # A source that cannot be validated cannot be trusted. Build from
+            # Git directly so only failures of the fresh build refuse the seat.
+            source_payload = None
+            source_meta = None
+        if source_payload is not None and source_meta is not None:
+            seed_clone = _clone_generation(source_payload, payload, **probe_kwargs)
+            source_index = source_payload.parent / "index"
+            if source_index.is_file():
+                shutil.copyfile(source_index, private / "index")
+                if seed_clone == "clonefile" and type(source_meta.get("verified_checkout_mode")) is int:
+                    prefix += _CLONE_STAT_CONFIG
+            source_commit = source_meta["commit"]
+            source_generation = source_payload.parent.name
 
     def git(*args: str) -> str:
         return _git_ok(
             payload,
             *prefix,
-            "-c",
-            f"core.hooksPath={hooks}",
             "-c",
             "core.sparseCheckout=true",
             "-c",
@@ -964,195 +1052,48 @@ def _materialize_sparse_payload(
             pass_fds=pass_fds,
         )
 
-    def rewrite_index_paths(
-        paths: tuple[bytes, ...], *, failure_reason: str | None = None,
-    ) -> None:
-        for path in paths:
-            target = payload / os.fsdecode(path)
-            if os.path.lexists(target) and stat.S_ISREG(target.lstat().st_mode):
-                target.unlink()
-        if not paths:
-            return
-        rewritten = _git_bytes(
-            payload,
-            *prefix,
-            "-c",
-            f"core.hooksPath={hooks}",
-            "-c",
-            "core.sparseCheckout=true",
-            "-c",
-            "core.sparseCheckoutCone=false",
-            "checkout-index",
-            "-f",
-            "-u",
-            "--ignore-skip-worktree-bits",
-            "-z",
-            "--stdin",
-            input_bytes=b"".join(path + b"\0" for path in paths),
-            deadline=deadline,
-            pass_fds=pass_fds,
-        )
-        if rewritten.returncode != 0:
-            detail = (rewritten.stderr or rewritten.stdout).decode(
-                "utf-8", "replace"
-            ).strip()
-            if failure_reason is not None:
-                raise CowFallback(f"{failure_reason}: {_short(detail)}")
-            raise OSError(f"git checkout-index failed: {_short(detail)}")
-
     def dirty_index_paths() -> tuple[bytes, ...]:
-        refreshed = _git_out(
-            payload,
-            *prefix,
-            "-c",
-            f"core.hooksPath={hooks}",
-            "-c",
-            "core.sparseCheckout=true",
-            "-c",
-            "core.sparseCheckoutCone=false",
-            "update-index",
-            "--refresh",
-            deadline=deadline,
-            pass_fds=pass_fds,
+        status = _git_bytes(
+            payload, *prefix, "status", "--porcelain", "--no-renames",
+            "--untracked-files=no", "-z", **probe_kwargs,
         )
-        if refreshed.returncode not in (0, 1):
-            detail = (refreshed.stderr or refreshed.stdout or "").strip()
-            raise CowFallback(
-                f"template-seed-dirty: cannot refresh index: {_short(detail)}"
-            )
-        result = _git_bytes(
-            payload, *prefix, "diff-files", "--name-only", "-z",
-            deadline=deadline, pass_fds=pass_fds,
-        )
-        if result.returncode != 0 or (
-            result.stdout and not result.stdout.endswith(b"\0")
-        ):
-            raise CowFallback("template-seed-dirty: cannot list dirty index paths")
-        paths = tuple(path for path in result.stdout.split(b"\0") if path)
-        if result.stdout and len(paths) != len(result.stdout.split(b"\0")) - 1:
-            raise CowFallback("template-seed-dirty: invalid dirty index paths")
-        return paths
+        rows = status.stdout.split(b"\0")
+        if status.returncode != 0 or rows[-1] or any(len(row) < 4 for row in rows[:-1]):
+            raise CowFallback("template-seed-dirty: invalid tracked status")
+        return tuple(row[3:] for row in rows[:-1] if row[1:2] != b" ")
 
-    def drop_untracked_caches() -> None:
-        listed = _git_bytes(
-            payload,
-            *prefix,
-            "ls-files",
-            "-z",
-            deadline=deadline,
-            pass_fds=pass_fds,
-        )
-        if listed.returncode != 0:
-            detail = (listed.stderr or listed.stdout).decode("utf-8", "replace").strip()
-            raise CowFallback(f"git-error: {_short(detail)}")
-        tracked = {
-            os.fsdecode(path) for path in listed.stdout.split(b"\0") if path
-        }
-        for relative, kind, _link, _size in _tree_rows(payload):
-            _check_deadline(deadline)
-            if not pool._is_cache_payload_path(relative) or relative in tracked:
-                continue
-            if kind == "dir" and any(
-                path.startswith(relative + "/") for path in tracked
-            ):
-                continue
-            path = payload / relative
-            if kind == "dir":
-                _rm_real_dir(path)
-            else:
-                _unlink_file(path)
-
-    def dirty_status() -> str | None:
-        status = git(
-            "status",
-            "--porcelain",
-            "--ignored",
-            "--untracked-files=all",
-        )
-        return next(
-            (
-                line
-                for line in status.splitlines()
-                if line
-                and (line[:2] in {"??", "!!"} or line[1] != " ")
-                and not (
-                    remint_flagged
-                    and line[:2] in {"??", "!!"}
-                    and pool._is_cache_payload_path(line[3:])
-                )
-            ),
-            None,
-        )
-
-    def has_dirt() -> bool:
-        prefix_args = (
-            *prefix,
-            "-c",
-            f"core.hooksPath={hooks}",
-            "-c",
-            "core.sparseCheckout=true",
-            "-c",
-            "core.sparseCheckoutCone=false",
-        )
-        refreshed = _git_out(
-            payload,
-            *prefix_args,
-            "update-index",
-            "--refresh",
-            deadline=deadline,
-            pass_fds=pass_fds,
-        )
-        tracked = _git_out(
-            payload,
-            *prefix_args,
-            "diff-files",
-            "--quiet",
-            deadline=deadline,
-            pass_fds=pass_fds,
-        )
-        for result in (refreshed, tracked):
-            if result.returncode not in (0, 1):
-                detail = (result.stderr or result.stdout or "").strip()
-                raise CowFallback(f"git-error: {_short(detail)}")
-        return (
-            refreshed.returncode != 0
-            or tracked.returncode != 0
-            or dirty_status() is not None
-        )
-
-    seeded = source_commit is not None
     if source_commit is None:
         git("read-tree", commit)
         git("sparse-checkout", "reapply")
-        git("checkout-index", "--all")
+        git("checkout-index", "-u", "--all")
     else:
-        git("read-tree", source_commit)
-        git("sparse-checkout", "reapply")
+        if not (private / "index").is_file():
+            git("read-tree", source_commit)
+            git("sparse-checkout", "reapply")
+            if not remint_flagged:
+                git("update-index", "--refresh")
         if remint_flagged:
-            drop_untracked_caches()
+            _drop_untracked_caches(payload, *prefix, **probe_kwargs)
             dirty_paths = dirty_index_paths()
             if dirty_paths:
-                rewrite_index_paths(
-                    dirty_paths, failure_reason="template-seed-dirty"
+                _rewrite_index_paths(
+                    payload, dirty_paths, *prefix, failure_reason="template-seed-dirty", **probe_kwargs,
                 )
-            seeded = not has_dirt()
-        else:
-            git("update-index", "--refresh")
-        if seeded:
-            git("read-tree", "-m", "-u", source_commit, commit)
-            paths = [
-                path
-                for path in changed_attribute_paths
-                if os.path.lexists(payload / os.fsdecode(path))
-            ]
-            rewrite_index_paths(paths)
-    if remint_flagged and source_commit is not None:
-        if not seeded or has_dirt():
-            raise CowFallback("template-seed-dirty: dirty cloned payload")
-    else:
-        dirty = dirty_status()
-        if dirty:
-            raise CowFallback(f"template-not-pristine: {_short(dirty)}")
+        git("read-tree", "-m", "-u", source_commit, commit)
+        paths = [
+            path
+            for path in changed_attribute_paths
+            if os.path.lexists(payload / os.fsdecode(path))
+        ]
+        _rewrite_index_paths(payload, tuple(paths), *prefix, **probe_kwargs)
+    normalize_checkout_modes(payload, *prefix, **probe_kwargs)
+    # Publication uses Git's ordinary checks. The relaxed stat comparison
+    # only applies while working from a just-verified directory clone.
+    if prefix[-len(_CLONE_STAT_CONFIG):] == _CLONE_STAT_CONFIG:
+        prefix = prefix[:-len(_CLONE_STAT_CONFIG)]
+    status = git(*_TEMPLATE_STATUS)
+    if status:
+        raise CowFallback(f"template-not-pristine: {_short(status.splitlines()[0])}")
     _verify_checkout_config(payload, context, *prefix, **probe_kwargs)
     seed_source = (
         {"generation_id": source_generation, "commit": source_commit}
@@ -1215,15 +1156,11 @@ def _git_bytes(
 ) -> subprocess.CompletedProcess[bytes]:
     if input_bytes is not None and input_file is not None:
         raise ValueError("input_bytes and input_file are mutually exclusive")
-    if deadline is not None and args[:2] != ("-c", "core.hooksPath=/dev/null"):
-        args = (
-            "-c", "core.hooksPath=/dev/null",
-            "-c", "submodule.recurse=false",
-            *args,
-        )
+    args = (*_POPULATION_GIT_CONFIG, "-c", "submodule.recurse=false", *args)
     if input_file is not None and deadline is None:
         deadline = time.monotonic() + _TEMPLATE_BUILD_MAX_TIMEOUT_S
     run = subprocess.run if deadline is None else goalflight_subprocess.run_with_deadline
+    env = _pool()._seat_git_env(cwd, env)
     kwargs = {"env": env} if env is not None else {}
     if deadline is not None:
         kwargs.update(
@@ -1261,28 +1198,23 @@ def _git_bytes(
 
 
 def retryable_failure(reason: str | None) -> bool:
-    """Whether a plain fallback can recover on a later CoW attempt.
+    """Whether a failed CoW preparation may succeed on a later retry.
 
     A missing template is a builder race. Seed context, dirty-seed, attribute
     probe, timeout, and lock-deadline failures may clear on a later attempt;
-    other conversion, path, pristine, and filesystem failures stay plain.
+    other conversion, path, pristine, and filesystem failures stay terminal.
     """
     if not reason:
         return False
-    if reason == "no-template":
+    if reason == "no-template" or reason.startswith("no-template:"):
         return True
-    if reason == "conversion:check-attr" or reason.startswith((
-        "template-seed-context:",
-        "template-seed-dirty:",
-    )):
+    if reason == "conversion:check-attr" or reason.startswith("template-seed-dirty:"):
         return True
     if reason.startswith((
         "conversion:",
-        "template-path-mismatch",
         "template-not-pristine",
         "filesystem-not-apfs",
         "platform-not-darwin",
-        "clonefile-not-proven",
     )):
         return False
     lowered = reason.lower()
@@ -1382,8 +1314,9 @@ def _template_build_deadline(
 ) -> float:
     """Return the active mode's bounded deadline for one template build."""
     started = time.monotonic()
-    if _pool()._remint_cow_flag_path().is_file():
-        return started + _TEMPLATE_BUILD_FLAGGED_TIMEOUT_S
+    pool = _pool()
+    if pool._remint_cow_flag_path().is_file():
+        return pool._cap_seat_deadline(started + _TEMPLATE_BUILD_FLAGGED_TIMEOUT_S)
     probe_deadline = min(
         overall_deadline,
         started + _TEMPLATE_BUILD_PATH_PROBE_TIMEOUT_S,
@@ -1411,12 +1344,12 @@ def _template_build_deadline(
 # Bytes of pathname text per ``check-attr`` call. Paths are passed as ARGUMENTS,
 # so the bound that matters is the kernel's argument-block limit, not a count:
 # macOS ARG_MAX is 1 MiB (``getconf ARG_MAX`` = 1048576) and the block also holds
-# argv[0], the options, and the whole environment. 128 KiB leaves an order of
+# argv[0], the options, and the whole environment. 64 KiB leaves an order of
 # magnitude of headroom for even a very large environment, and costs little:
-# measured 2026-10-24, one call carrying 4000 of project-a's paths (~452 KiB of
-# pathname text) returned in 0.81 s, so a 128 KiB batch is a fraction of that and
-# a 17,156-path tree needs ~15 calls.
-_CHECK_ATTR_BATCH_BYTES = 128 * 1024
+# measured 2026-10-24, one call carrying 4000 sample paths (~452 KiB of pathname
+# text) returned in 0.81 s, so a 64 KiB batch is a fraction of that and a
+# 17,156-path tree needs ~30 calls.
+_CHECK_ATTR_BATCH_BYTES = 64 * 1024
 
 # Seconds for one batch. Generous: the slowest measured call of any batch size on
 # any repo here was 0.81 s, so this fires only on a genuine fault, never on work.
@@ -1454,7 +1387,7 @@ def _check_attr_argv(
     """One ``check-attr`` call over a batch, or None when it had to be killed.
 
     Paths are arguments and stdin is /dev/null, which is the whole point: the
-    ``--stdin`` form of this call deadlocks. Measured 2026-10-24 on project-a (17,156
+    ``--stdin`` form of this call deadlocks. Measured 2026-10-24 on sample-kb (17,156
     paths, no .gitattributes anywhere, so no rule can match): one path through
     ``--stdin`` returned in 0.06 s, 500 paths never returned, and the hung ``git``
     had used 0.01 s of CPU after 28 minutes, i.e. it was blocked rather than
@@ -1466,8 +1399,7 @@ def _check_attr_argv(
     """
     argv = [
         "git",
-        *( ["-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false"]
-           if deadline is not None else [] ),
+        *_POPULATION_GIT_CONFIG, "-c", "submodule.recurse=false",
         *prefix, "check-attr",
         f"--source={commit}",
         "-z",
@@ -1517,6 +1449,7 @@ def _check_attr_argv(
 
 def _checkout_attributes(
     cwd: Path, commit: str, *prefix: str,
+    paths: list[bytes] | None = None,
     deadline: float | None = None, pass_fds: tuple[int, ...] = (),
 ) -> str:
     """Fingerprint Git's effective checkout attributes, or refuse conversion.
@@ -1525,13 +1458,14 @@ def _checkout_attributes(
     separate retryable reason. Git applies macros, ``info/attributes``, and the
     global and system files.
     """
-    listed = _git_bytes(
-        cwd, *prefix, "ls-tree", "-r", "-z", "--name-only", commit,
-        deadline=deadline, pass_fds=pass_fds,
-    )
-    if listed.returncode != 0:
-        raise CowFallback("conversion:check-attr")
-    paths = [path for path in listed.stdout.split(b"\0") if path]
+    if paths is None:
+        listed = _git_bytes(
+            cwd, *prefix, "ls-tree", "-r", "-z", "--name-only", commit,
+            deadline=deadline, pass_fds=pass_fds,
+        )
+        if listed.returncode != 0:
+            raise CowFallback("conversion:check-attr")
+        paths = [path for path in listed.stdout.split(b"\0") if path]
     fingerprint = hashlib.sha256()
     for batch in _check_attr_batches(paths):
         try:
@@ -1652,16 +1586,61 @@ def _verify_checkout_config(
         raise CowFallback("conversion:checkout-config-changed")
 
 
+def _external_attribute_digest(
+    cwd: Path, *prefix: str,
+    deadline: float | None = None, pass_fds: tuple[int, ...] = (),
+) -> str | None:
+    """Fingerprint the attribute inputs outside the immutable commit tree."""
+    options = {"deadline": deadline, "pass_fds": pass_fds}
+    commands = (
+        ("var", "GIT_ATTR_SYSTEM"),
+        ("var", "GIT_ATTR_GLOBAL"),
+        ("rev-parse", "--git-path", "info/attributes"),
+    )
+    digest = hashlib.sha256()
+    for command in commands:
+        result = _git_bytes(cwd, *prefix, *command, **options)
+        if result.returncode == 129 and command[0] == "var":
+            # Older Git exposes these inputs only through check-attr.
+            return None
+        if result.returncode == 1 and command[0] == "var" and not result.stdout:
+            digest.update(b"\0")
+            continue
+        if result.returncode != 0 or not result.stdout.endswith(b"\n"):
+            raise CowFallback("conversion:check-attr")
+        path = cwd / os.fsdecode(result.stdout[:-1])
+        try:
+            mode = path.stat().st_mode
+            if stat.S_ISREG(mode):
+                content = path.read_bytes()
+            elif path.resolve() == Path("/dev/null"):
+                content = b""
+            else:
+                raise CowFallback("conversion:check-attr")
+        except FileNotFoundError:
+            content = b""
+        # Each input has a fixed-width digest, independent of its pathname.
+        digest.update(hashlib.sha256(content).digest())
+    return digest.hexdigest()
+
+
 def _checkout_context(
     cwd: Path, commit: str, *prefix: str,
+    validate_attributes: bool = False, legacy_attributes: bool = False,
     deadline: float | None = None, pass_fds: tuple[int, ...] = (),
 ) -> dict:
     """Record the checkout inputs in the private Git directory or linked seat."""
     probe_kwargs = {"deadline": deadline, "pass_fds": pass_fds}
+    config = _checkout_config(cwd, *prefix, **probe_kwargs)
+    digest = None if legacy_attributes else _external_attribute_digest(cwd, *prefix, **probe_kwargs)
+    if validate_attributes or digest is None:
+        effective = _checkout_attributes(cwd, commit, *prefix, **probe_kwargs)
+        if digest is None:
+            digest = effective
     return {
         "git_build": _git_ok(cwd, "version", "--build-options", **probe_kwargs),
-        "checkout_attributes": _checkout_attributes(cwd, commit, *prefix, **probe_kwargs),
-        **_checkout_config(cwd, *prefix, **probe_kwargs),
+        "checkout_attributes": digest,
+        **config,
     }
 
 
@@ -1753,6 +1732,7 @@ def _verify_template_context(
     cwd: Path, meta: dict, base: str, *prefix: str,
     target_attributes_checked: bool = False,
     allow_attribute_changes: bool = False,
+    legacy_attributes: bool = False,
     deadline: float | None = None, pass_fds: tuple[int, ...] = (),
 ) -> tuple[bytes, ...]:
     commit = meta["commit"]
@@ -1764,7 +1744,9 @@ def _verify_template_context(
         changed_paths = _attributes_requiring_rewrite(
             cwd, commit, base, *prefix, **probe_kwargs,
         )
-    context = _checkout_context(cwd, commit, *prefix, **probe_kwargs)
+    context = _checkout_context(
+        cwd, commit, *prefix, legacy_attributes=legacy_attributes, **probe_kwargs,
+    )
     for key, value in context.items():
         if meta.get(key, ...) == value:
             continue
@@ -1774,9 +1756,21 @@ def _verify_template_context(
             "core.symlinks": "symlinks",
             "core.precomposeUnicode": "precomposeunicode",
         }.get(key, "template-config")
+        if reason == "template-attributes":
+            _checkout_attributes(cwd, base, *prefix, **probe_kwargs)
         raise CowFallback(f"conversion:{reason}")
     if base != commit and not target_attributes_checked:
-        _checkout_attributes(cwd, base, *prefix, **probe_kwargs)
+        listed = _git_bytes(
+            cwd, *prefix, "diff", "--name-only", "-z", "--no-renames",
+            "--diff-filter=ACMRT", commit, base, "--", **probe_kwargs,
+        )
+        if listed.returncode != 0:
+            raise CowFallback("conversion:check-attr")
+        _checkout_attributes(
+            cwd, base, *prefix,
+            paths=[path for path in listed.stdout.split(b"\0") if path] + list(changed_paths),
+            **probe_kwargs,
+        )
     return changed_paths
 
 
@@ -1789,16 +1783,21 @@ def _unlink_file(path: Path) -> None:
 
 def _drop_reader_lock_if_free(path: Path) -> None:
     """Unlink a reader lock when no reader holds it. Leave it when the lock is busy."""
-    state, fd = _try_exclusive(path, create=False)
-    if state != "free" or fd is None:
-        return
-    try:
-        _unlink_file(path)
-    finally:
-        _unlock(fd)
+    with _shared_lock_guard:
+        if _shared_lock_held(path):
+            return
+        state, fd = _try_exclusive(path, create=False)
+        if state != "free" or fd is None:
+            return
+        try:
+            _unlink_file(path)
+        finally:
+            _unlock(fd)
 
 
 def _read_meta(profile: Path, gen_id: str) -> dict | None:
+    if (profile / "gens" / gen_id / "clone-failed").exists():
+        return None
     try:
         payload = json.loads((profile / "gens" / gen_id / "meta.json").read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
@@ -1808,40 +1807,99 @@ def _read_meta(profile: Path, gen_id: str) -> dict | None:
     return payload
 
 
+def _published_default_commit(profile: Path) -> str | None:
+    try:
+        return (profile / "default-commit").read_text(encoding="utf-8").strip() or None
+    except FileNotFoundError:
+        # Before default tracking, the existing current template was the
+        # deployed fallback. Preserve it when opening an older profile.
+        try:
+            current = (profile / "current").read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return None
+        meta = _read_meta(profile, current)
+        return meta["commit"] if meta is not None else None
+
+
+def _write_template_pointer(pointer: Path, value: str) -> None:
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    temporary = pointer.with_name(f".{pointer.name}.{os.getpid()}.tmp")
+    temporary.write_text(value + "\n", encoding="utf-8")
+    os.replace(temporary, pointer)
+
+
+def _retained_generations(template_root: Path, digest: str) -> dict[str, dict]:
+    """Return retained distinct commits in most-recently-used order."""
+    profile = template_root / "profiles" / digest
+    lock_dir = template_root / "locks" / digest
+    newest = {}
+    try:
+        locks = list(lock_dir.iterdir())
+    except FileNotFoundError:
+        return {}
+    for lock in locks:
+        gen_dir = profile / "gens" / lock.name
+        try:
+            info = lock.lstat()
+            if not stat.S_ISREG(info.st_mode) or not (gen_dir / "payload").is_dir():
+                continue
+            published = (gen_dir / "meta.json").stat().st_mtime_ns
+        except FileNotFoundError:
+            continue
+        meta = _read_meta(profile, lock.name)
+        if meta is None:
+            continue
+        # Metadata is written once before publication. Reader touches update
+        # only the lock mtime, which ranks the newest publications across commits.
+        commit = meta["commit"]
+        publication = (published, lock.name)
+        if commit not in newest or publication > newest[commit][0]:
+            newest[commit] = (publication, info.st_mtime_ns, meta)
+
+    ranked = sorted(newest.values(), key=lambda entry: (entry[1], entry[0]), reverse=True)
+    retained = ranked[:_MAX_TEMPLATE_GENERATIONS]
+    default = newest.get(_published_default_commit(profile))
+    if default is not None and default not in retained:
+        retained[-1:] = [default]
+    return {gen_id: meta for (_published, gen_id), _recency, meta in retained}
+
+
 def _remove_other_generations(
     template_root: Path,
     digest: str,
-    *,
-    keep: str,
 ) -> None:
+    keep = _retained_generations(template_root, digest)
     gens = template_root / "profiles" / digest / "gens"
     try:
         children = list(gens.iterdir())
     except FileNotFoundError:
         children = []
     for child in children:
-        if child.name == keep or child.is_symlink() or not child.is_dir():
+        if child.name in keep or child.is_symlink() or not child.is_dir():
             continue
         lock = template_root / "locks" / digest / child.name
-        state, fd = _try_exclusive(lock, create=False)
-        if state == "busy":
-            continue
-        try:
-            _rm_real_dir(child)
-            # ``missing`` has no reader: readers do not create the lock file.
-            # ``free`` holds the only lock, so the inode can go with the payload.
-            if state == "free":
-                _unlink_file(lock)
-        finally:
-            if fd is not None:
-                _unlock(fd)
+        with _shared_lock_guard:
+            if _shared_lock_held(lock):
+                continue
+            state, fd = _try_exclusive(lock, create=False)
+            if state == "busy":
+                continue
+            try:
+                _rm_real_dir(child)
+                # ``missing`` has no reader: readers do not create the lock file.
+                # ``free`` holds the only lock, so the inode can go with the payload.
+                if state == "free":
+                    _unlink_file(lock)
+            finally:
+                if fd is not None:
+                    _unlock(fd)
     lock_dir = template_root / "locks" / digest
     try:
         leftovers = list(lock_dir.iterdir())
     except FileNotFoundError:
         return
     for leftover in leftovers:
-        if leftover.name == keep or leftover.is_symlink() or not leftover.is_file():
+        if leftover.name in keep or leftover.is_symlink() or not leftover.is_file():
             continue
         if (gens / leftover.name).exists():
             continue
@@ -1871,35 +1929,44 @@ def _retire_other_profiles(
             continue
         held: list[tuple[int, str]] = []
         try:
-            gens = child / "gens"
-            busy = False
-            if gens.is_dir():
-                for gen in gens.iterdir():
-                    if gen.is_symlink() or not gen.is_dir():
-                        continue
-                    state, fd = _try_exclusive(
-                        template_root / "locks" / child.name / gen.name,
-                        create=False,
-                    )
-                    if state == "busy":
-                        busy = True
-                        break
-                    if state == "free" and fd is not None:
-                        held.append((fd, gen.name))
-            if not busy:
-                _rm_real_dir(child)
-                for fd, gen_name in held:
-                    _unlink_file(
-                        template_root / "locks" / child.name / gen_name
-                    )
-                lock_dir = template_root / "locks" / child.name
-                try:
-                    for leftover in list(lock_dir.iterdir()):
-                        if leftover.is_file() and not leftover.is_symlink():
-                            _drop_reader_lock_if_free(leftover)
-                    lock_dir.rmdir()
-                except (FileNotFoundError, OSError):
-                    pass
+            try:
+                current = (child / "current").read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeError):
+                current = None
+            meta = _read_meta(child, current) if current else None
+            if meta and meta.get("verified_checkout_mode") not in (None, _checkout_directory_mode()):
+                continue
+            with _shared_lock_guard:
+                gens = child / "gens"
+                busy = False
+                if gens.is_dir():
+                    for gen in gens.iterdir():
+                        if gen.is_symlink() or not gen.is_dir():
+                            continue
+                        lock = template_root / "locks" / child.name / gen.name
+                        if _shared_lock_held(lock):
+                            busy = True
+                            break
+                        state, fd = _try_exclusive(lock, create=False)
+                        if state == "busy":
+                            busy = True
+                            break
+                        if state == "free" and fd is not None:
+                            held.append((fd, gen.name))
+                if not busy:
+                    _rm_real_dir(child)
+                    for fd, gen_name in held:
+                        _unlink_file(
+                            template_root / "locks" / child.name / gen_name
+                        )
+                    lock_dir = template_root / "locks" / child.name
+                    try:
+                        for leftover in list(lock_dir.iterdir()):
+                            if leftover.is_file() and not leftover.is_symlink():
+                                _drop_reader_lock_if_free(leftover)
+                        lock_dir.rmdir()
+                    except (FileNotFoundError, OSError):
+                        pass
         finally:
             for fd, _gen_name in held:
                 _unlock(fd)
@@ -1915,6 +1982,7 @@ def _publish_generation(
     pattern: str,
     source_payload: Path | None = None,
     source_meta: dict | None = None,
+    source_context_current: bool = True,
     deadline: float | None = None,
     pass_fds: tuple[int, ...] = (),
 ) -> str:
@@ -1925,28 +1993,8 @@ def _publish_generation(
     private = staging / "private-git"
     final = profile / "gens" / gen_id
     lock_path = profile.parent.parent / "locks" / digest / gen_id
+    lock_fd = None
     try:
-        parent_id = _read_text(profile / "current")
-        parent_meta = _read_meta(profile, parent_id) if parent_id else None
-        parent_payload = profile / "gens" / parent_id / "payload" if parent_id else None
-        ready_parent = bool(
-            parent_id
-            and parent_meta is not None
-            and (profile.parent.parent / "locks" / digest / parent_id).is_file()
-            and parent_payload is not None
-            and parent_payload.is_dir()
-        )
-        expected_seed_source = (
-            {"generation_id": parent_id, "commit": parent_meta["commit"]}
-            if ready_parent and parent_meta is not None and parent_id is not None
-            else None
-        )
-        if ready_parent and (
-            source_payload != parent_payload
-            or source_meta is None
-            or source_meta.get("commit") != parent_meta["commit"]
-        ):
-            raise CowFallback("template-seed-required: ready parent is available")
         context, seed_source = _materialize_sparse_payload(
             project_root, payload, private, commit, pattern,
             source_payload=source_payload,
@@ -1954,8 +2002,14 @@ def _publish_generation(
             common_dir=template_root.parent,
             deadline=deadline, pass_fds=pass_fds,
         )
-        if ready_parent and seed_source != expected_seed_source:
+        if (
+            source_payload is not None
+            and source_context_current
+            and seed_source != {"generation_id": source_payload.parent.name, "commit": source_meta["commit"]}
+            and not (seed_source == "fresh")
+        ):
             raise CowFallback("template-seed-required: parent was not seeded")
+        (private / "index").rename(staging / "index")
         _rm_real_dir(private)
         _write_json_atomic(
             staging / "meta.json",
@@ -1964,31 +2018,25 @@ def _publish_generation(
                 "commit": commit,
                 "profile_digest": digest,
                 "seed_source": seed_source,
+                "verified_checkout_mode": stat.S_IMODE(payload.stat().st_mode),
                 **context,
             },
         )
         final.parent.mkdir(parents=True, exist_ok=True)
+        lock_fd = _lock(lock_path, fcntl.LOCK_EX, create=True)
         os.rename(staging, final)
-        # The reader lock exists before ``current`` moves. Readers do not create it.
-        lock_fd = _open_lock(lock_path, create=True)
-        os.close(lock_fd)
-        pointer = profile / "current"
-        temporary = profile / f".current.{os.getpid()}.tmp"
-        temporary.write_text(gen_id + "\n", encoding="utf-8")
-        os.replace(temporary, pointer)
+        _write_template_pointer(profile / "current", gen_id)
     except BaseException:
         _rm_real_dir(staging)
-        if final.exists() and _read_text(profile / "current") != gen_id:
+        if lock_fd is not None:
             _rm_real_dir(final)
-            _drop_reader_lock_if_free(lock_path)
+            _unlink_file(lock_path)
         raise
     finally:
+        if lock_fd is not None:
+            _unlock(lock_fd)
         with contextlib.suppress(OSError):
             staging.parent.rmdir()
-    try:
-        _remove_other_generations(template_root, digest, keep=gen_id)
-    except OSError:
-        pass
     return gen_id
 
 
@@ -1998,17 +2046,24 @@ def prepare_for_new_seat(
     base_commit: str,
     pattern: str,
     force_refresh: bool = False,
+    publish_default: bool = False,
+    _acquire_generation: bool = False,
+    _revalidate: bool = False,
     deadline: float | None = None,
     pass_fds: tuple[int, ...] = (),
-) -> str | None:
-    """Publish a usable generation, or return a plain-fallback reason.
+) -> str | _Generation | None:
+    """Publish a usable generation, or return why preparation failed.
 
-    Expected I/O failures stay in the reason. They do not escape to the caller,
-    so a plain seat can still be created. No template directory is created when
-    this volume cannot clone.
+    Expected I/O failures stay in the reason so callers can apply their
+    fallback policy. Seat population can retain the shared generation lock
+    through seeding, closing the publication race after the builder lock drops.
+    No template directory is created when this volume cannot clone.
     """
-    remint_flagged = _pool()._remint_cow_flag_path().is_file()
+    pool = _pool()
+    remint_flagged = pool._remint_cow_flag_path().is_file()
     deadline = _population_deadline(deadline)
+    if remint_flagged:
+        deadline = pool._cap_seat_deadline(time.monotonic() + _TEMPLATE_BUILD_FLAGGED_TIMEOUT_S)
     supported, fs_reason, _filesystem = clonefile_support(project_root)
     if not supported:
         return fs_reason or "filesystem-not-apfs"
@@ -2017,17 +2072,19 @@ def prepare_for_new_seat(
         template_root = templates_root(
             project_root, deadline=deadline, pass_fds=pass_fds
         )
-        lock_deadline = (
-            time.monotonic() + _TEMPLATE_BUILD_FLAGGED_TIMEOUT_S
-            if remint_flagged else deadline
-        )
+        if remint_flagged:
+            deadline = pool._cap_seat_deadline(
+                time.monotonic() + _TEMPLATE_BUILD_FLAGGED_TIMEOUT_S
+            )
         fd = _lock(
             template_root / "locks" / f"{digest}.build",
             fcntl.LOCK_EX, create=True,
-            deadline=lock_deadline,
+            deadline=deadline,
         )
         if remint_flagged:
-            deadline = time.monotonic() + _TEMPLATE_BUILD_FLAGGED_TIMEOUT_S
+            deadline = pool._cap_seat_deadline(
+                time.monotonic() + _TEMPLATE_BUILD_FLAGGED_TIMEOUT_S
+            )
     except CowFallback as exc:
         return exc.reason
     except goalflight_subprocess.ProcessGroupTerminationUncertain:
@@ -2037,129 +2094,145 @@ def prepare_for_new_seat(
     except OSError as exc:
         return f"template-build-failed: {_short(exc)}"
     profile = template_root / "profiles" / digest
-    current = None
+    source_id = None
+    generation = None
     try:
         _check_deadline(deadline)
         try:
             _rm_real_dir(profile / "building")
         except OSError as exc:
             return f"template-build-failed: {_short(exc)}"
-        current = _read_text(profile / "current")
+        generation = _open_nearest_generation(
+            project_root, template_root, digest, base_commit, pattern,
+            deadline=deadline, pass_fds=pass_fds,
+        )
+        source_id = generation.gen_id if generation is not None else None
         if not force_refresh:
             recent_failure = _recent_template_build_failure(
-                profile, base_commit, source_generation=current,
+                profile, base_commit, source_generation=source_id,
             )
             if recent_failure is not None:
                 return recent_failure
-        meta = _read_meta(profile, current) if current else None
+        meta = generation.meta if generation is not None else None
         commit = str(meta.get("commit")) if meta else ""
-        same_commit = bool(commit) and commit == base_commit
+        context_current = False
+        if meta is not None:
+            context_keys = {
+                "git_build",
+                "checkout_attributes",
+                "checkout_config",
+                "core.autocrlf",
+                "core.symlinks",
+                "core.precomposeUnicode",
+            }
+            if context_keys <= meta.keys():
+                try:
+                    context = _checkout_context(
+                        project_root,
+                        commit,
+                        deadline=deadline,
+                        pass_fds=pass_fds,
+                    )
+                except CowFallback:
+                    pass
+                else:
+                    context_current = all(
+                        meta.get(key, ...) == value
+                        for key, value in context.items()
+                    )
+        if _revalidate and generation is not None:
+            payload = generation.payload
+            with tempfile.TemporaryDirectory(dir=profile) as temp:
+                private = Path(temp)
+                prefix = _template_git_prefix(
+                    private, template_root.parent, payload, commit, pattern,
+                )
+                shutil.copyfile(payload.parent / "index", private / "index")
+                status = _git_ok(
+                    payload, *prefix, "-c", "core.sparseCheckout=true",
+                    "-c", "core.sparseCheckoutCone=false", *_TEMPLATE_STATUS,
+                    deadline=deadline, pass_fds=pass_fds,
+                )
+            if status:
+                _invalidate_generation(payload)
+                generation.release()
+                generation = None
+                context_current = False
         refresh_fraction = _template_refresh_fraction(project_root)
-        diff = (
-            _tree_diff_bytes(
-                project_root, commit, base_commit, pattern,
-                deadline=deadline, pass_fds=pass_fds,
-            )
-            if commit and not same_commit
-            else None
+        attributes_changed = generation is not None and _attributes_changed(
+            project_root, generation.commit, base_commit,
+            deadline=deadline, pass_fds=pass_fds,
         )
-        lock_ready = bool(current) and (
-            template_root / "locks" / digest / current
-        ).is_file()
-        remint_refresh = (
-            force_refresh and remint_flagged
-        )
-        attributes_changed = bool(commit and lock_ready) and _attributes_changed(
-            project_root, commit, base_commit, deadline=deadline, pass_fds=pass_fds,
-        )
-        # Flagged forced refreshes publish a new generation, seeded from the
-        # current payload when its checkout context is still compatible.
-        # Reuse a stale generation only while its per-seat rewritten blobs stay
-        # within the threshold. Refreshes below still clone it to share unchanged
-        # extents.
         reusable = (
-            not remint_refresh
-            and lock_ready
-            and meta is not None
-            and {"git_build", "checkout_attributes", "checkout_config"} <= meta.keys()
+            generation is not None
+            and context_current
+            and (generation.payload.parent / "index").is_file()
             and not attributes_changed
             and (
-                same_commit
+                generation.commit == base_commit
                 or (
                     not force_refresh
-                    and diff is not None
-                    and _diff_within_refresh_fraction(diff, refresh_fraction)
+                    and _diff_within_refresh_fraction(generation.diff, refresh_fraction)
                 )
             )
         )
+        default_pointer = profile / "default-commit"
         if reusable:
-            _clear_template_build_failure(profile, base_commit)
-            try:
-                _remove_other_generations(
-                    template_root, digest, keep=current or ""
-                )
-                _retire_other_profiles(template_root, keep=digest)
-            except OSError:
-                pass
-            return None
-        _check_deadline(deadline)
-        source_payload = None
-        source_fd = None
-        if (
-            current
-            and commit
-            and lock_ready
-            and meta is not None
-        ):
-            try:
-                source_fd = _lock(
-                    template_root / "locks" / digest / current,
-                    fcntl.LOCK_SH, create=False, deadline=deadline,
-                )
-                candidate = profile / "gens" / current / "payload"
-                if candidate.is_dir():
-                    source_payload = candidate
-            except OSError:
-                pass
-        published = None
-        try:
+            generation.touch()
+        else:
+            # Snapshot the legacy fallback before a branch can replace current.
+            if not default_pointer.exists():
+                _write_template_pointer(default_pointer, _published_default_commit(profile) or "")
+            _check_deadline(deadline)
             template_deadline = _template_build_deadline(
                 project_root,
                 base_commit,
                 overall_deadline=deadline,
                 pass_fds=pass_fds,
             )
-            published = _publish_generation(
+            _publish_generation(
                 project_root,
                 template_root=template_root,
                 digest=digest,
                 commit=base_commit,
                 pattern=pattern,
-                source_payload=source_payload,
-                source_meta=meta,
+                source_payload=generation.payload if context_current else None,
+                source_meta=generation.meta if context_current else None,
+                source_context_current=context_current,
                 deadline=template_deadline,
                 pass_fds=pass_fds,
             )
-        finally:
-            if source_fd is not None:
-                _unlock(source_fd)
-        if source_payload is not None and published is not None:
-            try:
-                _remove_other_generations(
-                    template_root, digest, keep=published
-                )
-            except OSError:
-                pass
+        if publish_default and (not reusable or generation.commit == base_commit):
+            _write_template_pointer(default_pointer, base_commit)
+        if generation is not None:
+            generation.release()
+            generation = None
+        with contextlib.suppress(OSError):
+            _remove_other_generations(template_root, digest)
         try:
             _retire_other_profiles(template_root, keep=digest)
         except OSError:
             pass
         _clear_template_build_failure(profile, base_commit)
+        if _acquire_generation:
+            generation = open_usable_generation(
+                project_root,
+                base_commit=base_commit,
+                pattern=pattern,
+                deadline=deadline,
+                pass_fds=pass_fds,
+            )
+            if generation is None:
+                raise CowFallback(
+                    "template-build-failed: published generation unavailable"
+                )
+            acquired, generation = generation, None
+            return acquired
         return None
     except CowFallback as exc:
-        if not _deadline_expired_before_git_start(exc):
+        if not _pool()._cow_clone_refused(exc.reason) and not _deadline_expired_before_git_start(exc):
             _record_template_build_failure(
-                profile, base_commit, exc.reason, source_generation=current,
+                profile, base_commit, exc.reason, source_generation=source_id,
             )
         return exc.reason
     except goalflight_subprocess.ProcessGroupTerminationUncertain:
@@ -2168,34 +2241,31 @@ def prepare_for_new_seat(
         reason = f"template-build-failed: git timed out: {_short(exc)}"
         if not _deadline_expired_before_git_start(exc):
             _record_template_build_failure(
-                profile, base_commit, reason, source_generation=current,
+                profile, base_commit, reason, source_generation=source_id,
             )
         return reason
     except OSError as exc:
         reason = f"template-build-failed: {_short(exc)}"
         if not _deadline_expired_before_git_start(exc):
             _record_template_build_failure(
-                profile, base_commit, reason, source_generation=current,
+                profile, base_commit, reason, source_generation=source_id,
             )
         return reason
     finally:
+        if generation is not None:
+            generation.release()
         _unlock(fd)
 
 
-def refresh_templates_to_head(
+def default_template_commit(
     project_root: Path,
     *,
     deadline: float | None = None,
     pass_fds: tuple[int, ...] = (),
 ) -> str:
-    """Publish the current origin default-branch head as this project's template."""
-    project_root = project_root.resolve()
+    """Resolve the origin default-branch head targeted by template refresh."""
     pool = _pool()
-    if not pool.seat_cow_enabled(project_root):
-        raise CowFallback("seat-cow-templates-disabled")
-    timeout = (
-        pool._deadline_timeout(deadline) if deadline is not None else None
-    )
+    timeout = pool._deadline_timeout(deadline) if deadline is not None else None
     default_branch = pool._git_proc(
         project_root,
         "symbolic-ref",
@@ -2212,7 +2282,7 @@ def refresh_templates_to_head(
         else pool.default_seat_base(project_root, timeout=timeout)
     )
     try:
-        base_commit = pool._git(
+        return pool._git(
             project_root,
             "rev-parse",
             "--verify",
@@ -2223,7 +2293,7 @@ def refresh_templates_to_head(
         ).strip()
     except (OSError, subprocess.SubprocessError, pool.WorktreeSeatError):
         reference = pool.default_seat_base(project_root, timeout=timeout)
-        base_commit = pool._git(
+        return pool._git(
             project_root,
             "rev-parse",
             "--verify",
@@ -2232,12 +2302,30 @@ def refresh_templates_to_head(
             deadline=deadline,
             pass_fds=pass_fds,
         ).strip()
+
+
+def refresh_templates_to_head(
+    project_root: Path,
+    *,
+    deadline: float | None = None,
+    pass_fds: tuple[int, ...] = (),
+) -> str:
+    """Publish the current origin default-branch head as this project's template."""
+    project_root = project_root.resolve()
+    pool = _pool()
+    if not pool.seat_cow_enabled(project_root):
+        raise CowFallback("seat-cow-templates-disabled")
+    base_commit = default_template_commit(
+        project_root, deadline=deadline, pass_fds=pass_fds
+    )
     pattern = pool._cow_profile_pattern(project_root)
     reason = prepare_for_new_seat(
         project_root,
+        _revalidate=True,
         base_commit=base_commit,
         pattern=pattern,
         force_refresh=True,
+        publish_default=True,
         deadline=deadline,
         pass_fds=pass_fds,
     )
@@ -2251,62 +2339,84 @@ def open_usable_generation(
     *,
     base_commit: str,
     pattern: str,
+    template_commit: str | None = None,
     deadline: float | None = None,
     pass_fds: tuple[int, ...] = (),
 ) -> _Generation | None:
-    """Lock a published generation shared. The directory stays until release."""
+    """Lock a published generation shared, optionally limiting it to one commit."""
     digest = profile_digest(pattern)
     deadline = _population_deadline(deadline)
     template_root = templates_root(
         project_root, deadline=deadline, pass_fds=pass_fds
     )
     profile = template_root / "profiles" / digest
-    gen_id = _read_text(profile / "current")
-    if not gen_id:
-        return None
-    meta = _read_meta(profile, gen_id)
-    if meta is None:
-        return None
-    refresh_fraction = _template_refresh_fraction(project_root)
-    commit = str(meta["commit"])
-    same_commit = commit == base_commit
-    diff = (
-        _tree_diff_bytes(
-            project_root, commit, base_commit, pattern,
-            deadline=deadline, pass_fds=pass_fds,
-        )
-        if not same_commit
-        else None
+    generation = _open_nearest_generation(
+        project_root, template_root, digest, base_commit, pattern,
+        deadline=deadline, pass_fds=pass_fds, template_commit=template_commit,
     )
-    if not same_commit and not _diff_within_refresh_fraction(
-        diff, refresh_fraction
-    ):
-        return None
-    # The v1 report keeps its existing key; its value now records the exact
-    # changed-byte measure used by the generation reuse gate.
-    behind = 0 if same_commit else diff[0]
-    payload = profile / "gens" / gen_id / "payload"
-    try:
-        fd = _lock(
-            template_root / "locks" / digest / gen_id,
-            fcntl.LOCK_SH,
-            create=False,
-            deadline=deadline,
-        )
-    except OSError:
-        return None
-    if _read_text(profile / "current") != gen_id or not payload.is_dir():
-        _unlock(fd)
-        return None
-    return _Generation(
-        payload=payload,
-        commit=commit,
-        gen_id=gen_id,
-        digest=digest,
-        behind=behind,
-        fd=fd,
-        meta=meta,
+    if generation is not None:
+        generation.touch()
+    return generation
+
+
+def _open_nearest_generation(
+    project_root: Path, template_root: Path, digest: str, base_commit: str,
+    pattern: str, *, deadline: float, pass_fds: tuple[int, ...],
+    template_commit: str | None = None,
+) -> _Generation | None:
+    profile = template_root / "profiles" / digest
+    retained = _retained_generations(template_root, digest)
+    if template_commit is not None:
+        retained = {
+            gen_id: meta for gen_id, meta in retained.items()
+            if meta["commit"] == template_commit
+        }
+    exact = next(
+        (gen_id for gen_id, meta in retained.items() if meta["commit"] == base_commit),
+        None,
     )
+    ranked = []
+    if exact is not None:
+        ranked.append((exact, (0, 0)))
+    else:
+        for gen_id, meta in retained.items():
+            diff = _tree_diff_bytes(
+                project_root, meta["commit"], base_commit, pattern,
+                deadline=deadline, pass_fds=pass_fds,
+            )
+            if diff is not None:
+                ranked.append((gen_id, diff))
+        # The numerator counts target blob bytes that must be written again.
+        # The denominator is the same target size for all candidates. Stable
+        # sorting gives ties to the most recently used generation.
+        ranked.sort(key=lambda candidate: candidate[1][0])
+    for gen_id, diff in ranked:
+        payload = profile / "gens" / gen_id / "payload"
+        try:
+            fd = _lock(
+                template_root / "locks" / digest / gen_id,
+                fcntl.LOCK_SH, create=False, deadline=deadline,
+            )
+        except OSError:
+            continue
+        meta = retained[gen_id]
+        if (
+            not payload.is_dir()
+            or not (payload.parent / "index").is_file()
+            or type(meta.get("verified_checkout_mode")) is not int
+        ):
+            _unlock(fd)
+            continue
+        return _Generation(
+            payload=payload,
+            commit=meta["commit"],
+            gen_id=gen_id,
+            digest=digest,
+            diff=diff,
+            fd=fd,
+            meta=meta,
+        )
+    return None
 
 
 def _configure_sparse(
@@ -2330,7 +2440,6 @@ def _configure_sparse(
     ):
         pool._git(
             worktree_path,
-            "-c", "core.hooksPath=/dev/null",
             "-c", "submodule.recurse=false",
             "config", "--worktree", key, value,
             timeout=max(0.0, deadline - time.monotonic()),
@@ -2365,31 +2474,55 @@ def prime_sparse_worktree(
     if not supported:
         raise CowFallback(fs_reason or "filesystem-not-apfs", **kwargs)
     pool = _pool()
+    state, reason = pool._worktree_git_metadata_state(worktree_path, deadline=deadline)
+    if state != "usable":
+        raise CowFallback(reason or "cannot verify Git checkout root", **kwargs)
     remint_flagged = pool._remint_cow_flag_path().is_file()
+    if remint_flagged:
+        deadline = pool._cap_seat_deadline(time.monotonic() + _TEMPLATE_BUILD_FLAGGED_TIMEOUT_S)
     deadline_kwargs = {"deadline": deadline, "pass_fds": pass_fds}
-    def git(*args: str) -> str:
+
+    git_env = {**os.environ, "GIT_ATTR_SOURCE": base_commit}
+    # Limit copied-index stat trust to freshly cloned seat population.
+    trust_stat: tuple[str, ...] = ()
+
+    def git(*args: str, env: dict[str, str] | None = None) -> str:
         return pool._git(
             worktree_path,
-            "-c", "core.hooksPath=/dev/null",
             "-c", "submodule.recurse=false",
             *args,
+            env=git_env if env is None else env,
             timeout=max(0.0, deadline - time.monotonic()),
             deadline=deadline,
             pass_fds=pass_fds,
             population=True,
         ).strip()
 
-    def git_proc(*args: str):
+    def git_proc(*args: str, env: dict[str, str] | None = None):
         return pool._git_proc(
             worktree_path,
-            "-c", "core.hooksPath=/dev/null",
             "-c", "submodule.recurse=false",
             *args,
+            env=git_env if env is None else env,
             timeout=max(0.0, deadline - time.monotonic()),
             deadline=deadline,
             pass_fds=pass_fds,
             population=True,
         )
+
+    def cloned_tracked_changes(paths: tuple[str, ...] = ()) -> list[bytes]:
+        result = _git_bytes(
+            worktree_path, *_CLONE_STAT_CONFIG, "--literal-pathspecs",
+            "status", "--porcelain", "--no-renames", "--untracked-files=no", "-z",
+            "--", *paths, **deadline_kwargs,
+        )
+        if result.returncode != 0:
+            raise CowFallback("git-error: cannot verify cloned template status", **kwargs)
+        rows = [row for row in result.stdout.split(b"\0") if row]
+        if any(len(row) < 4 for row in rows):
+            raise CowFallback("git-error: malformed cloned template status", **kwargs)
+        return [row for row in rows if row[1:2] != b" "]
+
     generation = None
     try:
         try:
@@ -2399,22 +2532,39 @@ def prime_sparse_worktree(
                 **deadline_kwargs,
             )
             if generation is None:
-                raise CowFallback("no-template", **kwargs)
-            _verify_template_context(worktree_path, generation.meta, base_commit, **deadline_kwargs)
+                raise CowFallback("no-template: run refresh-seat-cow-templates", **kwargs)
+            changed_attributes = _verify_template_context(
+                worktree_path, generation.meta, base_commit,
+                allow_attribute_changes=True, **deadline_kwargs,
+            )
             _check_deadline(deadline)
+            if generation.meta["verified_checkout_mode"] != _checkout_directory_mode():
+                raise CowFallback("template-mode-mismatch", **kwargs)
             if overlay:
-                if not _template_fits_base(
-                    project_root, generation.payload, base_commit,
-                    deadline=deadline, pass_fds=pass_fds,
-                ):
-                    raise CowFallback("template-path-mismatch", **kwargs)
                 current_head = git("rev-parse", "HEAD")
+                untracked = _git_bytes(
+                    worktree_path,
+                    "ls-files", "--others", "--exclude-standard", "-z",
+                    **deadline_kwargs,
+                )
+                if untracked.returncode != 0 or (
+                    untracked.stdout and not untracked.stdout.endswith(b"\0")
+                ):
+                    raise CowFallback(
+                        "git-error: cannot list untracked overlay paths", **kwargs
+                    )
+                untracked_paths = [
+                    os.fsdecode(path)
+                    for path in untracked.stdout.split(b"\0")
+                    if path
+                ]
                 pool._refuse_ignored_tree_collisions(
                     worktree_path,
                     head=current_head,
-                    target=generation.commit,
+                    target=base_commit,
                     deadline=deadline,
                     pass_fds=pass_fds,
+                    additional_paths=untracked_paths,
                 )
                 worktree_config = git_proc(
                     "config", "--bool", "--get", "extensions.worktreeConfig"
@@ -2442,75 +2592,158 @@ def prime_sparse_worktree(
                     and sparse_config.stdout.strip() == "true"
                 ):
                     raise CowFallback("sparse-profile-mismatch", **kwargs)
-            if overlay:
-                kind = clone_tree_payload(
-                    generation.payload, worktree_path, overlay=True,
+                listed = _git_bytes(
+                    worktree_path, "ls-files", "-z", env=git_env,
                     **deadline_kwargs,
                 )
-            else:
-                kind = clone_tree_payload(
-                    generation.payload, worktree_path,
-                    **deadline_kwargs,
-                )
-            if kind != "clonefile":
-                raise CowFallback("clonefile-not-proven", **kwargs)
+                if listed.returncode != 0 or (
+                    listed.stdout and not listed.stdout.endswith(b"\0")
+                ):
+                    raise CowFallback(
+                        "git-error: cannot list tracked overlay paths", **kwargs
+                    )
+                for raw_path in listed.stdout.split(b"\0"):
+                    if not raw_path:
+                        continue
+                    target = worktree_path / os.fsdecode(raw_path)
+                    pool._verify_checkout_payload_parent(
+                        worktree_path, target.parent,
+                    )
+                    try:
+                        mode = target.lstat().st_mode
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISDIR(mode):
+                        with contextlib.suppress(OSError):
+                            target.rmdir()
+                    else:
+                        target.unlink()
+                    parent = target.parent
+                    while parent != worktree_path:
+                        try:
+                            parent.rmdir()
+                        except OSError:
+                            break
+                        parent = parent.parent
+            kind = _clone_generation(
+                generation.payload, worktree_path, overlay=overlay, **deadline_kwargs,
+            )
             _check_deadline(deadline)
             if sparse:
                 _configure_sparse(
                     worktree_path, pattern,
                     deadline=deadline, pass_fds=pass_fds,
                 )
-            git("read-tree", generation.commit)
-            if sparse:
-                git("sparse-checkout", "reapply")
-            refreshed = git_proc("update-index", "-q", "--refresh")
-            _check_deadline(deadline)
-            if refreshed is None or refreshed.returncode not in (0, 1):
-                detail = "could not run"
-                if refreshed is not None:
-                    detail = (
-                        refreshed.stderr or refreshed.stdout or ""
-                    ).strip() or f"exit {refreshed.returncode}"
-                raise CowFallback(f"git-error: refresh-failed: {_short(detail)}", **kwargs)
-            changed = _git_bytes(
-                worktree_path, "diff-files", "--no-ext-diff", "--no-renames",
-                "--name-only", "-z", **deadline_kwargs,
-            )
-            if changed.returncode != 0:
-                raise CowFallback("git-error: diff-files failed", **kwargs)
-            paths = [path for path in changed.stdout.split(b"\0") if path]
-            if paths and require_exact_payload:
-                raise CowFallback(
-                    "template payload differs from the exact-base clone", **kwargs
+            git_dir = linked_git_dir(worktree_path)
+            if git_dir is None:
+                raise CowFallback("git-error: cannot locate seat index", **kwargs)
+            index_lock = git_dir / "index.lock"
+            with index_lock.open("xb") as output:
+                try:
+                    with (generation.payload.parent / "index").open("rb") as source:
+                        shutil.copyfileobj(source, output)
+                    output.close()
+                    os.replace(index_lock, git_dir / "index")
+                    trust_stat = _CLONE_STAT_CONFIG
+                except BaseException:
+                    _unlink_file(index_lock)
+                    raise
+            # A two-tree move keeps template blocks shared and writes only the target delta.
+            if generation.commit != base_commit:
+                if require_exact_payload:
+                    _drop_untracked_caches(worktree_path, **deadline_kwargs)
+                changes = _git_bytes(
+                    project_root, "diff", "--name-status", "-z", "--no-renames",
+                    "--diff-filter=AMT", generation.commit, base_commit, "--",
+                    **deadline_kwargs,
                 )
-            for batch in _check_attr_batches(paths):
-                from goalflight_worktree_pool import _plain_checkout_forbidden
-
-                _plain_checkout_forbidden(
-                    worktree_path, "checkout-index --force"
+                records = changes.stdout.split(b"\0")
+                if changes.returncode != 0 or records[-1] or len(records) % 2 != 1:
+                    raise CowFallback("git-error: cannot verify changed paths", **kwargs)
+                changed_paths = tuple(zip(records[:-1:2], records[1:-1:2]))
+                for change, raw_path in changed_paths:
+                    if change != b"A":
+                        continue
+                    path = worktree_path / os.fsdecode(raw_path)
+                    # Existing directories may contain tracked paths deleted by
+                    # the transition. Git reconciles that structural change.
+                    try:
+                        mode = path.lstat().st_mode
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    if not stat.S_ISDIR(mode):
+                        raise CowFallback(
+                            f"template-not-pristine: ?? {os.fsdecode(raw_path)}", **kwargs
+                        )
+                pool._plain_checkout_forbidden(
+                    worktree_path, "read-tree -m -u", cow_proven=True
                 )
-                git("checkout-index", "--force", "--", *map(os.fsdecode, batch))
-            status = git(
-                "status", "--porcelain", "--ignored", "--untracked-files=all"
-            )
-            # HEAD can already be the target commit while the index describes
-            # the template. Only worktree changes and extra files matter here.
-            junk = next(
-                (
-                    line
-                    for line in status.split("\n")
-                    if line
-                    and line[1] != " "
-                    and not (
-                        remint_flagged
-                        and pool._is_cache_payload_path(line[3:])
+                git(*trust_stat, "read-tree", "-m", "-u", generation.commit, base_commit)
+                if changed_paths:
+                    normalize_checkout_modes(
+                        worktree_path, paths=tuple(path for _, path in changed_paths),
+                        preserve_root_mode=True, **deadline_kwargs,
                     )
-                ),
-                None,
+            if sparse and (generation.commit != base_commit or changed_attributes):
+                git("sparse-checkout", "reapply")
+                if changed_attributes:
+                    listed = _git_bytes(
+                        worktree_path,
+                        "ls-files", "-t", "-z",
+                        env=git_env,
+                        **deadline_kwargs,
+                    )
+                    if listed.returncode != 0 or (
+                        listed.stdout and not listed.stdout.endswith(b"\0")
+                    ):
+                        raise CowFallback(
+                            "git-error: sparse attribute index listing failed", **kwargs
+                        )
+                    rows = [
+                        row for row in listed.stdout.split(b"\0") if row
+                    ]
+                    if any(len(row) < 2 or row[1:2] != b" " for row in rows):
+                        raise CowFallback(
+                            "git-error: malformed sparse attribute index listing",
+                            **kwargs,
+                        )
+                    materialized = {
+                        row[2:]
+                        for row in rows
+                        if row[:1] not in {b"S", b"s"}
+                    }
+                    changed_attributes = tuple(
+                        path for path in changed_attributes if path in materialized
+                    )
+            rewrites = tuple(
+                path for path in changed_attributes
+                if os.path.lexists(worktree_path / os.fsdecode(path))
             )
-            if junk:
+            if rewrites:
+                pool._plain_checkout_forbidden(
+                    worktree_path, "checkout-index --force", cow_proven=True,
+                )
+                _rewrite_index_paths(
+                    worktree_path, rewrites, env=git_env, **deadline_kwargs,
+                )
+                normalize_checkout_modes(
+                    worktree_path, paths=rewrites, preserve_root_mode=True, **deadline_kwargs,
+                )
+            dirty = cloned_tracked_changes()
+            if dirty and not require_exact_payload:
+                pool._plain_checkout_forbidden(worktree_path, "checkout-index --force")
+                dirty_paths = [row[3:] for row in dirty]
+                dirty = []
+                for batch in _check_attr_batches(dirty_paths):
+                    paths = tuple(map(os.fsdecode, batch))
+                    git(*_CLONE_STAT_CONFIG, "checkout-index", "--force", "-u", "--", *paths)
+                    normalize_checkout_modes(
+                        worktree_path, paths=tuple(batch), preserve_root_mode=True, **deadline_kwargs,
+                    )
+                    dirty.extend(cloned_tracked_changes(paths))
+            if dirty:
                 raise CowFallback(
-                    f"template-not-pristine: {_short(junk)}", **kwargs,
+                    f"template-not-pristine: {_short(os.fsdecode(dirty[0]))}", **kwargs,
                 )
         except CowFallback as exc:
             raise CowFallback(exc.reason, **kwargs) from exc
@@ -2521,8 +2754,7 @@ def prime_sparse_worktree(
                 f"git timed out during seat population: {_short(exc)}", **kwargs
             ) from exc
         except OSError as exc:
-            label = "git-error" if str(exc).startswith("git ") else "clone-copy-failed"
-            raise CowFallback(f"{label}: {_short(exc)}", **kwargs) from exc
+            raise CowFallback(f"git-error: {_short(exc)}", **kwargs) from exc
         except pool.WorktreeSeatError as exc:
             raise CowFallback(f"git-error: {_short(exc)}", **kwargs) from exc
         return {
@@ -2532,6 +2764,9 @@ def prime_sparse_worktree(
             "reason": None,
             "generation": generation.gen_id,
             "template_commit": generation.commit,
+            "base_commit": base_commit,
+            "pattern": pattern,
+            "sparse": sparse,
             "profile_digest": digest,
             "behind": generation.behind,
             "filesystem": filesystem,
@@ -2541,3 +2776,8 @@ def prime_sparse_worktree(
     finally:
         if generation is not None:
             generation.release()
+
+
+if __name__ == "__main__":
+    worktree, template_commit = sys.argv[1:]
+    print(_measure_seat_private_bytes(Path(worktree), template_commit))

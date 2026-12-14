@@ -27,9 +27,8 @@ When `origin/HEAD` is unavailable, the command uses `origin/main` when present,
 then the current `HEAD`. Superseded generations remain while a reader holds
 their generation lock; a later refresh or seat preparation can remove them after release.
 
-When the filesystem or template cannot support cloning and CoW is optional, seat
-creation catches `CowFallback`, completes a plain Git checkout, and records the
-fallback reason. Operations that require CoW return a retryable failure.
+When the filesystem or template cannot support cloning, seat creation catches
+`CowFallback`, completes a plain Git checkout, and records the fallback reason.
 Leaving CoW enabled is safe on non-APFS hosts.
 
 ## Verification
@@ -50,6 +49,20 @@ path.
 Each report confirms only the observed repository, filesystem, Git conversion
 settings, sparse profile, and template generation. It does not validate other
 repositories or configurations.
+
+## Hard expiry
+
+The scheduled `goalflight_seat_refresh.py` command also runs the pool hard-expiry
+pass. By default, a seat whose newest checkout or Git admin activity is older
+than six hours is pinned and force-removed. The pin keeps the staged index as a
+parent commit and snapshots tracked edits plus untracked, non-ignored files.
+The retirement record reports the bytes of ignored content removed. The pool
+and occupancy registrations are cleared so allocation can reuse the slot.
+
+`--idle-hours` can lower the six-hour ceiling. The hourly job's
+`--idle-hours 24` still expires seats after six hours. `--warm` has no effect
+on expiry. A live cwd, unavailable cwd scan, or failed pin retains that seat.
+An occupancy flock alone does not prevent retirement.
 
 The write comparison can be checked in a temporary repo with:
 

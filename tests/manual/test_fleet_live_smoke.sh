@@ -53,8 +53,8 @@ Typical fix on macOS:
   4. ssh localhost echo ok
 
 Or point at an existing Host alias:
-  export GOALFLIGHT_FLEET_SSH_ALIAS=studio-1.example
-  export GOALFLIGHT_FLEET_NODE=studio-1.example
+  export GOALFLIGHT_FLEET_SSH_ALIAS=ci-host
+  export GOALFLIGHT_FLEET_NODE=ci-host
   export GOALFLIGHT_FLEET_REPO_ROOT=/path/on/remote
 EOF
     exit 1

@@ -169,8 +169,10 @@ def test_live_traffic_excludes_terminal_and_pid_reused_dispatches(
     }
     rendered = traffic.render(summary)
     assert "MODEL" in rendered and "UNVERIFIED" in rendered
-    assert "poor value vs grok" in rendered
-    assert "use sparingly" in rendered
+    sol_row = next(line for line in rendered.splitlines() if "gpt-5.6-sol" in line)
+    astra_row = next(line for line in rendered.splitlines() if "gpt-6-astra" in line)
+    assert "  <- " not in sol_row
+    assert "use sparingly" in astra_row
     assert "delta:1" in rendered
     assert traffic.live_mix_pointer(summary) == (
         "live mix: luna 1, grok 1, astra 1, sol 1; see /goal-flight traffic"

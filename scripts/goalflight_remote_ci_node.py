@@ -124,6 +124,7 @@ RESULT_INDEX_MAX_BYTES = 4 * 1024 * 1024
 MAX_FETCH_BYTES = 256 * 1024
 MAX_RESULT_ARTIFACT_BYTES = 128 * 1024 * 1024
 RESULT_ARTIFACT_LIMIT_ENV = "GOALFLIGHT_REMOTE_CI_MAX_RESULT_ARTIFACT_BYTES"
+NO_PROGRESS_TIMEOUT_ENV = "GOALFLIGHT_REMOTE_CI_NO_PROGRESS_TIMEOUT_SECONDS"
 GC_TRASH_NAME = ".gc-trash"
 GC_RUN_BODY_METADATA_NAMES = ("lease.json", "result.json", "exit.json")
 RESIDENT_PAIR_GC_ROOT = ".resident-pair-gc"
@@ -2891,11 +2892,13 @@ def _process_cpu_usage(pid, started, *, footprint=False):
 
 
 def _append_run_log(run, name, message):
+    data = (message.rstrip("\n") + "\n").encode("utf-8", "replace")
     try:
         with (Path(run) / name).open("ab") as output:
-            output.write((message.rstrip("\n") + "\n").encode("utf-8", "replace"))
+            output.write(data)
     except OSError:
-        pass
+        return 0
+    return len(data)
 
 
 def _process_tree_cpu_seconds(state, samples, *, footprint_sample=None, members=None):
@@ -2932,16 +2935,15 @@ def _process_tree_cpu_seconds(state, samples, *, footprint_sample=None, members=
     # Each CPU-second therefore belongs to one (pid, start-token) key. Taking
     # the maximum observed own time per key and summing those maxima is
     # monotone and cannot double-count, regardless of sampling order or
-    # reparenting. Processes born and dead between samples are missed, which
-    # the wall backstop bounds. In Sol's 0.4s child / 0.5s inclusive parent
+    # reparenting. Processes born and dead between samples are missed.
+    # In Sol's 0.4s child / 0.5s inclusive parent
     # example, the total is the child's 0.4 plus the parent's own 0.1, not 0.9;
     # after a traced child returns to its original parent and is reaped, that
     # same 0.4 remains attributed only to the child's key.
     process_totals = samples.setdefault("processes", {})
     for key, own_seconds in current.items():
         process_totals[key] = max(float(process_totals.get(key, 0.0)), own_seconds)
-    samples["total"] = sum(process_totals.values())
-    return samples["total"]
+    return sum(process_totals.values())
 
 
 def _execution_wall_timeout(cpu_timeout, explicit_wall_timeout=None):
@@ -2955,13 +2957,13 @@ def _execution_wall_timeout(cpu_timeout, explicit_wall_timeout=None):
     return max(3 * cpu_timeout, cpu_timeout + 6 * 60 * 60)
 
 
-def _execution_deadline_kind(cpu_seconds, wall_seconds, cpu_timeout, wall_timeout,
+def _execution_deadline_kind(cpu_seconds, last_progress_age, cpu_timeout, no_progress_timeout,
                              *, cpu_accounting_fallback=False):
     if (not cpu_accounting_fallback and isinstance(cpu_seconds, (int, float))
             and not isinstance(cpu_seconds, bool) and cpu_seconds >= cpu_timeout):
         return "cpu"
-    if wall_seconds >= wall_timeout:
-        return "wall"
+    if last_progress_age >= no_progress_timeout:
+        return "no-progress"
     return None
 
 
@@ -4282,6 +4284,8 @@ _WORKLOAD_WRAPPER = (
     "    os.close(started_fd)\n"
     "cwd = spec.get('cwd') or ''\n"
     "emit_receipt = spec.get('emit_receipt')\n"
+    "command_profile_prefix = spec.get('command_profile_prefix')\n"
+    "nonpytest_profile = isinstance(command_profile_prefix, list) and bool(command_profile_prefix)\n"
     "env = dict(spec['env'])\n"
     "try:\n"
     "    load_start = list(os.getloadavg())\n"
@@ -4290,7 +4294,7 @@ _WORKLOAD_WRAPPER = (
     "usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)\n"
     "wall_start = time.monotonic()\n"
     "try:\n"
-    "    if emit_receipt:\n"
+    "    if emit_receipt and not nonpytest_profile and env.get('GOALFLIGHT_REMOTE_CI_EXIT_ONLY') != '1':\n"
     "        # This fresh per-run JUnit file separates executed cases from stale stdout summaries.\n"
     "        # It addresses accidental echoed output; hostile command tampering is out of scope.\n"
     "        junitxml_path = run / 'pytest-results.xml'\n"
@@ -4350,7 +4354,7 @@ _WORKLOAD_WRAPPER = (
     "except (AttributeError, OSError):\n"
     "    load_end = []\n"
     "cpu_seconds = (usage_after.ru_utime + usage_after.ru_stime - usage_before.ru_utime - usage_before.ru_stime)\n"
-    "if emit_receipt:\n"
+    "if emit_receipt and not nonpytest_profile:\n"
     "    try:\n"
     "        with (run / 'stdout').open('rb') as output:\n"
     "            output.seek(max(0, output.seek(0, os.SEEK_END) - 65536))\n"
@@ -4416,6 +4420,12 @@ _WORKLOAD_WRAPPER = (
     "    'requirements_sha256': env.get('GOALFLIGHT_REMOTE_CI_REQUIREMENTS_SHA256', ''),\n"
     "    'venv_path': env.get('GOALFLIGHT_REMOTE_CI_VENV_PATH', ''),\n"
     "    'pinned_packages': json.loads(env.get('GOALFLIGHT_REMOTE_CI_PINNED_PACKAGES_JSON', '{}'))}\n"
+    "if nonpytest_profile:\n"
+    "    for name in ('passed', 'failed', 'skipped', 'errors', 'failing_node_ids',\n"
+    "                 'collection_import_errors', 'first_error_lines', 'failure_summary',\n"
+    "                 'failure_excerpt', 'failure_summary_complete'):\n"
+    "        receipt.pop(name, None)\n"
+    "    receipt['stderr_path'] = str((run / 'stderr').resolve())\n"
     "command_override_id = env.get('GOALFLIGHT_REMOTE_CI_COMMAND_OVERRIDE_ID', '')\n"
     "if command_override_id:\n"
     "    receipt['command_override_id'] = command_override_id\n"
@@ -4557,7 +4567,7 @@ def _survival_test_verify(managed, test_id):
     raise TimeoutError("survival workload did not exit with a completion receipt")
 
 
-def _submit_workload(run, state, argv, env, cwd):
+def _submit_workload(run, state, argv, env, cwd, command_profile_prefix=None):
     """Launch one detached workload group and persist its pid/start token."""
     lease_id = state.get("lease_id")
     if not isinstance(lease_id, str) or re.fullmatch(r"[0-9a-f]{32}", lease_id) is None:
@@ -4572,6 +4582,7 @@ def _submit_workload(run, state, argv, env, cwd):
         spec_file.write(json.dumps({
             "cwd": cwd or "", "argv": list(argv), "env": workload_env,
             "emit_receipt": workload_env.get("GOALFLIGHT_REMOTE_CI_EMIT_RECEIPT") == "1",
+            "command_profile_prefix": command_profile_prefix,
         }))
     wrapper_path.write_text(_WORKLOAD_WRAPPER)
     stdout = run / "stdout"
@@ -5656,7 +5667,7 @@ def _lease_sidecar_state(managed, run_dir, lease_id):
         if not isinstance(sidecar, dict):
             continue
         for key in ("repo", "base_generation", "base_commit", "mint_base_commit",
-                    "workload_commit", "slot", "slot_path"):
+                    "workload_commit", "slot", "slot_path", "rsync_upload"):
             if key in sidecar and key not in recovered:
                 recovered[key] = sidecar[key]
         sidecar_repo = sidecar.get("repo")
@@ -5910,10 +5921,13 @@ def _mark_released(managed, run, lease, reason, *, cwd_guard=None):
                     raise ValueError("release marker could not be made durable")
         # This census follows the durable row and is the last check before
         # publishing any released lease or free-slot marker.
-        if needs_cwd_proof:
+        unused_source = run / "rsync-checkout"
+        if needs_cwd_proof or unused_source.exists():
             intruders = cwd_guard.intruders(paths)
             if intruders is None or intruders:
                 return None
+        if unused_source.exists():
+            _remove_setup_tree(unused_source, deadline=time.monotonic() + SETUP_TIMEOUT_SECONDS)
         for temporary, target in staged:
             _publish_staged_json(temporary, target)
         return lease
@@ -6287,7 +6301,7 @@ def finish_dead_workload(root, run, state, action, *, audit_fields=None):
                 )
                 cpu_seconds = current.get("cpu_seconds")
                 deadline_kind = current.get("deadline_kind")
-                if deadline_kind not in {"cpu", "wall"}:
+                if deadline_kind not in {"cpu", "wall", "no-progress"}:
                     deadline_kind = "unknown"
                 current["pending_result"] = {
                     "returncode": EXIT_DEADLINE, "timed_out": True,
@@ -7074,7 +7088,7 @@ def _stop_setup_process_group(process):
 
 
 def _run_setup(argv, *, cwd=None, env=None, run=None, deadline=None, pass_fds=(),
-               reap_process_group=False, text_output=True):
+               reap_process_group=False, text_output=True, stdin=subprocess.DEVNULL):
     """Run one bounded provisioning command, interruptible by a release."""
     if deadline is None:
         deadline = time.monotonic() + 30
@@ -7089,7 +7103,7 @@ def _run_setup(argv, *, cwd=None, env=None, run=None, deadline=None, pass_fds=()
     process = subprocess.Popen(
         list(argv), cwd=str(cwd) if cwd else None,
         env=dict(env) if env is not None else None,
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=True, **process_options,
         pass_fds=tuple(pass_fds),
     )
@@ -7695,15 +7709,19 @@ def _changed_base_checkout_paths(
 
 def _build_base_generation(
     mirror, bases, sha, checkout_basename, *, env=None, run=None, deadline=None, lock_fd=None,
-    refresh=False,
+    refresh=False, retain_index=False,
 ):
     generation = bases / sha
     if generation.is_symlink():
         raise ValueError("base generation must not be a symlink")
+    retained_index = bases / f".{sha}.index"
     if generation.exists():
         if not generation.is_dir():
             raise ValueError("base generation is not a directory")
-        if _current_base_format(generation) and not refresh:
+        if (_current_base_format(generation) and not refresh
+                and (not retain_index or retained_index.is_file())):
+            if retain_index:
+                return generation
             byte_record = bases / f".{sha}.plain-bytes"
             if not byte_record.is_file() or byte_record.is_symlink():
                 _record_base_population_facts(
@@ -7714,6 +7732,9 @@ def _build_base_generation(
     index_path = bases / f".{sha}.{uuid.uuid4().hex}.index"
     build_env = _clean_git_environment(env)
     build_env["GIT_INDEX_FILE"] = str(index_path)
+    git = ["git", "--git-dir", str(mirror)]
+    if retain_index:
+        git += ["-c", "core.checkStat=minimal", "-c", "core.trustctime=false"]
     seed_source = "fresh"
     try:
         _check_setup_deadline(run, deadline)
@@ -7758,13 +7779,16 @@ def _build_base_generation(
                         mirror, previous_sha, sha, env=env, run=run,
                         deadline=deadline, lock_fd=lock_fd,
                     )
-                    for args in (
-                        ["read-tree", previous_sha],
-                        ["update-index", "--refresh"],
-                        ["read-tree", "-m", "-u", previous_sha, sha],
-                    ):
+                    previous_index = bases / f".{previous_sha}.index"
+                    if retain_index and previous_index.is_file():
+                        shutil.copyfile(previous_index, index_path)
+                        commands = []
+                    else:
+                        commands = [["read-tree", previous_sha], ["update-index", "--refresh"]]
+                    commands.append(["read-tree", "-m", "-u", previous_sha, sha])
+                    for args in commands:
                         result = _run_setup(
-                            ["git", "--git-dir", str(mirror), *args], env=build_env,
+                            [*git, *args], env=build_env,
                             run=run, deadline=deadline,
                             pass_fds=(() if lock_fd is None else (lock_fd,)),
                         )
@@ -7772,7 +7796,7 @@ def _build_base_generation(
                             raise RuntimeError(
                                 result.stderr.strip() or "could not update seeded base generation"
                             )
-                    if changed_checkout_paths:
+                    if changed_checkout_paths and not retain_index:
                         result = _run_setup(
                             ["git", "--git-dir", str(mirror), "read-tree", sha],
                             env=build_env, run=run, deadline=deadline,
@@ -7784,11 +7808,14 @@ def _build_base_generation(
                                 or "could not load new base index for attribute refresh"
                             )
                     for batch in _base_path_batches(changed_checkout_paths):
+                        if retain_index:
+                            for path in batch:
+                                _check_setup_deadline(run, deadline)
+                                (checkout / os.fsdecode(path)).unlink(missing_ok=True)
                         result = _run_setup(
                             [
-                                "git", "--literal-pathspecs", "--git-dir",
-                                str(mirror), "checkout-index", "--force", "--",
-                                *batch,
+                                *git, "checkout-index", "--force",
+                                *(["--index"] if retain_index else []), "--", *batch,
                             ],
                             env=build_env, run=run, deadline=deadline,
                             pass_fds=(() if lock_fd is None else (lock_fd,)),
@@ -7813,9 +7840,12 @@ def _build_base_generation(
                 checkout = temporary / checkout_basename if checkout_basename else temporary
                 checkout.mkdir(parents=True, exist_ok=True, mode=0o700)
                 build_env["GIT_WORK_TREE"] = str(checkout)
-                for args in (["read-tree", sha], ["checkout-index", "--all", "--force"]):
+                checkout_args = ["checkout-index", "--all", "--force"]
+                if retain_index:
+                    checkout_args.append("--index")
+                for args in (["read-tree", sha], checkout_args):
                     result = _run_setup(
-                        ["git", "--git-dir", str(mirror), *args], env=build_env,
+                        [*git, *args], env=build_env,
                         run=run, deadline=deadline,
                         pass_fds=(() if lock_fd is None else (lock_fd,)),
                     )
@@ -7834,7 +7864,10 @@ def _build_base_generation(
         )
         if not _fsync_file(stamp):
             raise SeatSetupFailure("mint base stamp could not be made durable")
-        _record_base_population_facts(bases, generation, sha, checkout_basename)
+        if retain_index:
+            os.replace(index_path, retained_index)
+        else:
+            _record_base_population_facts(bases, generation, sha, checkout_basename)
         return generation
     except BaseException:
         with contextlib.suppress(OSError):
@@ -8543,11 +8576,19 @@ def _git_process_snapshot():
     return None
 
 
-def _recover_mirror_git_artifacts(mirror, *, apply, budget, deadline):
-    """Remove only proven-old Git temporaries while the caller holds pool.lock."""
+def _recover_mirror_git_artifacts(mirror, *, apply, budget, deadline,
+                                 failed_git_maintenance=False):
+    """Remove known Git temporaries while the caller holds pool.lock."""
     mirror, uid = Path(mirror), os.getuid()
     if not apply: return 0
     if mirror.is_symlink() or time.monotonic() >= deadline: return None
+    minimum_age_seconds = 0 if failed_git_maintenance else 86400
+    scan_root = mirror
+    if failed_git_maintenance:
+        # The failed command has been reaped. Fetches pass the same lock_fd,
+        # so the held pool.lock excludes another managed writer to this pack dir.
+        scan_root = mirror / "objects" / "pack"
+        if scan_root.is_symlink() or not scan_root.is_dir(): return 0
     def known(relative):
         parts, name = relative.parts, relative.name
         if parts[0] == "refs":
@@ -8566,7 +8607,7 @@ def _recover_mirror_git_artifacts(mirror, *, apply, budget, deadline):
     try:
         def failed_walk(error):
             raise error
-        for directory, dirs, files in os.walk(mirror, topdown=True, followlinks=False,
+        for directory, dirs, files in os.walk(scan_root, topdown=True, followlinks=False,
                                                onerror=failed_walk):
             if time.monotonic() >= deadline: return None
             dirs[:] = [name for name in dirs if not (Path(directory) / name).is_symlink()]
@@ -8581,22 +8622,26 @@ def _recover_mirror_git_artifacts(mirror, *, apply, budget, deadline):
                     continue
                 age = time.time() - info.st_mtime
                 if (stat.S_ISREG(info.st_mode) and info.st_uid == uid
-                        and 86400 <= age and info.st_mtime <= time.time()):
+                        and minimum_age_seconds <= age
+                        and info.st_mtime <= time.time()):
                     candidates.append((path, relative.as_posix(), info))
     except OSError:
         return None
     if not candidates: return 0
-    processes = _git_process_snapshot()
-    if not processes or not any(row[0] == os.getpid() for row in processes): return None
+    processes = None
+    if not failed_git_maintenance:
+        processes = _git_process_snapshot()
+        if not processes or not any(row[0] == os.getpid() for row in processes): return None
     removed = 0
     for path, name, original in sorted(candidates, key=lambda item: item[1]):
         if time.monotonic() >= deadline:
             return removed or None
         if original.st_size > budget[0]:
             continue
-        if any(row[2] == uid and row[3] < original.st_mtime
-               and any(proc_name == "git" or proc_name.startswith("git-")
-                       for proc_name in row[1]) for row in processes):
+        if (processes is not None
+                and any(row[2] == uid and row[3] < original.st_mtime
+                        and any(proc_name == "git" or proc_name.startswith("git-")
+                                for proc_name in row[1]) for row in processes)):
             continue
         fd = None
         try:
@@ -8608,7 +8653,8 @@ def _recover_mirror_git_artifacts(mirror, *, apply, budget, deadline):
             if (not stat.S_ISREG(current.st_mode) or current.st_uid != uid
                     or identity(current) != identity(original) or identity(named) != identity(original)
                     or named.st_uid != uid or not stat.S_ISREG(named.st_mode)
-                    or current.st_mtime > now or now - current.st_mtime < 86400):
+                    or current.st_mtime > now
+                    or now - current.st_mtime < minimum_age_seconds):
                 continue
             if time.monotonic() >= deadline:
                 return removed or None
@@ -8680,6 +8726,7 @@ def _note_mirror_repack(mirror, *, packs_before, ok):
     passes = passes if type(passes) is int else 0
     if ok:
         passes += 1
+    last_failure_at = None if ok else time.time()
     packs_after = _mirror_pack_count(mirror)
     try:
         write_json(path, {
@@ -8687,6 +8734,7 @@ def _note_mirror_repack(mirror, *, packs_before, ok):
             "attempts": attempts,
             "packs_before": packs_before,
             "packs_after": packs_after,
+            "last_failure_at": last_failure_at,
         })
     except OSError:
         pass
@@ -8705,20 +8753,47 @@ def _append_mirror_pack_alarm(rows, mirror):
         })
 
 
+def _cleanup_failed_mirror_pack_artifacts(mirror):
+    return _recover_mirror_git_artifacts(
+        mirror, apply=True, budget=[sys.maxsize],
+        deadline=time.monotonic() + MIRROR_GC_TIMEOUT_SECONDS,
+        failed_git_maintenance=True,
+    )
+
+
 def _repo_git_maintenance(mirror, lock_fd, *, env, run, deadline):
     started = time.monotonic()
     gc_deadline = min(deadline, started + MIRROR_GC_TIMEOUT_SECONDS)
     packs_before = _mirror_pack_count(mirror)
+    operation = None
     try:
         if packs_before > MIRROR_PACK_REPACK_THRESHOLD:
+            maintenance_path = Path(mirror).parent / ".mirror-maintenance.json"
+            try:
+                record = read_json(maintenance_path)
+            except (OSError, ValueError):
+                record = None
+            failed_at = record.get("last_failure_at") if isinstance(record, dict) else None
+            if (type(failed_at) in (int, float)
+                    and 0 <= time.time() - failed_at < MIRROR_GC_TIMEOUT_SECONDS):
+                return "mirror-repack skipped reason=failure-backoff"
+            repack_started = time.monotonic()
+            if deadline - repack_started < MIRROR_GC_TIMEOUT_SECONDS:
+                return "mirror-repack skipped reason=insufficient-time-budget"
+            repack_deadline = repack_started + MIRROR_GC_TIMEOUT_SECONDS
+            operation = "repack"
             result = _pool_git(
                 mirror, ["repack", "-A", "-d"], env=env, run=run,
-                deadline=gc_deadline, lock_fd=lock_fd,
+                deadline=repack_deadline, lock_fd=lock_fd,
                 reap_process_group=True,
             )
             if result.returncode != 0:
                 _note_mirror_repack(mirror, packs_before=packs_before, ok=False)
-                return "failed", result.stderr.strip()
+                cleanup = _cleanup_failed_mirror_pack_artifacts(mirror)
+                reason = result.stderr.strip()
+                if cleanup is None:
+                    reason = f"{reason}; temporary-pack-cleanup-unknown".strip("; ")
+                return "failed", reason
             passes, packs_after = _note_mirror_repack(
                 mirror, packs_before=packs_before, ok=True,
             )
@@ -8727,15 +8802,27 @@ def _repo_git_maintenance(mirror, lock_fd, *, env, run, deadline):
             )
         for args in (["reflog", "expire", "--expire=now", "--all"],
                      ["gc", f"--prune={int(MIRROR_GC_PRUNE_GRACE_SECONDS)}.seconds.ago", "--quiet"]):
+            operation = args[0]
             result = _pool_git(mirror, args, env=env, run=run, deadline=gc_deadline,
                                lock_fd=lock_fd, reap_process_group=True)
             if result.returncode != 0:
-                return "failed", result.stderr.strip()
+                cleanup = (_cleanup_failed_mirror_pack_artifacts(mirror)
+                           if operation == "gc" else 0)
+                reason = result.stderr.strip()
+                if cleanup is None:
+                    reason = f"{reason}; temporary-pack-cleanup-unknown".strip("; ")
+                return "failed", reason
     except SetupDeadlineExceeded:
-        if packs_before > MIRROR_PACK_REPACK_THRESHOLD:
+        cleanup = None
+        if operation == "repack":
             _note_mirror_repack(mirror, packs_before=packs_before, ok=False)
+        if operation in {"repack", "gc"}:
+            cleanup = _cleanup_failed_mirror_pack_artifacts(mirror)
         if deadline <= started + MIRROR_GC_TIMEOUT_SECONDS: raise
-        return "skipped", "gc-time-budget-exhausted"
+        reason = "gc-time-budget-exhausted"
+        if cleanup is None and operation in {"repack", "gc"}:
+            reason += "; temporary-pack-cleanup-unknown"
+        return "skipped", reason
     return None
 
 
@@ -8751,7 +8838,9 @@ def _repo_gc_locked(managed, repo, repo_root, mirror, lock_fd, *, env=None,
         recovered = _recover_mirror_git_artifacts(
             mirror, apply=apply, budget=budget, deadline=deadline,
         )
-    except Exception as exc: return {"status": "skipped", "reason": f"mirror-recovery:{type(exc).__name__}", "rows": []}
+    except SetupDeadlineExceeded:
+        raise
+    except Exception as exc: return {"status": "failed", "reason": f"mirror-recovery:{type(exc).__name__}", "rows": []}
     if recovered is None:
         return {"status": "skipped", "reason": "mirror-recovery-unknown", "rows": []}
     if recovered:
@@ -8765,6 +8854,7 @@ def _repo_gc_locked(managed, repo, repo_root, mirror, lock_fd, *, env=None,
     ))
     active_generations = set()
     active_lease_ids = set()
+    active_rsync_source_ids = set()
     lease_commit_refs = {}
     active_job_source_refs = set()
     unknown = False
@@ -8816,6 +8906,17 @@ def _repo_gc_locked(managed, repo, repo_root, mirror, lock_fd, *, env=None,
         except (OSError, ValueError):
             state = None
         if state is _LEASE_ABSENT:
+            if run_dir.parent == Path(managed) / "uploads":
+                sidecar = _lease_sidecar_state(managed, run_dir, run_dir.name)
+                if sidecar is None and (run_dir / "source.json").exists():
+                    unknown = True
+                if (isinstance(sidecar, dict)
+                        and sidecar.get("repo") == repo
+                        and sidecar.get("rsync_upload") is True):
+                    if re.fullmatch(r"[0-9a-f]{32}", run_dir.name):
+                        active_rsync_source_ids.add(run_dir.name)
+                    else:
+                        unknown = True
             continue
         if isinstance(state, dict) and state.get("state") == "released":
             continue
@@ -8831,6 +8932,13 @@ def _repo_gc_locked(managed, repo, repo_root, mirror, lock_fd, *, env=None,
                 unknown = True
                 continue
             if sidecar.get("repo") != repo:
+                continue
+            if (run_dir.parent == managed / "uploads"
+                    and sidecar.get("rsync_upload") is True):
+                if re.fullmatch(r"[0-9a-f]{32}", run_dir.name):
+                    active_rsync_source_ids.add(run_dir.name)
+                else:
+                    unknown = True
                 continue
             lease_id = run_dir.name
             if not re.fullmatch(r"[0-9a-f]{32}", lease_id):
@@ -9113,6 +9221,41 @@ def _repo_gc_locked(managed, repo, repo_root, mirror, lock_fd, *, env=None,
                                           deadline=deadline, lock_fd=lock_fd)):
             return {"status": "skipped", "reason": "pinned-commit-missing",
                     "rows": rows}
+    # pool.lock excludes live mints through publication, clone and index copy.
+    templates = repo_root / "rsync-templates"
+    if templates.is_dir() and not templates.is_symlink():
+        stamp = templates / "current"
+        current = stamp.read_text().strip() if not stamp.is_symlink() and stamp.is_file() else None
+        # Older stamps can differ in case from the names returned by APFS.
+        live = []
+        if current:
+            _rsync_basis_id(current)
+            for name in (current, f".{current}.index", f".{current}.format"):
+                with contextlib.suppress(FileNotFoundError):
+                    live.append((templates / name).stat())
+        for entry in templates.iterdir():
+            if time.monotonic() >= deadline or budget[0] <= 0:
+                break
+            if entry == stamp:
+                continue
+            try:
+                info = entry.lstat()
+            except FileNotFoundError:
+                continue  # A preceding directory invalidated its format stamp.
+            if any(os.path.samestat(info, target) for target in live):
+                continue
+            if entry.is_symlink():
+                if apply:
+                    entry.unlink(missing_ok=True)
+                continue
+            if apply and entry.is_dir():
+                # A budget-limited sweep must never leave a reusable partial checkout.
+                (templates / f".{entry.name}.format").unlink(missing_ok=True)
+            freed, complete = _gc_prune_tree(entry, apply=apply, budget=budget, deadline=deadline)
+            if freed or not complete:
+                rows.append({"class": "ELIGIBLE" if freed else "BUDGET",
+                             "gc_class": "base_generation", "bytes": freed,
+                             "path": str(entry)})
     rows.extend(_gc_prune_trash(
         _gc_trash_parent(bases), gc_class="base_generation", apply=apply,
         budget=budget, deadline=deadline,
@@ -9221,7 +9364,10 @@ def _repo_gc_locked(managed, repo, repo_root, mirror, lock_fd, *, env=None,
             keep_ref = ref[len(generation_prefix):] in keep
         elif ref.startswith(lease_prefix):
             lease_id = ref[len(lease_prefix):].split("/", 1)[0]
-            keep_ref = lease_id in active_lease_ids
+            keep_ref = (
+                lease_id in active_lease_ids
+                or lease_id in active_rsync_source_ids
+            )
         elif ref.startswith(job_source_prefix):
             keep_ref = ref in active_job_source_refs
         else:
@@ -9487,6 +9633,7 @@ def gc_managed_runs(managed, request, apply, *, deadline=None,
     managed = Path(managed)
     pass_seconds = (GC_OPERATOR_REPO_PASS_SECONDS if operator_pass
                     else GC_PASS_DEADLINE_SECONDS)
+    caller_deadline = deadline is not None
     deadline = deadline or time.monotonic() + pass_seconds
     pass_budget = GC_PASS_MAX_BYTES if byte_budget is None else max(0, int(byte_budget))
     budget = [pass_budget]
@@ -9494,9 +9641,21 @@ def gc_managed_runs(managed, request, apply, *, deadline=None,
     # Checkouts and repo/base GC each retain the 2 GiB class cap; separate
     # budgets intentionally double the maximum per-pass byte allowance.
     repo_rows = []
+    repack_pass_extension = False
     repos_root = managed / "repos"
     if repos_root.is_dir() and not repos_root.is_symlink():
         repo_roots = sorted(repos_root.iterdir())
+        # This scan only reserves time; pack count and budget are checked again
+        # under pool.lock before a repack starts.
+        repack_due_any = apply and any(
+            not repo_root.is_symlink()
+            and not (repo_root / "mirror.git").is_symlink()
+            and _mirror_pack_count(repo_root / "mirror.git") > MIRROR_PACK_REPACK_THRESHOLD
+            for repo_root in repo_roots
+        )
+        repack_pass_extension = repack_due_any and not caller_deadline
+        if repack_pass_extension:
+            deadline += MIRROR_GC_TIMEOUT_SECONDS
         cursor_path = managed / ".remote-ci-run-gc-cursor"
         cursor_repo = None
         cursor_state = None
@@ -9517,17 +9676,51 @@ def gc_managed_runs(managed, request, apply, *, deadline=None,
         if cursor_index is not None:
             repo_roots = repo_roots[cursor_index + 1:] + repo_roots[:cursor_index + 1]
         for repo_root in repo_roots:
-            if (time.monotonic() >= deadline
-                    or (budget[0] <= 0 and repo_gc_budget[0] <= 0)):
-                break
             if (repo_root.is_symlink() or not repo_root.is_dir()
                     or not (repo_root / "mirror.git").is_dir()
                     or not (repo_root / "pool.lock").is_file()):
                 continue
             repo = repo_root.name
-            repo_deadline = deadline
+            repack_due = (
+                apply
+                and _mirror_pack_count(repo_root / "mirror.git")
+                > MIRROR_PACK_REPACK_THRESHOLD
+            )
+            now = time.monotonic()
+            budget_exhausted = budget[0] <= 0 and repo_gc_budget[0] <= 0
+            if now >= deadline or budget_exhausted:
+                reason = ("pass-budget-expired-before-repo" if now >= deadline
+                          else "byte-budget-exhausted-before-repo")
+                print(
+                    f"remote-ci-run-gc repo={repo} status=SKIPPED reason={reason}",
+                    file=sys.stderr, flush=True,
+                )
+                repo_rows.append({"class": "SKIPPED", "gc_class": "repo",
+                                  "bytes": 0, "path": str(repo_root),
+                                  "reason": reason})
+                continue
+            repo_step = (GC_OPERATOR_STEP_SECONDS if operator_pass
+                         else GC_PASS_DEADLINE_SECONDS)
+            if operator_pass and repack_due:
+                repo_step += MIRROR_GC_TIMEOUT_SECONDS
             if operator_pass:
-                repo_deadline = min(deadline, time.monotonic() + GC_OPERATOR_STEP_SECONDS)
+                repo_deadline = min(deadline, now + repo_step)
+            elif repack_due:
+                # Mirror repacks need their own maintenance window; the pass
+                # deadline already includes any permitted extension.
+                repo_deadline = deadline
+            else:
+                repo_deadline = min(deadline, now + repo_step)
+            if repo_deadline - now < 0.1:
+                reason = "pass-budget-expired-before-repo"
+                print(
+                    f"remote-ci-run-gc repo={repo} status=SKIPPED reason={reason}",
+                    file=sys.stderr, flush=True,
+                )
+                repo_rows.append({"class": "SKIPPED", "gc_class": "repo",
+                                  "bytes": 0, "path": str(repo_root),
+                                  "reason": reason})
+                continue
             checkout_budget = budget if apply else budget.copy()
             repo_budget = repo_gc_budget if apply else repo_gc_budget.copy()
             # Checkout reclamation and base/seat reclamation have separate
@@ -9553,9 +9746,20 @@ def gc_managed_runs(managed, request, apply, *, deadline=None,
                 # Admission takes slot.lock before prepare_slot takes pool.lock.
                 # Finish slot-locked checkout GC before entering the pool lock.
                 checkout_started = time.monotonic()
-                checkout_deadline = checkout_started + max(
-                    0.0, (repo_deadline - checkout_started) / 2,
-                )
+                if repack_due:
+                    premaintenance_budget = (
+                        GC_OPERATOR_STEP_SECONDS if operator_pass
+                        else GC_PASS_DEADLINE_SECONDS
+                    )
+                    checkout_budget_seconds = max(0.0, min(
+                        premaintenance_budget / 2,
+                        repo_deadline - checkout_started - MIRROR_GC_TIMEOUT_SECONDS,
+                    ))
+                    checkout_deadline = checkout_started + checkout_budget_seconds
+                else:
+                    checkout_deadline = checkout_started + max(
+                        0.0, (repo_deadline - checkout_started) / 2,
+                    )
                 cwd_guard = _CwdSnapshotGuard(deadline=checkout_deadline)
                 try:
                     repo_report.extend(_gc_released_checkouts(
@@ -9578,21 +9782,63 @@ def gc_managed_runs(managed, request, apply, *, deadline=None,
                         collect_mirror=collect_mirror,
                     )
                     repo_report.extend(result.get("rows", []))
-                    repo_complete = result.get("status") == "complete"
-                    if not repo_complete:
-                        reason = result.get("reason", result.get("status"))
+                    result_status = result.get("status")
+                    repo_complete = result_status == "complete"
+                    if repo_complete:
+                        print(
+                            f"remote-ci-run-gc repo={repo} status=OK",
+                            file=sys.stderr, flush=True,
+                        )
+                    elif result_status == "recovered":
+                        reason = "mirror-artifact-recovered; ref retirement not run"
+                        print(
+                            f"remote-ci-run-gc repo={repo} status=ERROR "
+                            f"reason={reason}", file=sys.stderr, flush=True,
+                        )
                         repo_rows.append({"class": "UNKNOWN", "gc_class": "repo",
                                           "bytes": 0, "path": str(repo_root),
                                           "reason": reason})
-                    elif not apply:
+                    elif (result_status == "skipped"
+                            and result.get("reason") in {
+                                "pass-budget-expired-before-repo",
+                                "repo-gc-budget-expired",
+                                "gc-time-budget-exhausted",
+                            }):
+                        reason = result.get("reason", result.get("status"))
+                        print(
+                            f"remote-ci-run-gc repo={repo} status=SKIPPED "
+                            f"reason={reason}", file=sys.stderr, flush=True,
+                        )
+                        repo_rows.append({"class": "SKIPPED", "gc_class": "repo",
+                                          "bytes": 0, "path": str(repo_root),
+                                          "reason": reason})
+                    else:
+                        reason = result.get("reason", result_status)
+                        print(
+                            f"remote-ci-run-gc repo={repo} status=ERROR "
+                            f"reason={reason}", file=sys.stderr, flush=True,
+                        )
+                        repo_rows.append({"class": "UNKNOWN", "gc_class": "repo",
+                                          "bytes": 0, "path": str(repo_root),
+                                          "reason": reason})
+                    if not apply and repo_complete:
                         repo_rows.extend(repo_report)
                         budget[0] = checkout_budget[0]
                         repo_gc_budget[0] = repo_budget[0]
                 _append_mirror_pack_alarm(repo_rows, repo_root / "mirror.git")
+            except SetupDeadlineExceeded:
+                reason = "repo-gc-budget-expired"
+                print(
+                    f"remote-ci-run-gc repo={repo} status=SKIPPED reason={reason}",
+                    file=sys.stderr, flush=True,
+                )
+                repo_rows.append({"class": "SKIPPED", "gc_class": "repo",
+                                  "bytes": 0, "path": str(repo_root),
+                                  "reason": reason})
             except Exception as exc:
                 reason = str(exc)
                 print(
-                    f"remote-ci-run-gc repo={repo} status=UNKNOWN "
+                    f"remote-ci-run-gc repo={repo} status=ERROR "
                     f"reason={type(exc).__name__}: {reason}",
                     file=sys.stderr, flush=True,
                 )
@@ -9603,10 +9849,14 @@ def gc_managed_runs(managed, request, apply, *, deadline=None,
         managed, apply, deadline=deadline, budget=budget,
     )
     rows.extend(repo_rows)
-    # Keep checkout and payload cleanup first. The operator's body census
-    # gets its own time window even if those earlier steps exhaust theirs.
-    body_deadline = (time.monotonic() + GC_OPERATOR_STEP_SECONDS
-                     if operator_pass else deadline)
+    # Keep checkout and payload cleanup first. Operator and repack passes give
+    # the body census its usual independent slice after the repo window.
+    body_deadline = (
+        time.monotonic() + (
+            GC_OPERATOR_STEP_SECONDS if operator_pass else GC_PASS_DEADLINE_SECONDS
+        )
+        if operator_pass or repack_pass_extension else deadline
+    )
     rows.extend(gc_run_bodies(
         managed, request, apply, cap_deletions=True,
         deadline=body_deadline, budget=budget,
@@ -9633,7 +9883,6 @@ def _gc_managed_runs_if_due(managed):
         try:
             rows = gc_managed_runs(
                 managed, {}, True,
-                deadline=time.monotonic() + GC_PASS_DEADLINE_SECONDS,
             )
             failures = [
                 {key: row.get(key) for key in ("gc_class", "path", "reason")}
@@ -9901,10 +10150,9 @@ def prepare_slot(
                 if run is not None and bundle.resolve(strict=False).parent != Path(run).resolve():
                     return False
                 try:
-                    verified = _pool_git(mirror, ["bundle", "verify", str(bundle)],
-                                         env=env, run=run, deadline=deadline,
-                                         lock_fd=lock_fd)
-                    if verified.returncode != 0:
+                    if not _verify_mirror_bundle(
+                            mirror, bundle, env=env, run=run,
+                            deadline=deadline, lock_fd=lock_fd):
                         return False
                     for role, commit in commits:
                         ref = f"{lease_ref_prefix}/{role}" if lease_ref_prefix else None
@@ -9917,17 +10165,14 @@ def prepare_slot(
                                     deadline=deadline, lock_fd=lock_fd,
                                 )
                             continue
-                        fetch_refspec = f"+{commit}:{ref}" if ref is not None else commit
                         if ref is not None:
                             _retire_pool_ref_target(
                                 mirror, ref, env=env, run=run,
                                 deadline=deadline, lock_fd=lock_fd,
                             )
-                        fetched = _pool_git(
-                            mirror, ["fetch", "--no-tags", str(bundle), fetch_refspec],
-                            env=env, run=run, deadline=deadline, lock_fd=lock_fd,
-                        )
-                        if fetched.returncode != 0:
+                        if not _fetch_mirror_bundle_commit(
+                                mirror, bundle, commit, ref, env=env, run=run,
+                                deadline=deadline, lock_fd=lock_fd):
                             return False
                 finally:
                     bundle.unlink(missing_ok=True)
@@ -10139,24 +10384,523 @@ def _bundle_basis_prerequisite(mirror, commit, *, deadline, lock_fd):
     return source_commit
 
 
+def _verify_mirror_bundle(mirror, bundle, *, env=None, run=None, deadline=None,
+                          lock_fd=None):
+    verified = _pool_git(
+        mirror, ["bundle", "verify", str(bundle)], env=env, run=run,
+        deadline=deadline, lock_fd=lock_fd,
+    )
+    return verified.returncode == 0
+
+
+def _fetch_mirror_bundle_commit(mirror, bundle, commit, ref=None, *, env=None,
+                                run=None, deadline=None, lock_fd=None):
+    refspec = f"+{commit}:{ref}" if ref is not None else commit
+    fetched = _pool_git(
+        mirror, ["fetch", "--no-tags", str(bundle), refspec], env=env,
+        run=run, deadline=deadline, lock_fd=lock_fd,
+    )
+    return fetched.returncode == 0
+
+
+def _rsync_upload(managed, source_id):
+    if not isinstance(source_id, str) or not re.fullmatch(r"[0-9a-f]{32}", source_id):
+        raise ValueError("invalid rsync upload id")
+    upload = managed / "uploads" / source_id
+    if upload.is_symlink() or not upload.is_dir():
+        raise ValueError("rsync upload is unavailable")
+    metadata = read_json(upload / "upload-start.json")
+    if (not isinstance(metadata, dict) or metadata.get("rsync_upload") is not True
+            or metadata.get("lease_id") != source_id):
+        raise ValueError("upload does not hold rsync source")
+    return upload
+
+
+def _rsync_basis_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", value):
+        raise ValueError("invalid rsync basis commit")
+    return value.lower()
+
+
+def _rsync_source(managed, request):
+    """Stage and verify an rsync checkout before accepting a CI ticket."""
+    operation = request["operation"]
+    if operation == "rsync-open":
+        repo = safe_repo(request.get("repo"))
+        uploads = managed / "uploads"
+        uploads.mkdir(mode=0o700, exist_ok=True)
+        upload = uploads / uuid.uuid4().hex
+        upload.mkdir(mode=0o700)
+        with try_lock(upload / "upload.lock"):
+            write_json(upload / "upload-start.json", {
+                "lease_id": upload.name,
+                "repo": repo,
+                "rsync_upload": True,
+                "ticket_awake_started": awake_monotonic(),
+                "ticket_boot_session": _boot_session_id(),
+            })
+        # openrsync protocol 29 splits --rsync-path on spaces. Give it
+        # a single executable path and hold the upload lock through exec.
+        receiver = upload / "receive"
+        receiver.write_text(
+            "#!/bin/sh\nexec " + shlex.join([
+                sys.executable, "-c",
+                "import fcntl,os,sys;"
+                "f=open(sys.argv[1],'r+');"
+                "fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB);"
+                "os.path.exists(os.path.join(os.path.dirname(sys.argv[1]),'source.json')) and sys.exit(2);"
+                "os.set_inheritable(f.fileno(),True);"
+                "os.execvp('rsync',['rsync',*sys.argv[2:]])",
+                str(upload / "upload.lock"),
+            ]) + ' "$@"\n',
+            encoding="utf-8",
+        )
+        receiver.chmod(0o700)
+        return {"source_id": upload.name, "directory": str(upload)}
+
+    upload = _rsync_upload(managed, request.get("source_id"))
+    with (upload / "upload.lock").open("r+") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if operation == "rsync-discard":
+            shutil.rmtree(upload)
+            return {}
+        if (upload / "source.json").exists():
+            raise ValueError("rsync source is already sealed")
+        repo = safe_repo(request.get("repo"))
+        checkout = upload / "checkout"
+        deadline = time.monotonic() + _limit(
+            request, "source_timeout", BUNDLE_TRANSFER_TIMEOUT_SECONDS, (int, float),
+        )
+        if operation == "rsync-prerequisites":
+            commits = request.get("commits")
+            if (not isinstance(commits, list) or not commits
+                    or any(not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)
+                           for sha in commits)):
+                raise ValueError("invalid rsync prerequisite commits")
+            with _repo_pool_lock(managed, repo, deadline=deadline) as (repo_root, lock_fd):
+                mirror = repo_root / "mirror.git"
+                bundle = upload / "source.bundle"
+                repo_url = request.get("repo_url")
+                if not bundle.exists() and repo_url:
+                    for sha in commits:
+                        if not _mirror_has_commit(mirror, sha, deadline=deadline, lock_fd=lock_fd):
+                            _pool_git(
+                                mirror, ["fetch", "--no-tags", "--", repo_url, sha],
+                                deadline=deadline, lock_fd=lock_fd,
+                            )
+                missing = _rsync_missing_commits(mirror, upload, commits, deadline, lock_fd)
+                for index, sha in enumerate(commits):
+                    if sha not in missing:
+                        _update_pool_ref(
+                            mirror, f"refs/goalflight/remote-ci/leases/{upload.name}/rsync-ancestry/{index}",
+                            sha, deadline=deadline, lock_fd=lock_fd,
+                        )
+                return {"missing": missing}
+        if operation == "rsync-mint":
+            with _repo_pool_lock(managed, repo, deadline=deadline) as (repo_root, lock_fd):
+                mirror = repo_root / "mirror.git"
+                basis = _rsync_basis_id(request.get("basis_commit"))
+                if request.get("basis_negotiated") is True:
+                    valid = _mirror_has_commit(mirror, basis, deadline=deadline, lock_fd=lock_fd)
+                else:
+                    valid = basis == _confirmed_bundle_basis_locked(
+                        mirror, deadline, lock_fd,
+                    )
+                if not valid:
+                    raise ValueError("confirmed rsync basis changed before mint")
+                overlay = request.get("overlay_sha")
+                if overlay is not None and not _mirror_has_commit(
+                        mirror, overlay, deadline=deadline, lock_fd=lock_fd):
+                    raise ValueError("rsync base test overlay requires candidate Git objects in the mirror")
+                # Legacy helpers own rsync/current and rsync/.template as a pair.
+                bases = repo_root / "rsync-templates"
+                bases.mkdir(mode=0o700, exist_ok=True)
+                if bases.is_symlink():
+                    raise ValueError("rsync template path must not be a symlink")
+                stamp = bases / "current"
+                old_basis = stamp.read_text().strip() if stamp.is_file() else None
+                template = _build_base_generation(
+                    mirror, bases, basis, "", deadline=deadline, lock_fd=lock_fd,
+                    retain_index=True,
+                )
+                if old_basis != basis:
+                    _write_current_base(bases, basis, deadline=deadline)
+                _run_clonefile_process(template, upload / "minted", deadline=deadline, lock_fd=lock_fd)
+                shutil.copyfile(bases / f".{basis}.index", upload / "index")
+            (upload / "basis").write_text(basis, encoding="ascii")
+            if overlay is not None:
+                (upload / "overlay").write_text(overlay, encoding="ascii")
+            checkout.mkdir(mode=0o700)
+            return {"basis_commit": basis}
+        return _seal_rsync_source(managed, repo, upload, upload / "minted", request, deadline)
+
+
+def _rsync_missing_commits(mirror, upload, parents, deadline, lock_fd):
+    missing = [parent for parent in parents if not _mirror_has_commit(
+        mirror, parent, deadline=deadline, lock_fd=lock_fd,
+    )]
+    bundle = upload / "source.bundle"
+    ancestry_bundle_received = bundle.exists() or bundle.is_symlink()
+    if ancestry_bundle_received:
+        if bundle.is_symlink() or not bundle.is_file():
+            raise ValueError("rsync ancestry bundle is not a regular file")
+        if bundle.stat().st_size > MAX_SUBMIT_BUNDLE_BYTES:
+            raise ValueError("rsync ancestry bundle exceeds the 512 MiB limit")
+        if missing:
+            heads = _pool_git(
+                mirror, ["bundle", "list-heads", str(bundle)],
+                deadline=deadline, lock_fd=lock_fd,
+            )
+            if heads.returncode != 0:
+                raise ValueError("could not read rsync ancestry bundle refs")
+            bundle_heads = {
+                line.split(maxsplit=1)[0].lower()
+                for line in heads.stdout.splitlines()
+                if line.split(maxsplit=1)
+            }
+            if not set(missing) <= bundle_heads <= set(parents):
+                raise ValueError("rsync ancestry bundle heads do not match commit parents")
+            if not _verify_mirror_bundle(
+                    mirror, bundle, deadline=deadline, lock_fd=lock_fd):
+                raise ValueError("rsync ancestry bundle prerequisites are unavailable")
+            for parent in missing:
+                index = parents.index(parent)
+                ref = (
+                    f"refs/goalflight/remote-ci/leases/"
+                    f"{upload.name}/rsync-ancestry/{index}"
+                )
+                if not _fetch_mirror_bundle_commit(
+                        mirror, bundle, parent, ref,
+                        deadline=deadline, lock_fd=lock_fd):
+                    raise ValueError("could not import rsync ancestry bundle")
+            bundle.unlink(missing_ok=True)
+            missing = [parent for parent in parents if not _mirror_has_commit(
+                mirror, parent, deadline=deadline, lock_fd=lock_fd,
+            )]
+        else:
+            bundle.unlink(missing_ok=True)
+    return missing
+
+
+def _rsync_paths(upload, payload):
+    """Legacy uploads carry deletions only. Enumerate only their isolated delta."""
+    delta = upload / "delta-v1"
+    legacy = upload / "deletions"
+    old_format = legacy.exists()
+    if delta.is_symlink() or legacy.is_symlink() or delta.exists() == old_format:
+        raise ValueError("invalid rsync manifest")
+    manifest = (legacy if old_format else delta).read_bytes()
+    if manifest and not manifest.endswith(b"\0"):
+        raise ValueError("unterminated rsync manifest")
+    deleted, changed = [], []
+    for row in manifest.split(b"\0")[:-1]:
+        if old_format:
+            deleted.append(row)
+        elif row.startswith(b"D"):
+            deleted.append(row[1:])
+        elif row.startswith(b"M"):
+            changed.append(row[1:])
+        else:
+            raise ValueError("unknown rsync manifest operation")
+    if old_format:
+        for parent, dirs, files in os.walk(payload):
+            for name in list(dirs):
+                if (Path(parent) / name).is_symlink():
+                    dirs.remove(name)
+                    files.append(name)
+            changed.extend(os.fsencode((Path(parent) / name).relative_to(payload)) for name in files)
+    return deleted, changed
+
+
+def _rsync_leaf(root, raw):
+    parts = os.fsdecode(raw).split("/")
+    if any(part.lower() in {"", ".", "..", ".git"} for part in parts):
+        raise ValueError("invalid rsync manifest path")
+    parent = root
+    for part in parts[:-1]:
+        parent /= part
+        if parent.is_symlink():
+            raise ValueError("invalid rsync symlink ancestor")
+    return parent / parts[-1]
+
+
+def _seal_rsync_source(managed, repo, upload, checkout, request, deadline):
+    sha, tree = request.get("sha"), request.get("tree")
+    if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value)
+               for value in (sha, tree)):
+        raise ValueError("rsync source requires full commit and tree ids")
+    commit = (upload / "commit").read_bytes()
+    header, sep, _message = commit.partition(b"\n\n")
+    headers = header.split(b"\n")
+    if not sep or headers[0] != b"tree " + tree.encode("ascii"):
+        raise ValueError("rsync commit metadata does not name expected tree")
+    digest = hashlib.sha1(b"commit " + str(len(commit)).encode() + b"\0" + commit)
+    if digest.hexdigest() != sha:
+        raise ValueError("rsync commit metadata does not match claimed SHA")
+    git_dir = checkout / ".git"
+    if git_dir.is_symlink() or (git_dir.exists() and not git_dir.is_dir()):
+        raise ValueError("rsync checkout Git metadata is unsafe")
+    seal_state_path = upload / "rsync-seal-state.json"
+    seal_state = None
+    if git_dir.exists():
+        if seal_state_path.is_symlink() or not seal_state_path.is_file():
+            raise ValueError("rsync checkout contains uploaded Git metadata")
+        try:
+            seal_state = read_json(seal_state_path)
+        except (OSError, ValueError, TypeError):
+            raise ValueError("rsync seal state is invalid") from None
+        git_dir_stat = git_dir.stat(follow_symlinks=False)
+        if (not isinstance(seal_state, dict)
+                or seal_state.get("source_id") != upload.name
+                or seal_state.get("sha") != sha
+                or seal_state.get("tree") != tree
+                or seal_state.get("git_dir_device") != git_dir_stat.st_dev
+                or seal_state.get("git_dir_inode") != git_dir_stat.st_ino):
+            raise ValueError("rsync checkout contains uploaded Git metadata")
+    elif seal_state_path.exists() or seal_state_path.is_symlink():
+        raise ValueError("rsync seal state exists without Git metadata")
+
+    mirror = managed / "repos" / repo / "mirror.git"
+    env = _clean_git_environment()
+
+    def git(*args, paths=None):
+        def run(stdin):
+            return _run_setup(
+                ["git", "-C", str(checkout), "-c", "core.filemode=true",
+                 "-c", "core.autocrlf=false", "-c", "core.symlinks=true",
+                 "-c", "core.precomposeunicode=true", *args],
+                env=env, deadline=deadline, stdin=stdin,
+            )
+
+        if paths is None:
+            result = run(subprocess.DEVNULL)
+        else:
+            with tempfile.TemporaryFile(dir=upload) as manifest:
+                for path in paths:
+                    manifest.write(os.fsencode(path) + b"\0")
+                manifest.seek(0)
+                result = run(manifest)
+        if result.returncode:
+            detail = result.stderr.strip()
+            if isinstance(detail, bytes):
+                detail = detail.decode("utf-8", "replace")
+            raise ValueError(detail or "could not verify rsync checkout")
+        return result.stdout.strip()
+
+    if seal_state is None:
+        payload = upload / "checkout"
+        if payload.is_symlink():
+            raise ValueError("invalid rsync payload directory")
+        if (payload / ".git").exists() or (payload / ".git").is_symlink():
+            raise ValueError("rsync checkout contains uploaded Git metadata")
+        git("init", "--quiet")
+        git("config", "core.checkStat", "minimal")
+        git("config", "core.trustctime", "false")
+        alternate = git_dir / "objects" / "info" / "alternates"
+        alternate.write_text(str(mirror / "objects") + "\n", encoding="utf-8")
+        shutil.copyfile(upload / "index", git_dir / "index")
+        deleted, changed = _rsync_paths(upload, payload)
+        for raw in deleted:
+            _check_setup_deadline(None, deadline)
+            leaf = _rsync_leaf(checkout, raw)
+            leaf.unlink()
+            parent = leaf.parent
+            while parent != checkout:
+                try:
+                    parent.rmdir()
+                except OSError as exc:
+                    if exc.errno != errno.ENOTEMPTY:
+                        raise
+                    break
+                parent = parent.parent
+        if deleted:
+            git("update-index", "--force-remove", "-z", "--stdin", paths=deleted)
+
+        payload_dirs = set()
+        for raw in changed:
+            _check_setup_deadline(None, deadline)
+            source = _rsync_leaf(payload, raw)
+            target = _rsync_leaf(checkout, raw)
+            if not (source.is_symlink() or source.is_file()):
+                raise ValueError("rsync checkout contains a missing or non-file entry")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source.replace(target)
+            parent = source.parent
+            while parent != payload:
+                payload_dirs.add(parent)
+                parent = parent.parent
+        # A nonempty directory means the upload contained an unlisted file.
+        for directory in sorted(payload_dirs, key=lambda path: len(path.parts), reverse=True):
+            directory.rmdir()
+        payload.rmdir()
+        if changed:
+            git("update-index", "--force-remove", "-z", "--stdin", paths=changed)
+            git("update-index", "--add", "-z", "--stdin", paths=changed)
+        actual = git("write-tree")
+        if actual != tree:
+            raise ValueError(f"rsync tree mismatch: expected {tree}, got {actual}")
+        basis = (upload / "basis").read_text(encoding="ascii")
+        attributes = _changed_base_checkout_paths(
+            git_dir, basis, tree, env=env, run=None, deadline=deadline, lock_fd=None,
+        )
+        uploaded_attributes = _base_checkout_attributes(
+            git_dir, tree, list(map(os.fsencode, changed)),
+            env=env, run=None, deadline=deadline, lock_fd=None,
+        )
+        attributed_uploads = [
+            path for path, values in uploaded_attributes.items()
+            if any(value not in (b"unspecified", b"unset") for value in values)
+        ]
+        materialize = dict.fromkeys([*attributed_uploads, *attributes])
+        if materialize:
+            # Git skips entries whose stat data still matches, even with
+            # --force. Recreate only paths that need checkout conversion.
+            for path in materialize:
+                _check_setup_deadline(None, deadline)
+                (checkout / os.fsdecode(path)).unlink()
+            git("checkout-index", "--force", "--index", "-z", "--stdin", paths=materialize)
+    parents = [line[7:].decode("ascii") for line in headers if line.startswith(b"parent ")]
+    shallow = False
+    with _repo_pool_lock(managed, repo, deadline=deadline) as (_repo_root, lock_fd):
+        ancestry_bundle_received = (upload / "source.bundle").exists()
+        missing = _rsync_missing_commits(mirror, upload, parents, deadline, lock_fd)
+        if missing:
+            if not ancestry_bundle_received and _confirmed_bundle_basis_locked(
+                    mirror, deadline, lock_fd) is not None:
+                # The client uses the existing shallow bit to learn that a
+                # bundle is needed, then calls rsync-seal again after upload.
+                if seal_state is None:
+                    git_dir_stat = git_dir.stat(follow_symlinks=False)
+                    write_json(seal_state_path, {
+                        "source_id": upload.name,
+                        "sha": sha,
+                        "tree": tree,
+                        "git_dir_device": git_dir_stat.st_dev,
+                        "git_dir_inode": git_dir_stat.st_ino,
+                    })
+                    if not _fsync_file(seal_state_path):
+                        raise ValueError("rsync seal state could not be made durable")
+                return {"source_id": upload.name, "shallow": True}
+            # No mirror-known ancestry basis is the one supported last resort.
+            shallow = True
+        actual_sha = git("hash-object", "-w", "-t", "commit", str(upload / "commit"))
+        if actual_sha != sha:
+            raise ValueError("rsync commit identity mismatch")
+        if not shallow:
+            for index, parent in enumerate(parents):
+                if not _mirror_has_commit(
+                        mirror, parent, deadline=deadline, lock_fd=lock_fd):
+                    raise ValueError("rsync source parent is missing after bundle import")
+                ref = (
+                    f"refs/goalflight/remote-ci/leases/"
+                    f"{upload.name}/rsync-ancestry/{index}"
+                )
+                _update_pool_ref(
+                    mirror, ref, parent, deadline=deadline, lock_fd=lock_fd,
+                )
+            if parents and not _set_confirmed_basis(
+                    mirror, parents[0], deadline=deadline, lock_fd=lock_fd):
+                raise ValueError("rsync source parent could not become the confirmed basis")
+        else:
+            (git_dir / "shallow").write_text(sha + "\n", encoding="ascii")
+        git("update-ref", "--no-deref", "HEAD", sha)
+        seal_state_path.unlink(missing_ok=True)
+        checkout.rename(upload / "checkout")
+        # Old admitters transfer pins using only the parent_commits list.
+        if (upload / "overlay").is_file():
+            overlay = (upload / "overlay").read_text(encoding="ascii")
+            if overlay not in parents:
+                parents.append(overlay)
+        write_json(upload / "source.json", {
+            "repo": repo, "request_id": request.get("request_id"),
+            "arm": request.get("arm"), "sha": sha, "tree": tree,
+            "shallow": shallow, "parent_commits": parents,
+        })
+    if shallow:
+        print(
+            "WARNING: remote-ci rsync snapshot history is shallow; "
+            f"parent commits are unavailable for {request.get('request_id')}/"
+            f"{request.get('arm')}",
+            file=sys.stderr, flush=True,
+        )
+    return {"source_id": upload.name, "shallow": shallow}
+
+
+def _take_rsync_source(managed, source_id, run, request, sha):
+    upload = _rsync_upload(managed, source_id)
+    with (upload / "upload.lock").open("r+") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        metadata = read_json(upload / "source.json")
+        for key in ("repo", "request_id", "arm"):
+            if metadata.get(key) != request.get(key):
+                raise ValueError("rsync source belongs to a different request")
+        if metadata.get("sha") != sha or (run / "rsync-checkout").exists():
+            raise ValueError("rsync source does not match requested commit")
+        if not isinstance(metadata.get("shallow"), bool):
+            raise ValueError("rsync source history status is invalid")
+        if not metadata["shallow"]:
+            lease_id = request.get("lease_id")
+            if not isinstance(lease_id, str) or not re.fullmatch(r"[0-9a-f]{32}", lease_id):
+                raise ValueError("rsync source lease id is invalid")
+            parents = metadata.get("parent_commits")
+            if (not isinstance(parents, list)
+                    or any(not isinstance(parent, str)
+                           or not re.fullmatch(r"[0-9a-f]{40}", parent)
+                           for parent in parents)):
+                raise ValueError("rsync source ancestry is invalid")
+            repo = safe_repo(metadata.get("repo"))
+            deadline = time.monotonic() + POOL_LOCK_OPERATION_TIMEOUT_SECONDS
+            with _repo_pool_lock(managed, repo, deadline=deadline) as (repo_root, lock_fd):
+                mirror = repo_root / "mirror.git"
+                for index, parent in enumerate(parents):
+                    if not _mirror_has_commit(
+                            mirror, parent, deadline=deadline, lock_fd=lock_fd):
+                        raise ValueError("rsync source parent is no longer in the mirror")
+                    source_ref = (
+                        f"refs/goalflight/remote-ci/leases/"
+                        f"{source_id}/rsync-ancestry/{index}"
+                    )
+                    lease_ref = (
+                        f"refs/goalflight/remote-ci/leases/"
+                        f"{lease_id}/rsync-ancestry/{index}"
+                    )
+                    _update_pool_ref(
+                        mirror, lease_ref, parent, deadline=deadline,
+                        lock_fd=lock_fd,
+                    )
+                    if source_ref != lease_ref:
+                        released = _delete_pool_ref(
+                            mirror, source_ref, deadline=deadline,
+                            lock_fd=lock_fd,
+                        )
+                        if released.returncode != 0:
+                            raise ValueError("rsync source ancestry pin could not be released")
+        (upload / "checkout").rename(run / "rsync-checkout")
+        shutil.rmtree(upload)
+    return metadata
+
+
 def confirmed_bundle_basis(managed, repo):
     """Read a verified bundle prerequisite without reserving it for a lease."""
     repo = safe_repo(repo)
     deadline = time.monotonic() + POOL_LOCK_OPERATION_TIMEOUT_SECONDS
     with _repo_pool_lock(managed, repo, deadline=deadline) as (repo_root, lock_fd):
-        mirror = repo_root / "mirror.git"
-        if mirror.is_symlink() or not mirror.is_dir():
-            return None
-        result = _pool_git(
-            mirror, ["rev-parse", "--verify", "refs/goalflight/remote-ci/basis"],
-            deadline=deadline, lock_fd=lock_fd,
-        )
-        if result.returncode != 0:
-            return None
-        commit = result.stdout.strip().lower()
-        return _bundle_basis_prerequisite(
-            mirror, commit, deadline=deadline, lock_fd=lock_fd,
-        )
+        return _confirmed_bundle_basis_locked(repo_root / "mirror.git", deadline, lock_fd)
+
+
+def _confirmed_bundle_basis_locked(mirror, deadline, lock_fd):
+    if mirror.is_symlink() or not mirror.is_dir():
+        return None
+    result = _pool_git(
+        mirror, ["rev-parse", "--verify", "refs/goalflight/remote-ci/basis"],
+        deadline=deadline, lock_fd=lock_fd,
+    )
+    if result.returncode != 0:
+        return None
+    commit = result.stdout.strip().lower()
+    return _bundle_basis_prerequisite(
+        mirror, commit, deadline=deadline, lock_fd=lock_fd,
+    )
 
 
 def pin_bundle_basis(managed, repo, lease_id, lease_token, basis_commit=None, *, run=None):
@@ -11199,7 +11943,8 @@ def _env_check(managed, request):
     stream = request.get('_candidate_bundle_stream')
     bundle_size = request.get('candidate_bundle_size')
     bundle_digest = request.get('candidate_bundle_sha256')
-    if (not hasattr(stream, 'read') or isinstance(bundle_size, bool)
+    source_id = request.get("rsync_source_id")
+    if source_id is None and (not hasattr(stream, 'read') or isinstance(bundle_size, bool)
             or not isinstance(bundle_size, int) or bundle_size < 1
             or bundle_size > MAX_SUBMIT_BUNDLE_BYTES
             or not isinstance(bundle_digest, str)
@@ -11250,94 +11995,104 @@ def _env_check(managed, request):
         setup_environment['TMPDIR'] = str(temporary_files)
         if profile_enabled:
             setup_environment['GOALFLIGHT_REMOTE_CI_PROFILE_ENABLED'] = '1'
-        bundle_path = work / 'source.bundle'
-        digest = hashlib.sha256()
-        remaining = bundle_size
-        with bundle_path.open('xb') as output:
-            os.fchmod(output.fileno(), 0o600)
-            while remaining:
-                chunk = stream.read(min(64 * 1024, remaining))
-                if not isinstance(chunk, bytes) or not chunk:
-                    raise ValueError('candidate source bundle ended before its declared size')
-                if len(chunk) > remaining:
-                    raise ValueError('candidate source bundle exceeded its declared size')
-                output.write(chunk)
-                digest.update(chunk)
-                remaining -= len(chunk)
-            if stream.read(1):
-                raise ValueError('candidate source bundle exceeded its declared size')
-            output.flush()
-        if digest.hexdigest() != bundle_digest:
-            raise ValueError('candidate source bundle SHA-256 digest mismatch')
-
         slot = work / 'slot'
-        slot.mkdir(mode=0o700)
         checkout_basename = request.get('checkout_basename', '')
         if (not isinstance(checkout_basename, str)
                 or checkout_basename in {'.', '..'}
                 or '/' in checkout_basename or '\\' in checkout_basename):
             raise ValueError('env-check checkout_basename must be one directory name')
         checkout = slot / checkout_basename if checkout_basename else slot
-        listed = _run_setup(
-            ['git', 'bundle', 'list-heads', str(bundle_path)],
-            env=_venv_setup_environment(setup_environment), deadline=deadline,
-        )
-        if listed.returncode != 0:
-            raise ValueError('could not read candidate source bundle refs: '
-                             + listed.stderr[-2000:])
-        candidate_refs = [
-            fields[1] for line in listed.stdout.splitlines()
-            if len(fields := line.split()) == 2
-            and fields[0].lower() == candidate_sha.lower()
-            and fields[1].startswith('refs/goalflight/remote-ci/')
-        ]
-        if len(candidate_refs) != 1:
-            raise ValueError('candidate bundle must expose exactly one remote-CI ref for its commit')
-        candidate_ref = candidate_refs[0]
-        mirror = work / 'mirror.git'
-        initialized_mirror = _run_setup(
-            ['git', 'init', '--bare', '--quiet', str(mirror)],
-            env=_venv_setup_environment(setup_environment), deadline=deadline,
-        )
-        if initialized_mirror.returncode != 0:
-            raise ValueError('could not initialize candidate source mirror: '
-                             + initialized_mirror.stderr[-2000:])
-        fetched = _run_setup(
-            ['git', '--git-dir', str(mirror), 'fetch', '--quiet', '--no-tags',
-             str(bundle_path),
-             f'+{candidate_ref}:refs/goalflight/remote-ci/env-check/candidate'],
-            env=_venv_setup_environment(setup_environment), deadline=deadline,
-        )
-        if fetched.returncode != 0:
-            raise ValueError('could not fetch candidate source bundle ref: '
-                             + fetched.stderr[-2000:])
-        bases = work / 'bases'
-        bases.mkdir(mode=0o700)
-        generation = _build_base_generation(
-            mirror, bases, candidate_sha.lower(), checkout_basename,
-            env=_venv_setup_environment(setup_environment), deadline=deadline,
-        )
-        try:
-            _clone_base_generation(
-                generation, slot, checkout_basename=checkout_basename,
+        if source_id is not None:
+            if request.get("arm") != "env-check":
+                raise ValueError("env-check requires a dedicated rsync upload")
+            _take_rsync_source(
+                managed, source_id, work, dict(request, lease_id=source_id), candidate_sha,
+            )
+            if checkout_basename:
+                slot.mkdir(mode=0o700)
+            (work / "rsync-checkout").rename(checkout)
+        else:
+            slot.mkdir(mode=0o700)
+            bundle_path = work / 'source.bundle'
+            digest = hashlib.sha256()
+            remaining = bundle_size
+            with bundle_path.open('xb') as output:
+                os.fchmod(output.fileno(), 0o600)
+                while remaining:
+                    chunk = stream.read(min(64 * 1024, remaining))
+                    if not isinstance(chunk, bytes) or not chunk:
+                        raise ValueError('candidate source bundle ended before its declared size')
+                    if len(chunk) > remaining:
+                        raise ValueError('candidate source bundle exceeded its declared size')
+                    output.write(chunk)
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                if stream.read(1):
+                    raise ValueError('candidate source bundle exceeded its declared size')
+                output.flush()
+            if digest.hexdigest() != bundle_digest:
+                raise ValueError('candidate source bundle SHA-256 digest mismatch')
+
+            listed = _run_setup(
+                ['git', 'bundle', 'list-heads', str(bundle_path)],
                 env=_venv_setup_environment(setup_environment), deadline=deadline,
             )
-        except SetupFailure as exc:
-            raise ValueError(f'could not clone candidate source checkout: {exc}') from exc
-        if not _initialize_seat_git(
-                checkout, mirror, candidate_sha.lower(),
-                env=_venv_setup_environment(setup_environment), deadline=deadline):
-            raise ValueError('could not initialize candidate source Git metadata')
-        head = _run_setup(
-            ['git', '-C', str(checkout), 'rev-parse', 'HEAD'],
-            env=_venv_setup_environment(setup_environment), deadline=deadline,
-        )
-        if head.returncode != 0 or head.stdout.strip().lower() != candidate_sha.lower():
-            raise ValueError('candidate source checkout does not match its commit id')
-        if not _seat_matches_fresh_checkout(
-                checkout, env=_venv_setup_environment(setup_environment),
-                deadline=deadline):
-            raise ValueError('candidate source checkout does not match its commit')
+            if listed.returncode != 0:
+                raise ValueError('could not read candidate source bundle refs: '
+                                 + listed.stderr[-2000:])
+            candidate_refs = [
+                fields[1] for line in listed.stdout.splitlines()
+                if len(fields := line.split()) == 2
+                and fields[0].lower() == candidate_sha.lower()
+                and fields[1].startswith('refs/goalflight/remote-ci/')
+            ]
+            if len(candidate_refs) != 1:
+                raise ValueError('candidate bundle must expose exactly one remote-CI ref for its commit')
+            candidate_ref = candidate_refs[0]
+            mirror = work / 'mirror.git'
+            initialized_mirror = _run_setup(
+                ['git', 'init', '--bare', '--quiet', str(mirror)],
+                env=_venv_setup_environment(setup_environment), deadline=deadline,
+            )
+            if initialized_mirror.returncode != 0:
+                raise ValueError('could not initialize candidate source mirror: '
+                                 + initialized_mirror.stderr[-2000:])
+            fetched = _run_setup(
+                ['git', '--git-dir', str(mirror), 'fetch', '--quiet', '--no-tags',
+                 str(bundle_path),
+                 f'+{candidate_ref}:refs/goalflight/remote-ci/env-check/candidate'],
+                env=_venv_setup_environment(setup_environment), deadline=deadline,
+            )
+            if fetched.returncode != 0:
+                raise ValueError('could not fetch candidate source bundle ref: '
+                                 + fetched.stderr[-2000:])
+            bases = work / 'bases'
+            bases.mkdir(mode=0o700)
+            generation = _build_base_generation(
+                mirror, bases, candidate_sha.lower(), checkout_basename,
+                env=_venv_setup_environment(setup_environment), deadline=deadline,
+            )
+            try:
+                _clone_base_generation(
+                    generation, slot, checkout_basename=checkout_basename,
+                    env=_venv_setup_environment(setup_environment), deadline=deadline,
+                )
+            except SetupFailure as exc:
+                raise ValueError(f'could not clone candidate source checkout: {exc}') from exc
+            if not _initialize_seat_git(
+                    checkout, mirror, candidate_sha.lower(),
+                    env=_venv_setup_environment(setup_environment), deadline=deadline):
+                raise ValueError('could not initialize candidate source Git metadata')
+            head = _run_setup(
+                ['git', '-C', str(checkout), 'rev-parse', 'HEAD'],
+                env=_venv_setup_environment(setup_environment), deadline=deadline,
+            )
+            if head.returncode != 0 or head.stdout.strip().lower() != candidate_sha.lower():
+                raise ValueError('candidate source checkout does not match its commit id')
+            if not _seat_matches_fresh_checkout(
+                    checkout, env=_venv_setup_environment(setup_environment),
+                    deadline=deadline):
+                raise ValueError('candidate source checkout does not match its commit')
 
         base_overlays = request.get('base_overlays', [])
         if not isinstance(base_overlays, list):
@@ -11972,6 +12727,7 @@ def run_holder(root, run, ticket, ticket_lock, holder_lock, request):
                 env[cap_env_name] = str(requested_cap)
             write_json(run / 'command.json', command)
         profile_enabled = env.get('GOALFLIGHT_REMOTE_CI_PROFILE_ENABLED') == '1'
+        exit_only = env.get('GOALFLIGHT_REMOTE_CI_EXIT_ONLY') == '1'
         base_env = _minimal_environment() if profile_enabled else os.environ.copy()
         scratch_env = _run_scratch_environment(scratch)
         base_env.update(scratch_env)
@@ -11988,6 +12744,9 @@ def run_holder(root, run, ticket, ticket_lock, holder_lock, request):
             base_env.pop(name, None)
         env.update(env_set)
         artifact_limit_bytes = _result_artifact_limit_bytes(env)
+        no_progress_timeout = float(env.get(NO_PROGRESS_TIMEOUT_ENV, "1800"))
+        if not math.isfinite(no_progress_timeout) or no_progress_timeout <= 0:
+            raise ValueError(f"{NO_PROGRESS_TIMEOUT_ENV} must be positive and finite")
         if slot is not None:
             repo_url = (command.get('env') or {}).get('GOALFLIGHT_REMOTE_CI_REPO_URL') or ''
             source_bundle = (command.get('env') or {}).get('GOALFLIGHT_REMOTE_CI_SOURCE_BUNDLE') or ''
@@ -12007,7 +12766,25 @@ def run_holder(root, run, ticket, ticket_lock, holder_lock, request):
                     )
                 except (TypeError, ValueError) as exc:
                     raise SeatSetupFailure('seat sibling link configuration is invalid') from exc
-                if state.get('job_source_ref'):
+                incoming = run / "rsync-checkout"
+                if incoming.is_dir() and not incoming.is_symlink():
+                    source_parent = scratch / "source"
+                    source_parent.mkdir(mode=0o700)
+                    basename = request.get("checkout_basename") or "checkout"
+                    checkout = source_parent / basename
+                    incoming.rename(checkout)
+                    _install_base_overlays(
+                        source_parent, base_overlays, checkout_basename=basename,
+                        run=run, deadline=setup_deadline,
+                    )
+                    _install_seat_sibling_links(source_parent, seat_sibling_links, basename)
+                    recorded = _read_run_lease(run)
+                    recorded["checkout_dir"] = str(checkout)
+                    write_json(run / "lease.json", recorded)
+                    env["GOALFLIGHT_REMOTE_CI_CHECKOUT_DIR"] = str(checkout)
+                    env.pop("GOALFLIGHT_REMOTE_CI_SOURCE_BUNDLE", None)
+                    prepared = True
+                elif state.get('job_source_ref'):
                     job_checkout = _job_source_checkout(root.parent, state)
                     if (job_checkout is None
                             or state.get('checkout_dir') != str(job_checkout)
@@ -12081,11 +12858,11 @@ def run_holder(root, run, ticket, ticket_lock, holder_lock, request):
                     }
                     write_json(run / 'result.json', state['pending_result'])
                     return
-        if resident_submission and env.get('GOALFLIGHT_REMOTE_CI_RESIDENT_CWD') == '1':
+        if resident_submission and (exit_only or env.get('GOALFLIGHT_REMOTE_CI_RESIDENT_CWD') == '1'):
             checkout = Path(
                 state.get('checkout_dir') or state.get('slot') or ''
             ).resolve()
-            relative_cwd = env.get('GOALFLIGHT_REMOTE_CI_CWD_RELATIVE', '')
+            relative_cwd = '' if exit_only else env.get('GOALFLIGHT_REMOTE_CI_CWD_RELATIVE', '')
             if (not isinstance(relative_cwd, str) or Path(relative_cwd).is_absolute()
                     or '..' in Path(relative_cwd).parts):
                 raise ValueError('submitted working directory is not checkout-relative')
@@ -12113,9 +12890,8 @@ def run_holder(root, run, ticket, ticket_lock, holder_lock, request):
             if env.get('GOALFLIGHT_REMOTE_CI_EXPAND_RUNNER_TEMPLATE') == '1':
                 command['argv'] = _expand_resident_argv(command.get('argv'), values)
             for name, value in values.items():
-                env['GOALFLIGHT_REMOTE_CI_' + name.upper()] = str(value)
-            lease_record = record(run)
-            env['GOALFLIGHT_REMOTE_CI_LEASE_RECORD_JSON'] = json.dumps(lease_record)
+                if name != 'lease_token':
+                    env['GOALFLIGHT_REMOTE_CI_' + name.upper()] = str(value)
             env['GOALFLIGHT_REMOTE_CI_RUN_DIR'] = str(run)
             env['GOALFLIGHT_REMOTE_CI_SLOT_DIR'] = str(state.get('slot') or '')
             env['GOALFLIGHT_REMOTE_CI_RESULT_INDEX'] = str(
@@ -12287,8 +13063,32 @@ def run_holder(root, run, ticket, ticket_lock, holder_lock, request):
                     profile_receipt['receipt_probes'] = outputs
                 if profile_receipt:
                     env['GOALFLIGHT_REMOTE_CI_PROFILE_RECEIPT_JSON'] = json.dumps(profile_receipt)
-                if profile_enabled:
-                    argv = command.get('argv')
+                argv = command.get('argv')
+                command_profile_prefix = command.get('command_profile_prefix')
+                if command_profile_prefix is not None:
+                    if (not isinstance(argv, list) or len(argv) < 2
+                            or not isinstance(command_profile_prefix, list)
+                            or len(command_profile_prefix) != 2
+                            or any(not isinstance(value, str) or not value
+                                   for value in command_profile_prefix)
+                            or not _is_python_interpreter(command_profile_prefix[0])
+                            or argv[:2] != command_profile_prefix):
+                        raise ValueError(
+                            'profile command must match its configured interpreter and script prefix'
+                        )
+                    checkout_root = checkout.resolve(strict=True)
+                    script_path = (
+                        checkout_root / command_profile_prefix[1]
+                    ).resolve(strict=True)
+                    if (checkout_root not in script_path.parents
+                            or not script_path.is_file()):
+                        raise ValueError(
+                            'profile command script must resolve to a file inside the checkout'
+                        )
+                    if profile_interpreter:
+                        argv[0] = profile_interpreter
+                    argv[1] = str(script_path)
+                elif profile_enabled and not exit_only:
                     if (not isinstance(argv, list) or len(argv) < 3
                             or not isinstance(argv[0], str)
                             or not _is_python_interpreter(argv[0])
@@ -12329,17 +13129,12 @@ def run_holder(root, run, ticket, ticket_lock, holder_lock, request):
         state['state'] = 'running'
         state['started_at'] = time.time()
         cpu_timeout = float(command['timeout'])
-        # Premise: co-tenancy stretches wall time while process CPU stays stable;
-        # a wedged process still needs a wall escape hatch. Arithmetic for the
-        # observed 10800s budget: max(3*10800, 10800+6h) = 9h. Sanity check:
-        # Rough load-share check: 1.6h * 55/28 ≈ 3.1h wall, already beyond a
-        # 3h wall budget; 1.6h CPU remains inside the 3h CPU budget.
         wall_timeout = _execution_wall_timeout(
             cpu_timeout, command.get('wall_timeout'),
         )
         state['cpu_timeout_seconds'] = cpu_timeout
         state['wall_timeout_seconds'] = wall_timeout
-        state['deadline_epoch'] = state['started_at'] + wall_timeout
+        state['deadline_epoch'] = state['started_at'] + no_progress_timeout
         write_json(run / 'lease.json', state)
         if resource_floor_refuses(root):
             # The host guard refused the start. This is not a dead workload.
@@ -12356,7 +13151,9 @@ def run_holder(root, run, ticket, ticket_lock, holder_lock, request):
             env.pop('VIRTUAL_ENV', None)
             env.pop('GOALFLIGHT_REMOTE_CI_VENV_PATH', None)
         env['GOALFLIGHT_REMOTE_CI_REMOTE_PID'] = state['remote_run']['pid']
-        env['GOALFLIGHT_REMOTE_CI_REMOTE_START_TOKEN'] = state['remote_run']['start_token']
+        env.pop('GOALFLIGHT_REMOTE_CI_LEASE_RECORD_JSON', None)
+        env.pop('GOALFLIGHT_REMOTE_CI_LEASE_TOKEN', None)
+        env.pop('GOALFLIGHT_REMOTE_CI_REMOTE_START_TOKEN', None)
         env['GOALFLIGHT_REMOTE_CI_SLOT_DIR'] = state.get('slot') or ''
         env['GOALFLIGHT_REMOTE_CI_RUN_DIR'] = str(run)
         env['GOALFLIGHT_REMOTE_CI_RESULT_INDEX'] = str(root.parent / 'results' / 'index.jsonl')
@@ -12374,7 +13171,10 @@ def run_holder(root, run, ticket, ticket_lock, holder_lock, request):
             return
         # launchd starts a new job, so it cannot inherit the token fd. The
         # holder keeps that fd. Admission follows the lease, not the flock.
-        launched = _submit_workload(run, state, command['argv'], env, str(requested_cwd))
+        launched = _submit_workload(
+            run, state, command['argv'], env, str(requested_cwd),
+            command_profile_prefix=command.get('command_profile_prefix'),
+        )
         if isinstance(launched, str):
             state['release_reason'] = 'launch-failed'
             state['pending_result'] = {
@@ -12400,15 +13200,21 @@ def run_holder(root, run, ticket, ticket_lock, holder_lock, request):
             # when its command starts, so launch delay is not in the deadline.
             if _await_command_started(run, leader, leader_start):
                 state['started_at'] = (run / 'command-started').stat().st_mtime
-                state['deadline_epoch'] = state['started_at'] + wall_timeout
+                state['deadline_epoch'] = state['started_at'] + no_progress_timeout
             state['command_started'] = (run / 'command-started').is_file()
             if state['command_started']:
                 state['phase'] = 'execution'
                 state['phase_started_at'] = state['started_at']
                 state['phase_deadline_epoch'] = state['deadline_epoch']
             write_json(run / 'lease.json', state)
-            deadline = time.monotonic() + max(0, state['deadline_epoch'] - time.time())
             execution_started = time.monotonic()
+            last_progress_at = execution_started
+            last_progress_sample = float("-inf")
+            progress_cpu = 0.0
+            progress_sizes = dict.fromkeys(("stdout", "stderr", "pytest-results.xml"), 0)
+            next_wall_warning = 1
+            warning_bytes = 0
+            deadline_result = None
             cpu_tracker = {"seconds": None, "failures": 0, "fallback": False}
             cpu_samples = {}
             marker_cache = {}
@@ -12555,14 +13361,37 @@ def run_holder(root, run, ticket, ticket_lock, holder_lock, request):
                 if now - last_scan >= 0.5:
                     sampled_cpu = _sample_workload_cpu(run, state, cpu_samples)
                     _update_cpu_sample_state(sampled_cpu, cpu_tracker)
+                    last_scan = now
+                progress_sampled = now - last_progress_sample >= 0.5
+                if progress_sampled:
+                    last_progress_sample = now
                     cpu_seconds = cpu_tracker["seconds"]
-                    cpu_sample_failures = cpu_tracker["failures"]
                     cpu_accounting_fallback = cpu_tracker["fallback"]
-                    try:
-                        last_progress = (run / 'stdout').stat().st_size
-                    except OSError:
-                        pass
+                    # CPU only counts as progress while the CPU budget applies.
+                    if (not cpu_accounting_fallback and cpu_seconds is not None
+                            and cpu_seconds > progress_cpu):
+                        progress_cpu = cpu_seconds
+                        last_progress_at = now
+                    for filename, previous_size in progress_sizes.items():
+                        try:
+                            size = (run / filename).stat().st_size
+                        except OSError:
+                            continue
+                        if filename == 'stdout':
+                            last_progress = size
+                        if filename == 'stderr':
+                            # Holder warnings do not establish workload progress.
+                            size -= warning_bytes
+                        if size > previous_size:
+                            last_progress_at = now
+                        progress_sizes[filename] = size
+                    cpu_sample_failures = cpu_tracker["failures"]
                     state['heartbeat_at'] = time.time()
+                    if state.get('phase') == 'execution':
+                        state['deadline_epoch'] = (
+                            state['heartbeat_at'] + no_progress_timeout - (now - last_progress_at)
+                        )
+                        state['phase_deadline_epoch'] = state['deadline_epoch']
                     state['cpu_seconds'] = (
                         None if cpu_accounting_fallback or sampled_cpu is None
                         else cpu_seconds
@@ -12573,29 +13402,28 @@ def run_holder(root, run, ticket, ticket_lock, holder_lock, request):
                     state['last_progress'] = last_progress
                     state['wall_seconds'] = now - execution_started
                     write_json(run / 'lease.json', state)
-                    last_scan = now
                 cpu_seconds = cpu_tracker["seconds"]
                 cpu_accounting_fallback = cpu_tracker["fallback"]
                 wall_seconds = now - execution_started
+                if same is not False and not cancelled and deadline_result is None:
+                    while next_wall_warning <= 2 and wall_seconds >= next_wall_warning * wall_timeout:
+                        warning_bytes += _append_run_log(
+                            run, 'stderr', f'WARN slow-run: wall={wall_seconds:.1f}s '
+                            f'passed {next_wall_warning}x wall_timeout_seconds={wall_timeout:g}s',
+                        )
+                        next_wall_warning += 1
+                last_progress_age = now - last_progress_at
                 deadline_kind = _execution_deadline_kind(
-                    cpu_seconds, wall_seconds, cpu_timeout, wall_timeout,
+                    cpu_seconds, last_progress_age if progress_sampled and same is not False else 0,
+                    cpu_timeout, no_progress_timeout,
                     # A failed scan makes this sample unknown immediately;
                     # never use a stale total for an early CPU kill.
                     cpu_accounting_fallback=(
                         cpu_accounting_fallback or sampled_cpu is None
                     ),
                 )
-                if deadline_kind is None and now >= deadline:
-                    deadline_kind = 'wall'
-                if cancelled or deadline_kind is not None:
-                    # Keep clearing after the leader dies. Falling through to
-                    # the natural-exit result would replace this outcome and
-                    # could release nothing while a child is still unknown.
-                    pending = ({
-                        'returncode': EXIT_CANCELLED, 'timed_out': False,
-                        'status': 'cancelled',
-                        'command_started': (run / 'command-started').is_file(),
-                    } if cancelled else {
+                if deadline_kind is not None and deadline_result is None:
+                    deadline_result = {
                         'returncode': EXIT_DEADLINE, 'timed_out': True,
                         'status': 'killed-by-deadline',
                         'deadline_kind': deadline_kind,
@@ -12608,7 +13436,21 @@ def run_holder(root, run, ticket, ticket_lock, holder_lock, request):
                         'cpu_accounting': cpu_tracker['accounting'],
                         'last_progress': last_progress,
                         'command_started': (run / 'command-started').is_file(),
-                    })
+                    }
+                    if deadline_kind == 'no-progress':
+                        deadline_result['error'] = (
+                            f'INCOMPLETE: no-progress window={no_progress_timeout:g}s '
+                            f'last-progress age={last_progress_age:.3f}s'
+                        )
+                    else:
+                        deadline_result['error'] = 'INCOMPLETE: CPU budget exhausted'
+                if cancelled or deadline_result is not None:
+                    # Keep clearing after the leader dies, preserving the first deadline result.
+                    pending = ({
+                        'returncode': EXIT_CANCELLED, 'timed_out': False,
+                        'status': 'cancelled',
+                        'command_started': (run / 'command-started').is_file(),
+                    } if cancelled else deadline_result)
                     if not _publish_terminal_result(
                             root.parent, run, state, pending, on_clear=sample_during_clear):
                         if state.get("memory_limit_latched") is not True:
@@ -12624,7 +13466,7 @@ def run_holder(root, run, ticket, ticket_lock, holder_lock, request):
                     if state.get("memory_limit_latched") is not True:
                         state['release_reason'] = 'cancelled' if cancelled else 'node-timeout'
                     if not cancelled and state.get("memory_limit_latched") is not True:
-                        state['deadline_kind'] = deadline_kind
+                        state['deadline_kind'] = deadline_result['deadline_kind']
                         state['wall_seconds'] = wall_seconds
                         state['cpu_seconds'] = (
                             None if cpu_accounting_fallback or sampled_cpu is None
@@ -12796,6 +13638,7 @@ def _gc_uploads(managed, *, apply=True, boot_session=None):
                 continue
             if apply:
                 if (lease is not None and lease.get("repo") is not None
+                        and lease.get("rsync_upload") is not True
                         and not _release_bundle_basis_pin(managed, lease)):
                     events.append((None, "upload-cleanup-deferred"))
                     continue
@@ -12983,6 +13826,19 @@ def admit_once(managed):
         lock.close()
 
 
+def _rsync_admitter_marker(root):
+    try:
+        marker = read_json(root / "admit-loop-rsync.json")
+        pid = marker["pid"]
+        started = _as_start(marker["start"])
+        if (type(pid) is int and pid > 0 and started is not None
+                and _same_process(pid, started) is True):
+            return marker
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
 def admit_loop(managed, *, interval=ADMIT_LOOP_INTERVAL_SECONDS):
     """Keep queued submitted tickets moving without a controller connection."""
     managed = pin_managed_root(Path(managed))
@@ -13005,7 +13861,11 @@ def admit_loop(managed, *, interval=ADMIT_LOOP_INTERVAL_SECONDS):
         )
     elif cursor_warning is not None:
         print(f"admit-loop audit-cursor-error kind={cursor_warning}", flush=True)
+    marker = root / "admit-loop-rsync.json"
     try:
+        with contextlib.suppress(OSError):
+            write_json(marker, {"pid": os.getpid(), "start": _start_time(os.getpid()),
+                                "rsync_manifest": "delta-v1"})
         while True:
             started = awake_monotonic()
             for pid in tuple(holder_pids):
@@ -13050,6 +13910,8 @@ def admit_loop(managed, *, interval=ADMIT_LOOP_INTERVAL_SECONDS):
             if remaining > 0:
                 time.sleep(remaining)
     finally:
+        with contextlib.suppress(OSError):
+            marker.unlink(missing_ok=True)
         lock.close()
 
 
@@ -13148,7 +14010,8 @@ def _submission_matches(run, lease, request, command_hash, bundle_digest, basis_
     incoming_owner = request.get("owner")
     if not isinstance(incoming_owner, dict):
         return False
-    if (stored.get("candidate_bundle_sha256") != bundle_digest
+    if (stored.get("rsync_source_id") != request.get("rsync_source_id")
+            or stored.get("candidate_bundle_sha256") != bundle_digest
             or stored.get("command_sha256") not in (None, command_hash)
             or stored.get("basis_commit") != (basis_commit.lower() if basis_commit else None)
             or stored.get("repo") != safe_repo(request.get("repo"))
@@ -13208,24 +14071,34 @@ def _submit_ticket(managed, root, request, max_seats, checkout_basename):
     sha = env.get("GOALFLIGHT_REMOTE_CI_SHA")
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", sha):
         raise ValueError("submit command must name GOALFLIGHT_REMOTE_CI_SHA")
+    source_id = request.get("rsync_source_id")
+    if source_id is not None and not _rsync_admitter_marker(root):
+        raise ValueError(
+            "rsync source rejected before publication: resident admitter does not support it"
+        )
     bundle_stream = request.get("_candidate_bundle_stream")
     bundle_size = request.get("candidate_bundle_size")
-    if (request.get("candidate_bundle_stream") is not True
-            or not hasattr(bundle_stream, "read")
-            or isinstance(bundle_size, bool) or not isinstance(bundle_size, int)):
-        raise ValueError("submit requires a streamed candidate bundle")
-    if bundle_size > MAX_SUBMIT_BUNDLE_BYTES:
-        raise ValueError("candidate bundle exceeds the 512 MiB limit")
-    if bundle_size < 1:
-        raise ValueError("candidate bundle is empty")
-    expected_digest = request.get("candidate_bundle_sha256")
-    if not isinstance(expected_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
-        raise ValueError("submit requires a candidate bundle SHA-256 digest")
-    basis_commit = request.get("basis_commit")
-    if basis_commit is not None and (
-            not isinstance(basis_commit, str)
-            or not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", basis_commit)):
-        raise ValueError("basis_commit must be a full Git commit id")
+    expected_digest = None
+    basis_commit = None
+    if source_id is None:
+        if (request.get("candidate_bundle_stream") is not True
+                or not hasattr(bundle_stream, "read")
+                or isinstance(bundle_size, bool) or not isinstance(bundle_size, int)):
+            raise ValueError("submit requires a streamed candidate bundle")
+        if bundle_size > MAX_SUBMIT_BUNDLE_BYTES:
+            raise ValueError("candidate bundle exceeds the 512 MiB limit")
+        if bundle_size < 1:
+            raise ValueError("candidate bundle is empty")
+        expected_digest = request.get("candidate_bundle_sha256")
+        if not isinstance(expected_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+            raise ValueError("submit requires a candidate bundle SHA-256 digest")
+        basis_commit = request.get("basis_commit")
+        if basis_commit is not None and (
+                not isinstance(basis_commit, str)
+                or not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", basis_commit)):
+            raise ValueError("basis_commit must be a full Git commit id")
+    elif bundle_stream is not None or request.get("basis_commit") is not None:
+        raise ValueError("submit requires exactly one source transport")
     controller_poll_seconds = request.get("controller_poll_seconds", 1.0)
     admission_command_window_seconds(controller_poll_seconds)
     poll_seconds = request.get("poll_seconds", 1.0)
@@ -13242,8 +14115,9 @@ def _submit_ticket(managed, root, request, max_seats, checkout_basename):
     existing = _find_submission(managed, request_id, arm)
     if existing is not None:
         existing_run, existing_lease = existing
-        duplicate_digest = _consume_submit_bundle(
-            bundle_stream, bundle_size, expected_digest,
+        duplicate_digest = (
+            _consume_submit_bundle(bundle_stream, bundle_size, expected_digest)
+            if source_id is None else None
         )
         if not _submission_matches(
                 existing_run, existing_lease, request, command_hash,
@@ -13305,7 +14179,8 @@ def _submit_ticket(managed, root, request, max_seats, checkout_basename):
                     checkout_basename, state="uploading", resident_submission=True,
                 )
         if refusal is not None:
-            _consume_submit_bundle(bundle_stream, bundle_size, expected_digest)
+            if source_id is None:
+                _consume_submit_bundle(bundle_stream, bundle_size, expected_digest)
             return refusal
 
         if basis_commit is not None:
@@ -13319,48 +14194,58 @@ def _submit_ticket(managed, root, request, max_seats, checkout_basename):
                 )
             basis_pinned = True
 
-        bundle_path = run / "source.bundle"
-        bundle_digest = hashlib.sha256()
-        remaining = bundle_size
-        with bundle_path.open("xb") as output:
-            os.fchmod(output.fileno(), 0o600)
-            while remaining:
-                chunk = bundle_stream.read(min(64 * 1024, remaining))
-                if not isinstance(chunk, bytes) or not chunk:
-                    raise ValueError("candidate bundle stream ended before its declared size")
-                if len(chunk) > remaining:
+        bundle_digest_hex = None
+        if source_id is None:
+            bundle_path = run / "source.bundle"
+            bundle_digest = hashlib.sha256()
+            remaining = bundle_size
+            with bundle_path.open("xb") as output:
+                os.fchmod(output.fileno(), 0o600)
+                while remaining:
+                    chunk = bundle_stream.read(min(64 * 1024, remaining))
+                    if not isinstance(chunk, bytes) or not chunk:
+                        raise ValueError("candidate bundle stream ended before its declared size")
+                    if len(chunk) > remaining:
+                        raise ValueError("candidate bundle stream exceeded its declared size")
+                    output.write(chunk)
+                    bundle_digest.update(chunk)
+                    remaining -= len(chunk)
+                if bundle_stream.read(1):
                     raise ValueError("candidate bundle stream exceeded its declared size")
-                output.write(chunk)
-                bundle_digest.update(chunk)
-                remaining -= len(chunk)
-            if bundle_stream.read(1):
-                raise ValueError("candidate bundle stream exceeded its declared size")
-            output.flush()
-        if bundle_digest.hexdigest() != expected_digest:
-            raise ValueError("candidate bundle SHA-256 digest mismatch")
-        if not _fsync_file(bundle_path):
-            raise ValueError("candidate bundle could not be made durable")
-        if basis_commit is not None:
-            verify_deadline = time.monotonic() + POOL_LOCK_OPERATION_TIMEOUT_SECONDS
-            with _repo_pool_lock(
-                    managed, repo, run=run, deadline=verify_deadline) as (repo_root, lock_fd):
-                mirror = _ensure_mirror(
-                    repo_root, run=run, deadline=verify_deadline, lock_fd=lock_fd,
-                )
-                verified = _pool_git(
-                    mirror, ["bundle", "verify", str(bundle_path)],
-                    run=run, deadline=verify_deadline, lock_fd=lock_fd,
-                )
-                if verified.returncode != 0:
-                    detail = verified.stderr.strip() or "Git rejected the bundle prerequisites"
-                    raise ValueError(f"candidate bundle verification failed: {detail}")
-        stored_request.update({
-            "protocol_version": PROTOCOL_VERSION,
-            "basis_commit": basis_commit.lower() if basis_commit else None,
-            "candidate_bundle": bundle_path.name,
-            "candidate_bundle_sha256": bundle_digest.hexdigest(),
-            "command_sha256": command_hash,
-        })
+                output.flush()
+            if bundle_digest.hexdigest() != expected_digest:
+                raise ValueError("candidate bundle SHA-256 digest mismatch")
+            if not _fsync_file(bundle_path):
+                raise ValueError("candidate bundle could not be made durable")
+            if basis_commit is not None:
+                verify_deadline = time.monotonic() + POOL_LOCK_OPERATION_TIMEOUT_SECONDS
+                with _repo_pool_lock(
+                        managed, repo, run=run, deadline=verify_deadline) as (repo_root, lock_fd):
+                    mirror = _ensure_mirror(
+                        repo_root, run=run, deadline=verify_deadline, lock_fd=lock_fd,
+                    )
+                    verified = _pool_git(
+                        mirror, ["bundle", "verify", str(bundle_path)],
+                        run=run, deadline=verify_deadline, lock_fd=lock_fd,
+                    )
+                    if verified.returncode != 0:
+                        detail = verified.stderr.strip() or "Git rejected the bundle prerequisites"
+                        raise ValueError(f"candidate bundle verification failed: {detail}")
+            bundle_digest_hex = bundle_digest.hexdigest()
+            stored_request.update(candidate_bundle=bundle_path.name,
+                                  candidate_bundle_sha256=bundle_digest_hex)
+        else:
+            try:
+                stored_request["lease_id"] = lease_id
+                _take_rsync_source(managed, source_id, run, stored_request, sha)
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"rsync source rejected before publication: {exc}") from exc
+            stored_request["rsync_source_id"] = source_id
+        stored_request.update(
+            protocol_version=PROTOCOL_VERSION,
+            basis_commit=basis_commit.lower() if basis_commit else None,
+            command_sha256=command_hash,
+        )
         command = dict(command)
         command["env"] = dict(env)
 
@@ -13380,7 +14265,7 @@ def _submit_ticket(managed, root, request, max_seats, checkout_basename):
                 duplicate_run, duplicate_lease = duplicate
                 if not _submission_matches(
                         duplicate_run, duplicate_lease, request, command_hash,
-                        bundle_digest.hexdigest(), basis_commit):
+                        bundle_digest_hex, basis_commit):
                     raise ValueError(
                         "request_id/arm already names a different submitted ticket"
                     )
@@ -13393,6 +14278,8 @@ def _submit_ticket(managed, root, request, max_seats, checkout_basename):
                 destination = runs / lease_id
                 stored_request["ticket"] = sequence
                 write_json(run / "request.json", stored_request)
+                # A holder from before rsync support fails closed on the
+                # absent bundle if the admitter is downgraded mid-flight.
                 command["env"]["GOALFLIGHT_REMOTE_CI_SOURCE_BUNDLE"] = str(destination / "source.bundle")
                 write_json(run / "command.json", command)
                 lease = _read_run_lease(run)
@@ -13582,6 +14469,37 @@ def _dispatch(request):
     if operation == "cordon-status":
         with _with_queue_lock(root):
             return _cordon_status(managed)
+    if operation in {"rsync-open", "rsync-prerequisites", "rsync-mint", "rsync-seal", "rsync-discard"}:
+        return _rsync_source(managed, request)
+    if operation == "rsync-basis":
+        marker = _rsync_admitter_marker(root)
+        ready = sys.platform == "darwin" and shutil.which("rsync") is not None and marker is not None
+        # The hash-pinned RPC helper handles env-check and prerequisite imports.
+        # The separately deployed admitter gates the new manifest format.
+        capability = {"rsync_source": ready, "rsync_env_check": ready,
+                      "rsync_prerequisites": ready, "commit": None}
+        candidates = request.get("basis_candidates")
+        if ready and candidates is not None:
+            if not isinstance(candidates, list) or not 1 <= len(candidates) <= 64:
+                raise ValueError("invalid rsync basis candidates")
+            candidates = [_rsync_basis_id(sha) for sha in candidates]
+            repo = safe_repo(request.get("repo"))
+            deadline = time.monotonic() + POOL_LOCK_OPERATION_TIMEOUT_SECONDS
+            with _repo_pool_lock(managed, repo, deadline=deadline) as (repo_root, lock_fd):
+                mirror = repo_root / "mirror.git"
+                if mirror.is_dir() and not mirror.is_symlink():
+                    for sha in candidates:
+                        if _mirror_has_commit(mirror, sha, deadline=deadline, lock_fd=lock_fd):
+                            capability.update(commit=sha, basis_negotiated=True)
+                            break
+                    else:
+                        if _confirmed_bundle_basis_locked(mirror, deadline, lock_fd):
+                            capability["more_candidates"] = True
+        elif ready:
+            capability["commit"] = confirmed_bundle_basis(managed, request.get("repo"))
+        if ready and marker.get("rsync_manifest") == "delta-v1":
+            capability["rsync_manifest"] = "delta-v1"
+        return capability
     if operation == 'bundle-basis':
         if request.get('lease_id') is None:
             return {'commit': confirmed_bundle_basis(managed, request.get('repo'))}
@@ -13956,16 +14874,38 @@ def _dispatch(request):
         with (run / 'command.lock').open('a+') as guard:
             fcntl.flock(guard, fcntl.LOCK_EX)
             state = record(run)
+            source_id = request.get("rsync_source_id")
+            command_path = run / "command.json"
+            rejection = None
             if state['state'] != 'admitted' or not locked(run / 'holder.lock'):
-                raise ValueError('run does not hold admission')
-            if (run / 'release.json').exists() or (run / 'cancel.json').exists():
-                raise ValueError('run release is pending')
-            if (run / 'command.json').exists():
+                rejection = 'run does not hold admission'
+            elif (run / 'release.json').exists() or (run / 'cancel.json').exists():
+                rejection = 'run release is pending'
+            if rejection:
+                if source_id is not None and not command_path.exists():
+                    return {"status": "start-unavailable", "reason": rejection}
+                raise ValueError(rejection)
+            if source_id is not None:
+                command["env"]["GOALFLIGHT_REMOTE_CI_SOURCE_BUNDLE"] = str(run / "source.bundle")
+            if command_path.exists():
                 existing = read_json(run / 'command.json')
                 if existing != request['command']:
                     raise ValueError('run already started with different command content')
                 return state
-            write_json(run / 'command.json', request['command'])
+            if source_id is None:
+                write_json(command_path, request['command'])
+            else:
+                try:
+                    _take_rsync_source(
+                        managed, source_id, run, state,
+                        request["command"]["env"]["GOALFLIGHT_REMOTE_CI_SHA"],
+                    )
+                except (OSError, ValueError, KeyError) as exc:
+                    # No successful publication and command.lock excludes
+                    # competing starts. Remove any partially adopted source.
+                    _remove_setup_tree(run / "rsync-checkout")
+                    return {"status": "source-rejected", "reason": str(exc)}
+                write_json(command_path, command)
         return state
     if operation == 'cancel':
         queued_cancel = False

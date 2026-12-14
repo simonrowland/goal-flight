@@ -195,7 +195,7 @@ def test_partial_supersession_requires_carrier_tail_empty_for_salvage_bypass(
           "dispatch_id": "example-dispatch-1",
           "epoch": "status-00000000000000000000000000000004",
           "liveness_state": "worker_dead",
-          "project_root": "/tmp/example-project",
+          "project_root": "/Users/me/Repos/sample-tool-v2",
           "reason": "partial_task_supersession",
           "reconciliation": {
             "checked_output": true,

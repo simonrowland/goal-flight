@@ -554,7 +554,7 @@ def test_unscoped_drain_retains_unreadable_queue_json(
 ) -> None:
     queue = Path(os.environ["GOALFLIGHT_STATE_DIR"]) / "dispatch-queue"
     queue.mkdir(parents=True, exist_ok=True)
-    broken = queue / "battery.json"
+    broken = queue / "sample-tool.json"
     broken.write_text("{truncated", encoding="utf-8")
     monkeypatch.setattr(D, "_run_drain_prelaunch_hook", lambda _agents: None)
     monkeypatch.setattr(D, "_release_stale_capacity_for_drain", lambda: None)
@@ -573,7 +573,7 @@ def test_unscoped_drain_retains_unreadable_queue_json(
     assert not list(queue.glob("*.claimed-*"))
     assert payload["failed"] == 0
     assert any(
-        item.get("dispatch_id") == "battery"
+        item.get("dispatch_id") == "sample-tool"
         and item.get("reason") == "unreadable_queue_entry"
         for item in payload.get("details") or []
     ), payload.get("details")

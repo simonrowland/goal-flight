@@ -460,7 +460,7 @@ def test_remote_auth_probe_uses_node_venv_python() -> None:
         _fixture_fleet(fleet_dir, node_id="remote-node")
         fleet_doc = fleet.read_json(fleet_dir / "fleet.json")
         node = fleet_doc["nodes"]["remote-node"]
-        node["ssh"] = {"alias": "studio.example", "hostname": "10.0.0.10"}
+        node["ssh"] = {"alias": "studio-test", "hostname": "10.0.0.10"}
         node["state_dir"] = "/Users/dev/.goal-flight"
         fleet._atomic_write_json(fleet_dir / "fleet.json", fleet_doc)
 
@@ -501,7 +501,7 @@ def test_remote_auth_probe_passes_provider_for_short_account_key() -> None:
         _fixture_fleet(fleet_dir, node_id="remote-node")
         fleet_doc = fleet.read_json(fleet_dir / "fleet.json")
         fleet_doc["nodes"]["remote-node"]["ssh"] = {
-            "alias": "studio.example",
+            "alias": "studio-test",
             "hostname": "10.0.0.10",
         }
         fleet._atomic_write_json(fleet_dir / "fleet.json", fleet_doc)
@@ -533,7 +533,7 @@ def test_remote_auth_probe_refuses_version_mismatch_clearly() -> None:
         _fixture_fleet(fleet_dir, node_id="remote-node")
         fleet_doc = fleet.read_json(fleet_dir / "fleet.json")
         fleet_doc["nodes"]["remote-node"]["ssh"] = {
-            "alias": "studio.example",
+            "alias": "studio-test",
             "hostname": "10.0.0.10",
         }
         fleet._atomic_write_json(fleet_dir / "fleet.json", fleet_doc)
@@ -566,7 +566,7 @@ def test_remote_auth_probe_refuses_version_preflight_timeout() -> None:
         _fixture_fleet(fleet_dir, node_id="remote-node")
         fleet_doc = fleet.read_json(fleet_dir / "fleet.json")
         fleet_doc["nodes"]["remote-node"]["ssh"] = {
-            "alias": "studio.example",
+            "alias": "studio-test",
             "hostname": "10.0.0.10",
         }
         fleet._atomic_write_json(fleet_dir / "fleet.json", fleet_doc)
@@ -605,7 +605,7 @@ def test_remote_tooling_probe_reprobes_instead_of_cached_red() -> None:
         _fixture_fleet(fleet_dir, node_id="remote-node")
         fleet_doc = fleet.read_json(fleet_dir / "fleet.json")
         node = fleet_doc["nodes"]["remote-node"]
-        node["ssh"] = {"alias": "studio.example", "hostname": "10.0.0.10"}
+        node["ssh"] = {"alias": "studio-test", "hostname": "10.0.0.10"}
         node["state_dir"] = "/Users/dev/.goal-flight"
         fleet._atomic_write_json(fleet_dir / "fleet.json", fleet_doc)
 
@@ -656,7 +656,7 @@ def test_remote_auth_denied_json_can_cache_red() -> None:
         _fixture_fleet(fleet_dir, node_id="remote-node")
         fleet_doc = fleet.read_json(fleet_dir / "fleet.json")
         node = fleet_doc["nodes"]["remote-node"]
-        node["ssh"] = {"alias": "studio.example", "hostname": "10.0.0.10"}
+        node["ssh"] = {"alias": "studio-test", "hostname": "10.0.0.10"}
         fleet._atomic_write_json(fleet_dir / "fleet.json", fleet_doc)
 
         result = billing.link_account_to_node(
@@ -698,7 +698,7 @@ def test_cursor_auth_probe_uses_status_not_version() -> None:
     green = billing.run_local_auth_probe(
         "cursor/shared",
         {"accounts": [{"account_key": "cursor/shared", "provider": "cursor"}]},
-        runner=lambda _a: (0, "✓ Logged in as simon@example.com\n", ""),
+        runner=lambda _a: (0, "✓ Logged in as user@example.com\n", ""),
     )
     assert_true("cursor green when logged in", green["status"] == "green")
     login_ok = billing.run_local_auth_probe(

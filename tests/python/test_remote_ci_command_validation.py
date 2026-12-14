@@ -11,7 +11,9 @@ import pytest
 
 import goalflight_remote_ci as ci
 import test_remote_ci as remote_ci_tests
-from test_remote_ci_transport import _run_wrapper, _wrapper_config
+from test_remote_ci_transport import (
+    _profile_raw_config, _run_wrapper, _wrapper_config,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -121,3 +123,48 @@ def test_spool_permission_error_keeps_unavailable_exit(tmp_path, monkeypatch, ca
     receipt = json.loads(output.out.splitlines()[-1])
     assert receipt["fallback_reason"].startswith("spool-unavailable:")
     assert "spool permission denied" in receipt["fallback_reason"]
+
+
+def _nonpytest_profile_request(tmp_path: Path, command: list[str]):
+    root = tmp_path / "repo"
+    script = root / "source-ops" / "tools" / "validate_sources.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("raise SystemExit(0)\n", encoding="utf-8")
+    raw = _profile_raw_config(tmp_path)
+    raw["environment"] = {"requirements": ["pytest==9.1.1"]}
+    raw["runner"]["command_profiles"] = {
+        "validate_sources": ["python3", "source-ops/tools/validate_sources.py"],
+    }
+    config_path = root / ".goal-flight" / "remote-ci.json"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text(json.dumps(raw), encoding="utf-8")
+    config = remote_ci_tests._load_fake_node_config(config_path)
+    return config, {
+        "schema": ci.REQUEST_SCHEMA,
+        "request_id": "validate-sources-request",
+        "project_id": config.repo,
+        "kind": "gate",
+        "repo_root": str(root),
+        "command_id": "validate_sources",
+        "command": command,
+    }
+
+
+def test_named_nonpytest_profile_accepts_appended_arguments(tmp_path):
+    prefix = ["python3", "source-ops/tools/validate_sources.py"]
+    config, request = _nonpytest_profile_request(
+        tmp_path, [*prefix, "--json", "--verify-content"],
+    )
+
+    validated = ci.validate_request(request, config)
+
+    assert validated["command"] == [*prefix, "--json", "--verify-content"]
+
+
+def test_named_nonpytest_profile_rejects_a_mismatched_prefix(tmp_path):
+    config, request = _nonpytest_profile_request(
+        tmp_path, ["python3", "source-ops/tools/other.py", "--json"],
+    )
+
+    with pytest.raises(ci.RemoteCIError, match="configured argv prefix"):
+        ci.validate_request(request, config)

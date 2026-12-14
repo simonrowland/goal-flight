@@ -1869,6 +1869,68 @@ def test_new_same_text_question_does_not_recover_a_late_reply(
     assert late["reply_to"] == first["wait_id"]
 
 
+def test_late_reply_before_watcher_end_is_not_recovered_by_next_wait(
+    tmp_path: Path,
+) -> None:
+    dispatch_id = "late-reply-before-watcher-end"
+    mailbox = tmp_path / f"{dispatch_id}.steer.jsonl"
+    outbox = tmp_path / f"{dispatch_id}.questions"
+    outbox.mkdir()
+    deadline_mono = max(0.001, steer.active_monotonic() - 1.0)
+    arm = steer.append_worker_wait_started(
+        mailbox,
+        dispatch_id=dispatch_id,
+        timeout_secs=30,
+        question_kind="USER-NEED",
+        question_text="same question",
+        wait_id="timed-out-wait",
+        attempt_id="attempt-a",
+        deadline_mono=deadline_mono,
+    )
+    request = steer.write_worker_question_request(
+        outbox,
+        dispatch_id=dispatch_id,
+        attempt_id="attempt-a",
+        wait_id=arm["question_id"],
+        question_kind="USER-NEED",
+        question="same question",
+        timeout_s=30,
+    )
+    steer.write_worker_question_settlement(
+        outbox,
+        dispatch_id=dispatch_id,
+        attempt_id="attempt-a",
+        wait_id=arm["question_id"],
+        state="timeout",
+        deadline_at=request["deadline_at"],
+    )
+    late = steer.append_worker_wait_reply(
+        mailbox,
+        dispatch_id=dispatch_id,
+        wait_id=arm["question_id"],
+        text="old answer",
+    )
+    assert late["reply_to"] == arm["question_id"]
+    assert late["awake_mono_ns"] > arm["context"]["deadline_awake_mono_ns"]
+    assert late["context"]["late"] is False, late
+
+    next_wait = _wait_with_watcher(
+        mailbox,
+        dispatch_id=dispatch_id,
+        attempt_id="attempt-a",
+        acked_seqs=set(),
+        question_kind="USER-NEED",
+        question_text="same question",
+        outbox_dir=outbox,
+        timeout_secs=0.02,
+        poll_secs=0.01,
+    )
+
+    assert next_wait["state"] == "deadline", next_wait
+    assert next_wait["wait_id"] != arm["question_id"], next_wait
+    assert next_wait["entries"] == [], next_wait
+
+
 def test_next_wait_recovers_reply_written_during_final_sleep(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4150,13 +4212,13 @@ def test_next_wait_recovers_reply_from_writer_admitted_before_deadline(
 
     real_append_fsync = messages._append_fsync
 
-    def stalled_append_fsync(path, data):
+    def stalled_append_fsync(path, data, **kwargs):
         if b"worker_wait_reply" in data and not stall_state["used"]:
             stall_state["used"] = True
             stall_started_at[0] = time.monotonic()
             stall_started.set()
             time.sleep(stall_secs)
-        real_append_fsync(path, data)
+        real_append_fsync(path, data, **kwargs)
 
     monkeypatch.setattr(messages, "_append_fsync", stalled_append_fsync)
 

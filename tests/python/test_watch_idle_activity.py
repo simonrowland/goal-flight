@@ -17,6 +17,7 @@ import contextlib
 import json
 import os
 import signal
+import shlex
 import shutil
 import stat
 import subprocess
@@ -24,6 +25,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -516,9 +518,10 @@ def _memory_watcher_env(
     rows: str,
     ps_fail: bool = False,
     sample_interval_s: str = "0.1",
+    ceiling_mb: int = 16,
 ) -> dict[str, str]:
     env = _watcher_env(tmp_path)
-    env["GOALFLIGHT_WORKER_RSS_CEILING_MB"] = "16"
+    env["GOALFLIGHT_WORKER_RSS_CEILING_MB"] = str(ceiling_mb)
     env["GOALFLIGHT_TEST_WORKER_RSS_SAMPLE_INTERVAL_S"] = sample_interval_s
     env["GOALFLIGHT_TEST_RSS_ROWS"] = rows
     if ps_fail:
@@ -609,12 +612,16 @@ def _run_in_process_memory_watch(
     *,
     rss_rows: list[dict[str, object]],
     rss_sequence: list[list[dict[str, object]]] | None = None,
+    rss_error_sequence: list[str | None] | None = None,
+    sample_error: str | None = None,
     terminate_result: dict[str, object] | None = None,
+    terminate_result_sequence: list[dict[str, object]] | None = None,
+    termination_pids: list[int] | None = None,
     interval_s: str = "0.2",
     prior_status: dict[str, object] | None = None,
 ) -> tuple[int, dict, int]:
     worker = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(0.8)"],
+        [sys.executable, "-c", "import time; time.sleep(2.0)"],
         start_new_session=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -633,15 +640,31 @@ def _run_in_process_memory_watch(
         monkeypatch.setenv(key, value)
     calls = 0
     rss_samples = [list(sample) for sample in (rss_sequence or [rss_rows])]
+    rss_errors = list(rss_error_sequence or [None])
 
-    def sample(_pgid):
+    def sample(_worker_pid, **_kwargs):
         nonlocal calls
         sample_index = min(calls, len(rss_samples) - 1)
         calls += 1
-        return list(rss_samples[sample_index]), None
+        if sample_error is not None:
+            return None, sample_error
+        error_index = min(sample_index, len(rss_errors) - 1)
+        return list(rss_samples[sample_index]), rss_errors[error_index]
 
     monkeypatch.setattr(goalflight_watch, "sample_process_group_rss", sample)
-    if terminate_result is not None:
+    if terminate_result_sequence is not None:
+        termination_calls = 0
+
+        def terminate(pid: int, *_args, **_kwargs) -> dict[str, object]:
+            nonlocal termination_calls
+            if termination_pids is not None:
+                termination_pids.append(pid)
+            index = min(termination_calls, len(terminate_result_sequence) - 1)
+            termination_calls += 1
+            return dict(terminate_result_sequence[index])
+
+        monkeypatch.setattr(goalflight_watch, "terminate_rss_offender", terminate)
+    elif terminate_result is not None:
         monkeypatch.setattr(
             goalflight_watch,
             "terminate_rss_offender",
@@ -693,6 +716,24 @@ def test_failed_rss_kill_does_not_latch_and_sampling_continues(tmp_path: Path, m
     ), payload
 
 
+def test_failed_footprint_sample_warns_and_does_not_kill(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    rc, payload, calls = _run_in_process_memory_watch(
+        tmp_path,
+        monkeypatch,
+        rss_rows=[],
+        sample_error="pid 99991: OSError: proc_pid_rusage failed",
+    )
+    assert rc != 0
+    assert calls >= 2, calls
+    assert "worker_rss_event" not in payload, payload
+    assert payload["worker_rss_probe_error"] == (
+        "pid 99991: OSError: proc_pid_rusage failed"
+    ), payload
+    assert "WATCHER-RSS-PROBE" in capsys.readouterr().out
+
+
 def test_persisted_failed_rss_kill_remains_retryable(tmp_path: Path, monkeypatch) -> None:
     rc, payload, calls = _run_in_process_memory_watch(
         tmp_path,
@@ -728,6 +769,114 @@ def test_persisted_failed_rss_kill_remains_retryable(tmp_path: Path, monkeypatch
     ), payload
 
 
+def test_successful_rss_events_continue_after_restart_and_count_offenders(
+    tmp_path: Path, monkeypatch
+) -> None:
+    first = {
+        "pid": 99980,
+        "rss_kb": 65536,
+        "command": "first-runaway",
+        "identity": {"pid": 99980, "start_token": "first"},
+    }
+    second = {
+        "pid": 99981,
+        "rss_kb": 65536,
+        "command": "second-runaway",
+        "identity": {"pid": 99981, "start_token": "second"},
+    }
+    third = {
+        "pid": 99982,
+        "rss_kb": 65536,
+        "command": "third-runaway",
+        "identity": {"pid": 99982, "start_token": "third"},
+    }
+    rc, payload, calls = _run_in_process_memory_watch(
+        tmp_path,
+        monkeypatch,
+        rss_rows=[second],
+        rss_sequence=[[second], [second], [third], [third], []],
+        terminate_result={
+            "scope": "descendant",
+            "verdict": "descendant_terminated",
+            "signals": ["SIGTERM"],
+        },
+        interval_s="0.05",
+        prior_status={
+            "state": "running",
+            "worker_rss_event_count": 1,
+            "worker_rss_event": {
+                "event": "worker_rss_ceiling",
+                "pid": first["pid"],
+                "verdict": "descendant_terminated",
+            },
+            "worker_rss_last_offender": {
+                "pid": first["pid"],
+                "command": first["command"],
+            },
+        },
+    )
+
+    assert rc != 0
+    assert calls >= 5, calls
+    assert payload["worker_rss_event_count"] == 3, payload
+    assert payload["worker_rss_event"]["pid"] == third["pid"], payload
+    assert payload["worker_rss_last_offender"]["pid"] == third["pid"], payload
+
+
+def test_failed_largest_rss_offender_cools_down_and_next_is_terminated(
+    tmp_path: Path, monkeypatch
+) -> None:
+    largest = {
+        "pid": 99983,
+        "rss_kb": 98304,
+        "command": "stuck-largest-runaway",
+        "identity": {"pid": 99983, "start_token": "largest"},
+    }
+    second = {
+        "pid": 99984,
+        "rss_kb": 65536,
+        "command": "second-runaway",
+        "identity": {"pid": 99984, "start_token": "second"},
+    }
+    failure = {
+        "scope": "descendant",
+        "verdict": "descendant_termination_failed",
+        "signals": ["SIGTERM", "SIGKILL"],
+    }
+    terminated = {
+        "scope": "descendant",
+        "verdict": "descendant_terminated",
+        "signals": ["SIGTERM"],
+    }
+    termination_pids: list[int] = []
+    rc, payload, calls = _run_in_process_memory_watch(
+        tmp_path,
+        monkeypatch,
+        rss_rows=[],
+        rss_sequence=[
+            [largest, second],
+            [largest, second],
+            [largest, second],
+            [largest, second],
+            [largest],
+            [largest],
+            [largest],
+            [largest],
+            [],
+        ],
+        terminate_result_sequence=[failure, failure, terminated],
+        termination_pids=termination_pids,
+        interval_s="0.1",
+    )
+
+    assert rc != 0
+    assert calls >= 9, calls
+    assert termination_pids == [largest["pid"], largest["pid"], second["pid"]]
+    assert payload["worker_rss_event_count"] == 3, payload
+    assert payload["worker_rss_event"]["pid"] == second["pid"], payload
+    assert payload["worker_rss_last_offender"]["pid"] == second["pid"], payload
+
+
 def test_single_sample_rss_spike_does_not_kill(tmp_path: Path, monkeypatch) -> None:
     offender = {
         "pid": 99994,
@@ -747,6 +896,27 @@ def test_single_sample_rss_spike_does_not_kill(tmp_path: Path, monkeypatch) -> N
         },
     )
 
+    assert rc != 0
+    assert calls >= 2, calls
+    assert "worker_rss_event" not in payload, payload
+    assert "worker_rss_unresolved_event" not in payload, payload
+
+
+def test_sustained_under_cap_descendant_is_untouched(
+    tmp_path: Path, monkeypatch
+) -> None:
+    child = {
+        "pid": 99990,
+        "rss_kb": 8 * 1024,
+        "command": "small-child",
+        "identity": {"pid": 99990, "start_token": "small"},
+    }
+    rc, payload, calls = _run_in_process_memory_watch(
+        tmp_path,
+        monkeypatch,
+        rss_rows=[child],
+        rss_sequence=[[child], [child], [child]],
+    )
     assert rc != 0
     assert calls >= 2, calls
     assert "worker_rss_event" not in payload, payload
@@ -821,6 +991,40 @@ def test_alternating_rss_offenders_each_reach_hysteresis(
     assert event and event["pid"] == second["pid"], event
 
 
+def test_exiting_helper_does_not_reset_another_offender_streak(
+    tmp_path: Path, monkeypatch
+) -> None:
+    helper = {
+        "pid": 99997,
+        "rss_kb": 64 * 1024,
+        "command": "exiting-helper",
+        "identity": {"pid": 99997, "start_token": "helper"},
+    }
+    offender = {
+        "pid": 99996,
+        "rss_kb": 65 * 1024,
+        "command": "sustained-offender",
+        "identity": {"pid": 99996, "start_token": "offender"},
+    }
+    rc, payload, calls = _run_in_process_memory_watch(
+        tmp_path,
+        monkeypatch,
+        rss_rows=[helper, offender],
+        rss_sequence=[[helper, offender], [offender]],
+        rss_error_sequence=[None, "pid 99997: ProcessLookupError: helper exited"],
+        terminate_result={
+            "scope": "descendant",
+            "verdict": "descendant_terminated",
+            "signals": ["SIGTERM"],
+        },
+    )
+    assert rc != 0
+    assert calls >= 2, calls
+    event = payload.get("worker_rss_event")
+    assert isinstance(event, dict), payload
+    assert event["pid"] == offender["pid"], event
+
+
 def test_rss_sampling_is_interval_bound_not_poll_bound(tmp_path: Path, monkeypatch) -> None:
     rc, _payload, calls = _run_in_process_memory_watch(
         tmp_path,
@@ -836,7 +1040,7 @@ def test_rss_sampling_is_interval_bound_not_poll_bound(tmp_path: Path, monkeypat
     )
 
     assert rc != 0
-    assert 2 <= calls <= 6, calls
+    assert 2 <= calls <= 12, calls
 
 
 def _auto_reap_worker(worker: subprocess.Popen) -> None:
@@ -848,7 +1052,7 @@ def _auto_reap_worker(worker: subprocess.Popen) -> None:
     threading.Thread(target=reap, daemon=True).start()
 
 
-def test_sample_process_group_rss_uses_one_bounded_group_ps_call() -> None:
+def test_sample_process_group_rss_uses_one_bounded_worker_tree_ps_call(monkeypatch) -> None:
     calls: list[list[str]] = []
 
     class Result:
@@ -859,17 +1063,56 @@ def test_sample_process_group_rss_uses_one_bounded_group_ps_call() -> None:
         calls.append(argv)
         return Result()
 
-    rows, error = goalflight_watch.sample_process_group_rss(101, ps_runner=runner)
+    monkeypatch.setattr(goalflight_watch.sys, "platform", "linux")
+    monkeypatch.setattr(
+        goalflight_watch,
+        "_worker_process_tree",
+        lambda _pid, **_kwargs: (101, 102),
+    )
+    identities = {
+        101: {"pid": 101, "start_token": "worker"},
+        102: {"pid": 102, "start_token": "child"},
+    }
+    monkeypatch.setattr(
+        goalflight_watch.goalflight_compat,
+        "process_start_identity",
+        lambda pid: identities.get(pid),
+    )
+    rows, error = goalflight_watch.sample_process_group_rss(
+        101, worker_pgid=101, ps_runner=runner
+    )
     assert error is None
     assert rows == [
-        {"pid": 101, "rss_kb": 4096, "command": "/usr/bin/worker --task"},
-        {"pid": 102, "rss_kb": 65536, "command": "memory-child --alloc"},
+        {
+            "pid": 101,
+            "rss_kb": 4096,
+            "command": "/usr/bin/worker --task",
+            "identity": identities[101],
+        },
+        {
+            "pid": 102,
+            "rss_kb": 65536,
+            "command": "memory-child --alloc",
+            "identity": identities[102],
+        },
     ]
-    assert calls == [["ps", "-o", "pid=,rss=,command=", "-g", "101"]]
+    assert calls == [["ps", "-o", "pid=,rss=,command=", "-p", "101,102"]]
 
 
-def test_sample_process_group_rss_timeout_is_probe_failure() -> None:
+def test_sample_process_group_rss_timeout_is_probe_failure(monkeypatch) -> None:
     timeouts: list[float | None] = []
+
+    monkeypatch.setattr(goalflight_watch.sys, "platform", "linux")
+    monkeypatch.setattr(
+        goalflight_watch,
+        "_worker_process_tree",
+        lambda _pid, **_kwargs: (101,),
+    )
+    monkeypatch.setattr(
+        goalflight_watch.goalflight_compat,
+        "process_start_identity",
+        lambda pid: {"pid": pid, "start_token": "worker"},
+    )
 
     def runner(argv, **_kwargs):
         timeout = _kwargs.get("timeout")
@@ -878,14 +1121,322 @@ def test_sample_process_group_rss_timeout_is_probe_failure() -> None:
         assert timeout == goalflight_watch.WORKER_RSS_SAMPLE_TIMEOUT_SECS
         raise subprocess.TimeoutExpired(argv, timeout)
 
-    rows, error = goalflight_watch.sample_process_group_rss(101, ps_runner=runner)
+    rows, error = goalflight_watch.sample_process_group_rss(
+        101, worker_pgid=101, ps_runner=runner
+    )
 
     assert rows is None
     assert error and error.startswith("TimeoutExpired:"), error
     assert timeouts == [goalflight_watch.WORKER_RSS_SAMPLE_TIMEOUT_SECS]
 
 
-def _patch_rss_identity_probe(monkeypatch, identities: dict[int, dict], pgids: dict[int, int]):
+def test_linux_worker_tree_ignores_unreadable_foreign_proc_row(monkeypatch) -> None:
+    monkeypatch.setattr(goalflight_watch.sys, "platform", "linux")
+
+    class Entry:
+        def __init__(self, name: str):
+            self.name = name
+            self.path = f"/proc/{name}"
+
+    class Entries(list):
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        goalflight_watch.os,
+        "scandir",
+        lambda _path: Entries([Entry("101"), Entry("102"), Entry("903")]),
+    )
+    original_read_text = Path.read_text
+
+    def read_text(path: Path, *args, **kwargs) -> str:
+        if str(path) == "/proc/903/stat":
+            raise PermissionError("hidepid")
+        if str(path) == "/proc/101/stat":
+            return "101 (worker) S 1 0 0"
+        if str(path) == "/proc/102/stat":
+            return "102 (child) S 101 0 0"
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+    def ps_runner(argv, **_kwargs):
+        assert argv == ["ps", "-axo", "pid=,ppid="]
+        return SimpleNamespace(
+            returncode=0,
+            stdout="101 1\n102 101\n903 1\n",
+        )
+
+    monkeypatch.setattr(goalflight_watch.subprocess, "run", ps_runner)
+    assert goalflight_watch._worker_process_tree(101, require_complete=True) == (
+        101,
+        102,
+    )
+
+
+def test_linux_worker_tree_includes_reparented_worker_group_member(monkeypatch) -> None:
+    monkeypatch.setattr(goalflight_watch.sys, "platform", "linux")
+
+    class Entry:
+        def __init__(self, name: str):
+            self.name = name
+            self.path = f"/proc/{name}"
+
+    class Entries(list):
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        goalflight_watch.os,
+        "scandir",
+        lambda _path: Entries([Entry("101"), Entry("102"), Entry("303")]),
+    )
+    rows = {
+        "/proc/101/stat": "101 (worker) S 1 101 101",
+        "/proc/102/stat": "102 (child) S 101 101 101",
+        "/proc/303/stat": "303 (orphan) S 1 101 101",
+    }
+    monkeypatch.setattr(
+        Path,
+        "read_text",
+        lambda path, *_args, **_kwargs: rows[str(path)],
+    )
+
+    assert goalflight_watch._worker_process_tree(
+        101, worker_pgid=101, require_complete=True
+    ) == (101, 102, 303)
+
+
+def test_sample_process_group_rss_uses_darwin_physical_footprint(monkeypatch) -> None:
+    monkeypatch.setattr(goalflight_watch.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        goalflight_watch,
+        "_worker_process_tree",
+        lambda _pid, **_kwargs: (101, 202),
+    )
+    identities = {
+        101: {"pid": 101, "start_token": "worker"},
+        202: {"pid": 202, "start_token": "child"},
+    }
+    monkeypatch.setattr(
+        goalflight_watch.goalflight_compat,
+        "process_start_identity",
+        lambda pid: identities.get(pid),
+    )
+    monkeypatch.setattr(
+        goalflight_watch,
+        "process_phys_footprint_bytes",
+        lambda pid: 2 * 1024**3 if pid == 101 else 20 * 1024**3,
+    )
+
+    class Result:
+        returncode = 0
+        stdout = "101 512 /usr/bin/worker\n202 1024 python3 -\n"
+
+    rows, error = goalflight_watch.sample_process_group_rss(
+        101, worker_pgid=101, ps_runner=lambda *_args, **_kwargs: Result()
+    )
+    assert error is None, error
+    assert rows is not None
+    child = next(row for row in rows if row["pid"] == 202)
+    assert child["rss_kb"] == 20 * 1024**2, child
+    assert child["phys_footprint_bytes"] == 20 * 1024**3, child
+    assert child["rss_kb"] > 16 * 1024 * 1024, child
+
+
+def test_darwin_compressed_growth_kills_only_the_descendant(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    with monkeypatch.context() as darwin:
+        darwin.setattr(goalflight_watch.sys, "platform", "darwin")
+        darwin.setattr(
+            goalflight_watch,
+            "_worker_process_tree",
+            lambda _pid, **_kwargs: (101, 202),
+        )
+        identities = {
+            101: {"pid": 101, "start_token": "worker"},
+            202: {"pid": 202, "start_token": "child"},
+        }
+        darwin.setattr(
+            goalflight_watch.goalflight_compat,
+            "process_start_identity",
+            lambda pid: identities.get(pid),
+        )
+        darwin.setattr(
+            goalflight_watch,
+            "process_phys_footprint_bytes",
+            lambda pid: 2 * 1024**3 if pid == 101 else 20 * 1024**3,
+        )
+
+        class Result:
+            returncode = 0
+            stdout = "101 512 /usr/bin/worker\n202 1024 python3 -\n"
+
+        sampled, error = goalflight_watch.sample_process_group_rss(
+            101, worker_pgid=101, ps_runner=lambda *_args, **_kwargs: Result()
+        )
+        assert error is None, error
+        assert sampled is not None
+
+    rc, payload, calls = _run_in_process_memory_watch(
+        tmp_path,
+        monkeypatch,
+        rss_rows=sampled,
+        terminate_result={
+            "scope": "descendant",
+            "verdict": "descendant_terminated",
+            "signals": ["SIGTERM"],
+        },
+    )
+    assert rc != 0
+    assert calls >= 2, calls
+    event = payload.get("worker_rss_event")
+    assert isinstance(event, dict), payload
+    assert event["pid"] == 202, event
+    assert event["memory_metric"] == "phys_footprint", event
+    assert event["phys_footprint_bytes"] == 20 * 1024**3, event
+    assert event["scope"] == "descendant", event
+    assert "WATCHER-MEMORY-CAP" in capsys.readouterr().out
+
+
+def test_sample_process_group_rss_fails_open_on_footprint_read_error(monkeypatch) -> None:
+    monkeypatch.setattr(goalflight_watch.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        goalflight_watch,
+        "_worker_process_tree",
+        lambda _pid, **_kwargs: (101, 202),
+    )
+    identities = {
+        101: {"pid": 101, "start_token": "worker"},
+        202: {"pid": 202, "start_token": "child"},
+    }
+    monkeypatch.setattr(
+        goalflight_watch.goalflight_compat,
+        "process_start_identity",
+        lambda pid: identities.get(pid),
+    )
+    monkeypatch.setattr(
+        goalflight_watch.goalflight_compat,
+        "pid_is_zombie",
+        lambda _pid: False,
+    )
+
+    def fail_footprint(pid: int) -> int:
+        if pid == 202:
+            raise OSError("probe denied")
+        return 2 * 1024**3
+
+    monkeypatch.setattr(goalflight_watch, "process_phys_footprint_bytes", fail_footprint)
+
+    class Result:
+        returncode = 0
+        stdout = "101 512 worker\n202 1024 child\n"
+
+    rows, error = goalflight_watch.sample_process_group_rss(
+        101, worker_pgid=101, ps_runner=lambda *_args, **_kwargs: Result()
+    )
+    assert rows is not None
+    assert [row["pid"] for row in rows] == [101], rows
+    assert error == "pid 202: OSError: probe denied"
+
+
+def test_sample_process_group_rss_skips_exited_helper_and_keeps_other_rows(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(goalflight_watch.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        goalflight_watch,
+        "_worker_process_tree",
+        lambda _pid, **_kwargs: (101, 202, 303),
+    )
+    identities = {
+        101: {"pid": 101, "start_token": "worker"},
+        202: {"pid": 202, "start_token": "helper"},
+        303: {"pid": 303, "start_token": "offender"},
+    }
+    monkeypatch.setattr(
+        goalflight_watch.goalflight_compat,
+        "process_start_identity",
+        lambda pid: identities.get(pid),
+    )
+    monkeypatch.setattr(
+        goalflight_watch.goalflight_compat,
+        "pid_liveness",
+        lambda _pid: True,
+    )
+    monkeypatch.setattr(
+        goalflight_watch.goalflight_compat,
+        "pid_is_zombie",
+        lambda pid: pid == 202,
+    )
+
+    def footprint(pid: int) -> int:
+        if pid == 202:
+            raise ProcessLookupError("helper exited")
+        return 20 * 1024**3 if pid == 303 else 2 * 1024**3
+
+    monkeypatch.setattr(goalflight_watch, "process_phys_footprint_bytes", footprint)
+
+    class Result:
+        returncode = 0
+        stdout = "101 512 worker\n202 1024 helper\n303 1024 offender\n"
+
+    rows, error = goalflight_watch.sample_process_group_rss(
+        101, worker_pgid=101, ps_runner=lambda *_args, **_kwargs: Result()
+    )
+    assert error is None, error
+    assert rows is not None
+    assert [row["pid"] for row in rows] == [101, 303], rows
+
+
+def test_sample_process_group_rss_fails_open_on_generation_change(monkeypatch) -> None:
+    monkeypatch.setattr(goalflight_watch.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        goalflight_watch,
+        "_worker_process_tree",
+        lambda _pid, **_kwargs: (101, 202),
+    )
+    identities = {
+        101: {"pid": 101, "start_token": "worker"},
+        202: {"pid": 202, "start_token": "child"},
+    }
+
+    def identity(pid):
+        if pid == 202 and getattr(identity, "changed", False):
+            return {"pid": 202, "start_token": "replacement"}
+        return identities.get(pid)
+
+    def footprint(pid):
+        if pid == 202:
+            identity.changed = True
+        return 20 * 1024**3
+
+    monkeypatch.setattr(goalflight_watch.goalflight_compat, "process_start_identity", identity)
+    monkeypatch.setattr(
+        goalflight_watch.goalflight_compat,
+        "pid_is_zombie",
+        lambda _pid: False,
+    )
+    monkeypatch.setattr(goalflight_watch, "process_phys_footprint_bytes", footprint)
+
+    class Result:
+        returncode = 0
+        stdout = "101 512 worker\n202 1024 child\n"
+
+    rows, error = goalflight_watch.sample_process_group_rss(
+        101, worker_pgid=101, ps_runner=lambda *_args, **_kwargs: Result()
+    )
+    assert rows is not None
+    assert [row["pid"] for row in rows] == [101], rows
+    assert error == "pid 202: process identity changed during memory sample"
+
+
+def _patch_rss_identity_probe(
+    monkeypatch,
+    identities: dict[int, dict],
+    tree: tuple[int, ...] | None = None,
+):
     monkeypatch.setattr(
         goalflight_watch.goalflight_compat,
         "process_start_identity",
@@ -896,29 +1447,106 @@ def _patch_rss_identity_probe(monkeypatch, identities: dict[int, dict], pgids: d
         "pid_liveness",
         lambda pid: pid in identities,
     )
-    monkeypatch.setattr(goalflight_watch.os, "getpgid", lambda pid: pgids[pid])
+    current_tree = tree or tuple(identities)
+    monkeypatch.setattr(
+        goalflight_watch,
+        "_worker_process_tree",
+        lambda _pid, **_kwargs: current_tree,
+    )
 
 
-def test_rss_signal_rechecks_worker_current_pgid(monkeypatch) -> None:
+def test_rss_signal_rechecks_current_worker_ancestry(monkeypatch) -> None:
     identities = {
         101: {"pid": 101, "start_token": "worker"},
         202: {"pid": 202, "start_token": "child"},
     }
-    _patch_rss_identity_probe(monkeypatch, identities, {101: 303, 202: 202})
+    _patch_rss_identity_probe(monkeypatch, identities, tree=(101,))
     signals: list[tuple[int, int]] = []
     monkeypatch.setattr(goalflight_watch.os, "kill", lambda pid, sig: signals.append((pid, sig)))
 
     result = goalflight_watch.terminate_rss_offender(
         202,
         worker_pid=101,
-        worker_pgid=202,
         expected_identity=identities[101],
         offender_identity=identities[202],
     )
 
     assert result["verdict"] == "descendant_termination_failed", result
-    assert result["termination_reason"] == "worker_process_group_changed", result
+    assert result["termination_reason"] == "offender_not_current_descendant", result
     assert signals == [], signals
+
+
+def test_shared_worker_group_peer_is_never_signalled(monkeypatch) -> None:
+    monkeypatch.setattr(goalflight_watch.sys, "platform", "linux")
+    monkeypatch.setattr(
+        goalflight_watch,
+        "_native_process_rows",
+        lambda **_kwargs: [
+            (101, 1, "R", 55),
+            (303, 1, "R", 55),
+        ],
+    )
+    identities = {
+        101: {"pid": 101, "start_token": "worker"},
+        303: {"pid": 303, "start_token": "shared-group-peer"},
+    }
+    monkeypatch.setattr(
+        goalflight_watch.goalflight_compat,
+        "process_start_identity",
+        lambda pid: identities.get(pid),
+    )
+    monkeypatch.setattr(
+        goalflight_watch.goalflight_compat,
+        "pid_liveness",
+        lambda pid: pid in identities,
+    )
+    signals: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        goalflight_watch.os,
+        "kill",
+        lambda pid, sig: signals.append((pid, sig)),
+    )
+
+    assert goalflight_watch._worker_process_tree(
+        101, worker_pgid=55, require_complete=True
+    ) == (101,)
+    result = goalflight_watch.terminate_rss_offender(
+        303,
+        worker_pid=101,
+        worker_pgid=55,
+        expected_identity=identities[101],
+        offender_identity=identities[303],
+    )
+
+    assert result["verdict"] == "descendant_termination_failed", result
+    assert result["termination_reason"] == "offender_not_current_descendant_or_group_member", result
+    assert signals == [], signals
+
+
+def test_rss_signal_allows_descendant_in_a_different_process_group(monkeypatch) -> None:
+    identities = {
+        101: {"pid": 101, "start_token": "worker"},
+        202: {"pid": 202, "start_token": "child"},
+    }
+    _patch_rss_identity_probe(monkeypatch, identities)
+    monkeypatch.setattr(goalflight_watch.os, "getpgid", lambda _pid: 999)
+    monkeypatch.setattr(goalflight_watch.time, "sleep", lambda _seconds: None)
+    signals: list[tuple[int, int]] = []
+
+    def terminate(pid: int, sig: int) -> None:
+        signals.append((pid, sig))
+        if sig == goalflight_watch.signal.SIGTERM:
+            identities.pop(pid, None)
+
+    monkeypatch.setattr(goalflight_watch.os, "kill", terminate)
+    result = goalflight_watch.terminate_rss_offender(
+        202,
+        worker_pid=101,
+        expected_identity=identities[101],
+        offender_identity={"pid": 202, "start_token": "child"},
+    )
+    assert result["verdict"] == "descendant_terminated", result
+    assert signals == [(202, goalflight_watch.signal.SIGTERM)], signals
 
 
 def test_rss_signal_rejects_pid_reuse(monkeypatch) -> None:
@@ -931,14 +1559,17 @@ def test_rss_signal_rejects_pid_reuse(monkeypatch) -> None:
         lambda pid: worker_identity if pid == 101 else reused_child_identity,
     )
     monkeypatch.setattr(goalflight_watch.goalflight_compat, "pid_liveness", lambda _pid: True)
-    monkeypatch.setattr(goalflight_watch.os, "getpgid", lambda _pid: 101)
+    monkeypatch.setattr(
+        goalflight_watch,
+        "_worker_process_tree",
+        lambda _pid, **_kwargs: (101, 202),
+    )
     signals: list[tuple[int, int]] = []
     monkeypatch.setattr(goalflight_watch.os, "kill", lambda pid, sig: signals.append((pid, sig)))
 
     result = goalflight_watch.terminate_rss_offender(
         202,
         worker_pid=101,
-        worker_pgid=101,
         expected_identity=worker_identity,
         offender_identity=old_child_identity,
     )
@@ -952,8 +1583,9 @@ def test_failed_rss_termination_escalates_without_latching(monkeypatch) -> None:
         101: {"pid": 101, "start_token": "worker"},
         202: {"pid": 202, "start_token": "child"},
     }
-    _patch_rss_identity_probe(monkeypatch, identities, {101: 101, 202: 101})
-    monkeypatch.setattr(goalflight_watch.time, "sleep", lambda _seconds: None)
+    _patch_rss_identity_probe(monkeypatch, identities)
+    delays: list[float] = []
+    monkeypatch.setattr(goalflight_watch.time, "sleep", delays.append)
     signals: list[str] = []
     monkeypatch.setattr(
         goalflight_watch.os,
@@ -964,13 +1596,13 @@ def test_failed_rss_termination_escalates_without_latching(monkeypatch) -> None:
     result = goalflight_watch.terminate_rss_offender(
         202,
         worker_pid=101,
-        worker_pgid=101,
         expected_identity=identities[101],
         offender_identity=identities[202],
     )
 
     assert result["verdict"] == "descendant_termination_failed", result
     assert signals == ["SIGTERM", "SIGKILL", "SIGKILL", "SIGKILL"], signals
+    assert delays == [5.0, 0.05, 0.1, 0.2], delays
 
 
 def test_rss_signal_error_retries_with_backoff(monkeypatch) -> None:
@@ -978,7 +1610,7 @@ def test_rss_signal_error_retries_with_backoff(monkeypatch) -> None:
         101: {"pid": 101, "start_token": "worker"},
         202: {"pid": 202, "start_token": "child"},
     }
-    _patch_rss_identity_probe(monkeypatch, identities, {101: 101, 202: 101})
+    _patch_rss_identity_probe(monkeypatch, identities)
     delays: list[float] = []
     monkeypatch.setattr(
         goalflight_watch.time,
@@ -996,7 +1628,6 @@ def test_rss_signal_error_retries_with_backoff(monkeypatch) -> None:
     result = goalflight_watch.terminate_rss_offender(
         202,
         worker_pid=101,
-        worker_pgid=101,
         expected_identity=identities[101],
         offender_identity=identities[202],
     )
@@ -1030,7 +1661,6 @@ def test_failed_rss_signal_reaches_unresolved_event_and_sampling_continues(
         stderr=subprocess.DEVNULL,
     )
     original_kill = goalflight_watch.os.kill
-    original_getpgid = goalflight_watch.os.getpgid
     try:
         worker_identity = goalflight_ledger.process_identity(worker.pid)
         offender_identity = goalflight_ledger.process_identity(offender.pid)
@@ -1047,7 +1677,7 @@ def test_failed_rss_signal_reaches_unresolved_event_and_sampling_continues(
         calls = 0
         signals: list[int] = []
 
-        def sample(_pgid):
+        def sample(_pgid, **_kwargs):
             nonlocal calls
             calls += 1
             return [
@@ -1065,14 +1695,13 @@ def test_failed_rss_signal_reaches_unresolved_event_and_sampling_continues(
                 raise PermissionError("denied")
             original_kill(pid, sig)
 
-        def worker_group_for_offender(pid: int) -> int:
-            if pid == offender.pid:
-                return original_getpgid(worker.pid)
-            return original_getpgid(pid)
-
         monkeypatch.setattr(goalflight_watch, "sample_process_group_rss", sample)
+        monkeypatch.setattr(
+            goalflight_watch,
+            "_worker_process_tree",
+            lambda _pid, **_kwargs: (worker.pid, offender.pid),
+        )
         monkeypatch.setattr(goalflight_watch.os, "kill", fail_offender_kill)
-        monkeypatch.setattr(goalflight_watch.os, "getpgid", worker_group_for_offender)
         monkeypatch.setattr(sys, "argv", _watcher_cmd(
             tail=tail,
             status=status,
@@ -1095,7 +1724,6 @@ def test_failed_rss_signal_reaches_unresolved_event_and_sampling_continues(
         assert unresolved["pid"] == offender.pid, unresolved
     finally:
         monkeypatch.setattr(goalflight_watch.os, "kill", original_kill)
-        monkeypatch.setattr(goalflight_watch.os, "getpgid", original_getpgid)
         if offender.poll() is None:
             offender.kill()
         offender.wait(timeout=5)
@@ -1113,7 +1741,6 @@ def test_rss_ceiling_exempts_engine_offender(monkeypatch) -> None:
     result = goalflight_watch.terminate_rss_offender(
         101,
         worker_pid=101,
-        worker_pgid=101,
         expected_identity=identity,
     )
 
@@ -1121,25 +1748,48 @@ def test_rss_ceiling_exempts_engine_offender(monkeypatch) -> None:
     assert signals == [], signals
 
 
-def test_worker_rss_event_posts_named_note() -> None:
-    posted: list[tuple[str, str]] = []
+def test_worker_rss_event_posts_controller_notice(monkeypatch, tmp_path: Path) -> None:
+    posted: list[dict] = []
+    fake_messages = SimpleNamespace(
+        default_messages_dir=lambda: tmp_path,
+        inbox_path=lambda _messages_dir, dispatch_id: tmp_path / f"{dispatch_id}.jsonl",
+        read_envelopes_tolerant=lambda *_args, **_kwargs: [],
+        controller_addressee=lambda label, project_root: {
+            "controller_label": label,
+            "project_root": str(project_root),
+        },
+        post_message=lambda **kwargs: posted.append(kwargs),
+    )
+    monkeypatch.setitem(sys.modules, "goalflight_messages", fake_messages)
+    monkeypatch.setattr(
+        goalflight_watch,
+        "_load_dispatch_record",
+        lambda dispatch_id: {
+            "dispatch_id": dispatch_id,
+            "controller_label": "test-controller",
+            "project_root": str(tmp_path),
+        },
+    )
     goalflight_watch.post_worker_memory_event(
         "rss-mail",
         {
+            "pid": 202,
             "command": "memory-child --alloc",
-            "peak_rss_mb": 64.0,
+            "identity": {"pid": 202, "start_token": "child"},
+            "rss_mb": 64.0,
+            "group_rss_mb": 70.0,
             "ceiling_mb": 16,
+            "limit": "per-process",
             "verdict": "descendant_terminated",
         },
-        post_func=lambda dispatch_id, text: posted.append((dispatch_id, text)),
     )
-    assert posted == [
-        (
-            "rss-mail",
-            "worker RSS ceiling exceeded: command='memory-child --alloc' "
-            "peak_rss_mb=64.0 ceiling_mb=16; verdict=descendant_terminated",
-        )
-    ]
+    assert len(posted) == 1, posted
+    assert posted[0]["msg_type"] == "controller-notice", posted
+    assert posted[0]["addressee"]["controller_label"] == "test-controller", posted
+    assert "pid=202" in posted[0]["payload"]["text"], posted
+    assert "command='memory-child --alloc'" in posted[0]["payload"]["text"], posted
+    assert "rss_mb=64.0" in posted[0]["payload"]["text"], posted
+    assert posted[0]["event_id"], posted
 
 
 def test_worker_rss_ceiling_kills_only_runaway_descendant(tmp_path: Path) -> None:
@@ -1169,9 +1819,15 @@ def test_worker_rss_ceiling_kills_only_runaway_descendant(tmp_path: Path) -> Non
             text=True,
             env=env,
         )
-        payload = _wait_for_status(status, lambda row: "worker_rss_event" in row)
+        payload = _wait_for_status(
+            status, lambda row: "worker_rss_event" in row, timeout=15.0
+        )
         event = payload.get("worker_rss_event")
-        assert isinstance(event, dict), payload
+        assert isinstance(event, dict), {
+            "probe_error": payload.get("worker_rss_probe_error"),
+            "unresolved_event": payload.get("worker_rss_unresolved_event"),
+            "status": payload,
+        }
         assert event["pid"] == child_pid, event
         assert event["scope"] == "descendant", event
         assert event["command"] == "memory-child --alloc", event
@@ -1183,8 +1839,105 @@ def test_worker_rss_ceiling_kills_only_runaway_descendant(tmp_path: Path) -> Non
     finally:
         if watcher is not None and watcher.poll() is None:
             watcher.terminate()
-            watcher.communicate(timeout=5)
+            watcher.communicate(timeout=10)
         _stop_memory_worker(worker, child_pid)
+
+
+def test_worker_rss_ceiling_kills_reparented_group_member(tmp_path: Path) -> None:
+    helper_pid_file = tmp_path / "reparented-memory-helper.pid"
+    helper_code = (
+        "import time; memory=bytearray(64*1024*1024); "
+        "[memory.__setitem__(i, 1) for i in range(0, len(memory), 4096)]; "
+        "time.sleep(30)"
+    )
+    shell_command = (
+        f"{shlex.quote(sys.executable)} -c {shlex.quote(helper_code)} "
+        f">/dev/null 2>&1 & echo $! > {shlex.quote(str(helper_pid_file))}"
+    )
+    worker_code = (
+        "import subprocess, time\n"
+        f"subprocess.run(['/bin/sh', '-c', {shell_command!r}], check=True, "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "time.sleep(30)\n"
+    )
+    worker = subprocess.Popen(
+        [sys.executable, "-c", worker_code],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    watcher = None
+    helper_pid = 0
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not helper_pid_file.is_file():
+            time.sleep(0.02)
+        assert helper_pid_file.is_file(), "worker shell did not start its background helper"
+        helper_pid = int(helper_pid_file.read_text(encoding="utf-8"))
+        ps = shutil.which("ps") or "/bin/ps"
+        reparent_deadline = time.monotonic() + 5.0
+        helper_ppid = worker.pid
+        while time.monotonic() < reparent_deadline and helper_ppid == worker.pid:
+            result = subprocess.run(
+                [ps, "-o", "ppid=", "-p", str(helper_pid)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            try:
+                helper_ppid = int(result.stdout.strip())
+            except ValueError:
+                helper_ppid = worker.pid
+            if helper_ppid == worker.pid:
+                time.sleep(0.02)
+        assert helper_ppid != worker.pid, "background helper was not reparented"
+        assert goalflight_compat.pid_alive(helper_pid), helper_pid
+
+        env = _memory_watcher_env(
+            tmp_path,
+            rows=(
+                f"{worker.pid}|4096|engine-worker\n"
+                f"{helper_pid}|65536|memory-child --orphaned"
+            ),
+        )
+        tail = tmp_path / "reparented-worker.tail"
+        tail.write_text("worker started\n", encoding="utf-8")
+        status = tmp_path / "reparented-worker.status.json"
+        watcher = subprocess.Popen(
+            _watcher_cmd(
+                tail=tail,
+                status=status,
+                worker_pid=worker.pid,
+                dispatch_id="rss-limit-reparented",
+                max_idle_secs="30",
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        payload = _wait_for_status(
+            status, lambda row: "worker_rss_event" in row, timeout=15.0
+        )
+        event = payload.get("worker_rss_event")
+        assert isinstance(event, dict), {
+            "probe_error": payload.get("worker_rss_probe_error"),
+            "unresolved_event": payload.get("worker_rss_unresolved_event"),
+            "status": payload,
+        }
+        assert event["pid"] == helper_pid, event
+        assert event["command"] == "memory-child --orphaned", event
+        assert "SIGTERM" in event["signals"], event
+        assert worker.poll() is None, "worker engine was killed with its helper"
+        assert (
+            not goalflight_compat.pid_alive(helper_pid)
+            or goalflight_compat.pid_is_zombie(helper_pid) is True
+        ), helper_pid
+    finally:
+        if watcher is not None and watcher.poll() is None:
+            watcher.terminate()
+            watcher.communicate(timeout=10)
+        _stop_memory_worker(worker, helper_pid)
 
 
 @pytest.mark.parametrize("redaction_enabled", [True, False])
@@ -1223,14 +1976,14 @@ def test_worker_command_in_watcher_log_obeys_redaction_switch(
                 env=env,
             )
             payload = _wait_for_status(
-                status, lambda row: "worker_rss_event" in row
+                status, lambda row: "worker_rss_event" in row, timeout=15.0
             )
             assert "worker_rss_event" in payload, payload
             assert isinstance(payload["worker_rss_event"], dict), payload
     finally:
         if watcher is not None and watcher.poll() is None:
             watcher.terminate()
-            watcher.wait(timeout=5)
+            watcher.wait(timeout=10)
         _stop_memory_worker(worker, child_pid)
 
     log_text = watcher_log.read_text(encoding="utf-8")
@@ -1248,6 +2001,7 @@ def test_worker_rss_ceiling_does_not_kill_under_limit(tmp_path: Path) -> None:
         env = _memory_watcher_env(
             tmp_path,
             rows=f"{worker.pid}|4096|engine-worker\n{child_pid}|8192|memory-child --alloc",
+            ceiling_mb=256,
         )
         tail = tmp_path / "worker.tail"
         tail.write_text("worker started\n", encoding="utf-8")
@@ -1278,7 +2032,7 @@ def test_worker_rss_ceiling_does_not_kill_under_limit(tmp_path: Path) -> None:
         _stop_memory_worker(worker, child_pid)
 
 
-def test_worker_rss_ps_failure_logs_and_does_not_kill(tmp_path: Path) -> None:
+def test_worker_rss_probe_failure_logs_and_does_not_kill(tmp_path: Path) -> None:
     worker, child_pid = _spawn_memory_worker(tmp_path)
     watcher = None
     try:
@@ -1305,7 +2059,10 @@ def test_worker_rss_ps_failure_logs_and_does_not_kill(tmp_path: Path) -> None:
             start_new_session=True,
         )
         payload = _wait_for_status(status, lambda row: "worker_rss_probe_error" in row)
-        assert payload.get("worker_rss_probe_error") == "ps exited 1", payload
+        assert payload.get("worker_rss_probe_error") in {
+            "ps exited 1",
+            "worker process tree unavailable",
+        }, payload
         assert "worker_rss_event" not in payload, payload
         assert worker.poll() is None
         assert goalflight_compat.pid_alive(child_pid), child_pid

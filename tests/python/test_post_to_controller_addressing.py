@@ -124,7 +124,7 @@ def test_cross_project_to_controller_without_root_flag_is_detectable(
     env = _isolate(monkeypatch, tmp_path)
     sender = _git_project(tmp_path / "sender")
     recipient = _git_project(tmp_path / "sample-tool-v2")
-    label = "battery-webui"
+    label = "sample-tool-webui"
     _claim(recipient, label)
     recipient_root = _canonical(recipient)
     sender_root = _canonical(sender)

@@ -334,7 +334,7 @@ def test_running_before_worker_claims_is_not_reported_as_a_lost_cas(
 ) -> None:
     """A worker that has not claimed RUNNING *yet* is a race, not a lost CAS.
 
-    Receipt (sample-repo, 2026-08-27): this branch reported the fabricated disposition
+    Receipt (sample-loop, 2026-08-27): this branch reported the fabricated disposition
     "cas_lost", which is the same code (exit 3) the genuine concurrent-writer
     losses return. The caller could not tell "not yet" (retryable against the
     worker's own startup) from "lost" (not retryable), treated it as fatal, and

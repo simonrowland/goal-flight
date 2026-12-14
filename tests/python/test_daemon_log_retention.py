@@ -222,8 +222,8 @@ def test_state_atime_keepalive_preserves_mtime_and_walks_once_per_day(tmp_path, 
     state = tmp_path / "machine-state"
     files = [
         state / "runs.d" / "run.json",
-        state / "remote-ci" / "projects" / "pm2" / "state" / "daemon.pid",
-        state / "remote-ci" / "projects" / "pm2" / "state" / "daemon.lock",
+        state / "remote-ci" / "projects" / "ex2" / "state" / "daemon.pid",
+        state / "remote-ci" / "projects" / "ex2" / "state" / "daemon.lock",
     ]
     for path in files:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -363,8 +363,8 @@ def test_tmp_cleaner_keeps_state_and_spool_directories_recreate_on_use(
     state = tmp_path / "machine-state"
     retained_files = [
         state / "runs.d" / "run.json",
-        state / "remote-ci" / "projects" / "pm2" / "state" / "daemon.pid",
-        state / "remote-ci" / "projects" / "pm2" / "state" / "daemon.lock",
+        state / "remote-ci" / "projects" / "ex2" / "state" / "daemon.pid",
+        state / "remote-ci" / "projects" / "ex2" / "state" / "daemon.lock",
     ]
     for path in retained_files:
         path.parent.mkdir(parents=True, exist_ok=True)

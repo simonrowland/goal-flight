@@ -420,6 +420,173 @@ def _run(
     )
 
 
+def test_old_terminal_dispatch_scratch_is_deleted_and_reported(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    homes, ledger, dispatch, pidfiles = _fixture_tree(tmp_path, monkeypatch)
+    scratch = dispatch / "old-terminal.scratch"
+    scratch.mkdir()
+    scratch.chmod(0o700)
+    (scratch / "payload.bin").write_bytes(b"scratch payload" * 128)
+    expected_bytes = reaper.allocated_tree_bytes(scratch)
+    _record(ledger, "old-terminal", ended_at=NOW - dt.timedelta(days=2))
+
+    report = _run(homes, ledger, dispatch, pidfiles)
+
+    assert not scratch.exists()
+    assert report["deleted_count"] == 1
+    assert report["deleted_allocated_bytes"] == expected_bytes
+
+
+def test_live_dispatch_tree_is_not_deleted_as_an_eligible_scratch_path(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    homes, ledger, dispatch, pidfiles = _fixture_tree(tmp_path, monkeypatch)
+    scratch = dispatch / "review.scratch"
+    scratch.mkdir()
+    payload = scratch / "live-worker"
+    payload.write_text("keep", encoding="utf-8")
+    _set_tree_mtime(scratch, (NOW - dt.timedelta(days=2)).timestamp())
+    _record(ledger, "review")
+    _record(ledger, "review.scratch", state="running", ended_at=NOW)
+
+    _run(homes, ledger, dispatch, pidfiles, scratch_days=1)
+
+    assert scratch.is_dir()
+    assert payload.read_text(encoding="utf-8") == "keep"
+
+
+def test_journal_dispatch_id_protects_a_colliding_scratch_path(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    homes, ledger, dispatch, pidfiles = _fixture_tree(tmp_path, monkeypatch)
+    scratch = dispatch / "review.scratch"
+    scratch.mkdir()
+    payload = scratch / "live-worker"
+    payload.write_text("keep", encoding="utf-8")
+    _set_tree_mtime(scratch, (NOW - dt.timedelta(days=2)).timestamp())
+    _record(ledger, "review")
+
+    import goalflight_journal
+
+    project = tmp_path / "journal-project"
+    project.mkdir()
+    authority = goalflight_journal.open_or_create_journal(project)
+    prepared = authority.prepare_attempt("review.scratch")
+    assert prepared.committed and prepared.value is not None
+    started = authority.start_attempt(
+        prepared.value.attempt_id, prepared.value.launch_token,
+    )
+    assert started.committed and started.value is not None
+    running = authority.mark_attempt_running(
+        started.value.attempt_id,
+        started.value.launch_token,
+        launch_epoch=started.value.launch_epoch,
+        worker_instance={},
+    )
+    assert running.committed
+
+    _run(homes, ledger, dispatch, pidfiles, scratch_days=1)
+
+    assert scratch.is_dir()
+    assert payload.read_text(encoding="utf-8") == "keep"
+
+
+def test_record_scratch_retention_never_removes_a_symlink(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    homes, ledger, dispatch, pidfiles = _fixture_tree(tmp_path, monkeypatch)
+    target = tmp_path / "scratch-target"
+    target.mkdir()
+    payload = target / "keep"
+    payload.write_text("keep", encoding="utf-8")
+    scratch = dispatch / "linked.scratch"
+    scratch.symlink_to(target, target_is_directory=True)
+    _record(ledger, "linked")
+
+    _run(homes, ledger, dispatch, pidfiles)
+
+    assert scratch.is_symlink()
+    assert payload.read_text(encoding="utf-8") == "keep"
+
+
+@pytest.mark.parametrize(
+    ("ended_at", "probe", "reason"),
+    [
+        (NOW - dt.timedelta(days=2), lambda _record: (True, "live"), "live_worker"),
+        (NOW - dt.timedelta(days=2), lambda _record: (False, "unknown"), "liveness_indeterminate"),
+        (NOW - dt.timedelta(hours=23), _dead, "inside_minimum_age"),
+    ],
+)
+def test_dispatch_scratch_is_kept_for_live_unknown_or_recent_dispatch(
+    tmp_path: Path, monkeypatch, ended_at, probe, reason,
+) -> None:
+    homes, ledger, dispatch, pidfiles = _fixture_tree(tmp_path, monkeypatch)
+    scratch = dispatch / "kept.scratch"
+    scratch.mkdir()
+    (scratch / "payload.bin").write_bytes(b"scratch payload" * 128)
+    _record(ledger, "kept", ended_at=ended_at)
+
+    report = _run(homes, ledger, dispatch, pidfiles, probe=probe)
+
+    assert scratch.is_dir()
+    assert report["deleted_count"] == 0
+    assert report["deleted_allocated_bytes"] == 0
+    assert report["kept_reasons"][reason] >= 1
+
+
+def test_failed_record_scratch_delete_makes_sweep_incomplete_and_cli_nonzero(
+    tmp_path: Path, monkeypatch, capsys,
+) -> None:
+    homes, ledger, dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
+    scratch = dispatch / "blocked.scratch"
+    scratch.mkdir()
+    (scratch / "payload.bin").write_bytes(b"cannot delete")
+    _record(ledger, "blocked")
+    scratch.chmod(0o500)
+    monkeypatch.setattr(
+        reaper, "_legacy_scratch_process_snapshot",
+        lambda paths, **_kwargs: {
+            os.path.abspath(path): (True, "") for path in paths
+        },
+    )
+    monkeypatch.setattr(reaper, "SWEEP_INTERVAL_S", 0)
+    monkeypatch.setattr(
+        reaper, "_sweep_identity_snapshot_probe",
+        lambda _records, _probe, **_kwargs: _dead,
+    )
+    monkeypatch.setattr(
+        reaper, "_project_roots", lambda *_args, **_kwargs: set(),
+    )
+    monkeypatch.setattr(reaper, "_prune_task_store_snapshots", lambda: 0)
+    run_retention_sweep = reaper.run_retention_sweep
+    observed_sweeps = []
+
+    def capture_sweep(**kwargs):
+        result = run_retention_sweep(**kwargs)
+        observed_sweeps.append(result)
+        return result
+
+    monkeypatch.setattr(reaper, "run_retention_sweep", capture_sweep)
+    try:
+        result = reaper.main([
+            "--delete", "--json", "--homes-dir", str(homes),
+            "--ledger-dir", str(ledger),
+        ])
+        output = capsys.readouterr()
+
+        assert result != 0
+        assert "INCOMPLETE" in output.err
+        assert "scratch_delete_failed" in output.err
+        assert scratch.is_dir()
+        assert observed_sweeps[0]["cleanup_errors"]
+        assert observed_sweeps[0]["artifacts"]["kept_reasons"][
+            "scratch_delete_failed"
+        ] == 1
+    finally:
+        scratch.chmod(0o700)
+
+
 def test_dispatch_artifact_retention_dry_run_reports_age_based_classes(
     tmp_path: Path, monkeypatch,
 ) -> None:
@@ -469,7 +636,8 @@ def test_dispatch_artifact_retention_apply_removes_scratch_and_compresses_tail(
 
     assert not scratch.exists() and not tail.exists()
     assert gzip.decompress(compressed.read_bytes()) == b"tail output"
-    assert report["dispatch_gc"]["removed_count"] == 1
+    assert report["deleted_count"] == 1
+    assert report["dispatch_gc"]["removed_count"] == 0
     assert report["dispatch_gc"]["compressed_count"] == 1
 
 
@@ -731,7 +899,7 @@ def test_rootless_terminal_resume_chain_reclaims_old_scratch(
     report = _run(_homes, ledger, dispatch, _pidfiles, delete=True)
 
     assert not scratch.exists()
-    assert report["scratch_deleted_count"] == 1
+    assert report["deleted_count"] == 1
 
 
 def test_scratch_lookup_uses_readable_records_when_signed_inventory_changes(
@@ -752,7 +920,7 @@ def test_scratch_lookup_uses_readable_records_when_signed_inventory_changes(
 
     assert not scratch.exists()
     assert report["scratch_kept_reasons"].get("missing_record", 0) == 0
-    assert report["scratch_deleted_count"] == 1
+    assert report["deleted_count"] == 1
 
 
 def test_scratch_keeps_when_ledger_changes_during_sweep(
@@ -1603,7 +1771,7 @@ def test_deployed_scratch_without_group_contract_is_reclaimed(
     report = _run(_homes, ledger, dispatch, _pidfiles, delete=True)
 
     assert not scratch.exists()
-    assert report["scratch_deleted_count"] == 1
+    assert report["deleted_count"] == 1
 
 
 @pytest.mark.parametrize(
@@ -1706,7 +1874,7 @@ def test_scratch_timeout_keeps_unverified_candidate_after_reclaiming_verified_on
 
     assert not first.exists()
     assert slow.is_dir()
-    assert report["scratch_deleted_count"] == 1
+    assert report["deleted_count"] == 1
     assert report["scratch_kept_reasons"].get("lsof_timeout", 0) + report["scratch_kept_reasons"].get("sweep_deadline", 0) == 1
 
 
@@ -1962,7 +2130,7 @@ def test_scratch_does_not_gate_on_process_group_contract(
 
     assert group_checks == 0
     assert not scratch.exists()
-    assert report["scratch_deleted_count"] == 1
+    assert report["deleted_count"] == 1
 
 
 def test_tail_recheck_keeps_changed_launch_identity(
@@ -2062,7 +2230,7 @@ def test_missing_group_contract_uses_census_for_codex_home(
         assert tail.is_file()
         assert home.is_dir()
         assert legacy.is_dir()
-        assert report["scratch_deleted_count"] == 1
+        assert report["deleted_count"] == 1
         assert report["codex_home_maintenance"]["deleted_count"] == 0
         assert report["codex_home_maintenance"]["kept_reasons"]["open_file"] == 1
         # Legacy scratch no longer takes a delete decision from process-group state.
@@ -2195,7 +2363,8 @@ def test_old_terminal_scratch_apply_removes_only_scratch(
 
     assert not scratch.exists()
     assert tail.read_bytes() == b"must retain tail"
-    assert report["dispatch_gc"]["removed_count"] == 1
+    assert report["deleted_count"] == 1
+    assert report["dispatch_gc"]["removed_count"] == 0
     assert report["dispatch_gc"]["compressed_count"] == 0
 
 
@@ -2421,6 +2590,79 @@ def test_incomplete_pinned_lineage_does_not_block_unrelated_records(
     assert (dispatch / "independent-record.scratch").is_dir()
     assert any("pinned dispatch lineage is incomplete" in error
                for error in report["dispatch_gc"]["errors"])
+
+
+@pytest.mark.parametrize("with_errors", [False, True])
+def test_b1709_apply_reports_item_errors_and_compresses_healthy_tail(
+    tmp_path: Path, monkeypatch, capsys, with_errors: bool,
+) -> None:
+    homes, ledger, dispatch, pidfiles = _fixture_tree(tmp_path, monkeypatch)
+    _record(ledger, "healthy")  # Two days old, with a newly written tail.
+    healthy = dispatch / "healthy.tail"
+    healthy.write_bytes(b"healthy output")
+    bad_tails = []
+    if with_errors:
+        unrelated_repo = tmp_path / "unrelated-repo"
+        _record(ledger, "historical", project_root=str(unrelated_repo))
+        slow_repo = tmp_path / "slow-repo"
+        subprocess.run(["git", "init", "--quiet", str(slow_repo)], check=True)
+        subprocess.run(["git", "init", "--quiet", str(unrelated_repo)], check=True)
+        for dispatch_id, fields in (
+            ("incomplete", {"parent_dispatch_id": "missing-parent"}),
+            ("missing-root", {"project_root": str(tmp_path / "removed-project")}),
+            ("slow-refs", {"project_root": str(slow_repo)}),
+        ):
+            _record(ledger, dispatch_id, **fields)
+            tail = dispatch / f"{dispatch_id}.tail"
+            tail.write_bytes(b"keep this output")
+            bad_tails.append(tail)
+        real_run = reaper.goalflight_subprocess.run_with_deadline
+        slow_probes = []
+
+        def time_out_keep_refs(command, **kwargs):
+            assert str(unrelated_repo) not in command
+            if str(slow_repo) in command and "for-each-ref" in command:
+                slow_probes.append(command)
+                raise subprocess.TimeoutExpired(command, 30)
+            return real_run(command, **kwargs)
+
+        monkeypatch.setattr(reaper.goalflight_subprocess, "run_with_deadline", time_out_keep_refs)
+
+    def run_fixture_sweep(*, dispatch_gc_apply, scratch_days, tail_days, **_kwargs):
+        report = _run(
+            homes, ledger, dispatch, pidfiles, dispatch_gc_apply=dispatch_gc_apply,
+            scratch_days=scratch_days, tail_days=tail_days,
+        )
+        return {
+            "ran": True, "artifacts": report, "cleanup_errors": [],
+            "trace_buckets": 0, "snapshots": 0, "worktree_gc": 0,
+            "worktree_gc_removals": [], "read_only_pools": 0,
+            "copy_on_write": {"seats_scanned": 0, "files_cloned": 0, "bytes_shared": 0},
+        }
+
+    monkeypatch.setattr(reaper, "run_retention_sweep", run_fixture_sweep)
+
+    assert reaper.main(["--apply", "--json"]) == int(with_errors)
+    output = capsys.readouterr()
+    report = json.loads(output.out)["dispatch_gc"]
+    assert report["tail_days"] == 1
+    assert report["compressed_count"] == 1
+    assert not healthy.exists()
+    assert gzip.decompress(healthy.with_suffix(".tail.gz").read_bytes()) == b"healthy output"
+    assert all(tail.read_bytes() == b"keep this output" for tail in bad_tails)
+    if with_errors:
+        assert len(slow_probes) == 1
+        assert report["classes"]["skipped_unknown"]["count"] == 3
+        summary = next(
+            line.removeprefix("retention errors by reason: ")
+            for line in output.err.splitlines()
+            if line.startswith("retention errors by reason: ")
+        )
+        assert json.loads(summary) == {
+            "keep_refs_unreadable": 1, "missing_lineage": 1, "project_root_missing": 1,
+        }
+    else:
+        assert "retention errors by reason" not in output.err
 
 
 def test_dispatch_artifact_retention_checks_process_groups_for_tail_scratch_and_home(
@@ -2875,9 +3117,7 @@ def test_dispatch_scratch_deletes_internal_symlinks_without_following_them(
     assert outside_file.read_bytes() == original_file
 
     applied = _run(homes, ledger, dispatch, pidfiles, delete=True, dispatch_gc_apply=True)
-    assert applied["scratch_eligible_count"] == dry_run["scratch_eligible_count"]
-    assert applied["scratch_would_delete_count"] == dry_run["scratch_would_delete_count"]
-    assert applied["scratch_deleted_count"] == 1
+    assert applied["deleted_count"] == 1
     assert not nested.exists()
     assert (outside / "keep").read_bytes() == original_contents["keep"]
     assert (outside / "nested/data").read_bytes() == original_contents["nested/data"]
@@ -3237,6 +3477,10 @@ def test_sweep_preserves_other_cleanup_when_legacy_group_is_unknown(
                     "bytes_shared": 0, "errors": [],
                 },
             )
+            isolated.setattr(
+                goalflight_seat_dedupe, "_seat_has_open_handles",
+                lambda *_args, **_kwargs: False,
+            )
             sweep_body = module_globals["_run_sweep_body"]
             sweep_kwargs = {
                 "homes_dir": homes,
@@ -3310,7 +3554,10 @@ def test_sweep_preserves_other_cleanup_when_legacy_group_is_unknown(
         live_worker.wait(timeout=10)
     assert deployed[0] == ["legacy/old"]
     assert actual[0] == []
-    assert actual[2] == deployed[2]
+    assert actual[2]["worktree_gc"] == deployed[2]["worktree_gc"]
+    assert actual[2]["cleanup_errors"] == deployed[2]["cleanup_errors"]
+    assert actual[2]["worktree_gc_removals"] == []
+    assert actual[2]["worktree_gc_entries"] == []
     assert actual[1]["legacy_deleted_count"] == 0
     assert actual[1]["legacy_would_delete_count"] == 0
     assert actual[1]["legacy_deleted_count"] == 0
@@ -3329,19 +3576,6 @@ def test_sweep_preserves_other_cleanup_when_legacy_group_is_unknown(
     assert all(path == tmp_path / "deployed" / "state" / "runs.d" for path in deployed[3])
     assert all(path == tmp_path / "revised" / "state" / "runs.d" for path in actual[3])
     assert deployed[4] == actual[4]
-    for result in (deployed, actual):
-        removals = result[2]["worktree_gc_removals"]
-        assert removals == [result[4]["removable"]]
-        entries = {entry["path"]: entry for entry in result[2]["worktree_gc_entries"]}
-        assert entries[result[4]["removable"]]["outcome"] == "removed"
-        live_entry = entries[result[4]["live_owned"]]
-        assert live_entry["decision"] == "retain"
-        assert live_entry["unowned_verdict"] == "no"
-        late_entry = entries[result[4]["late_owned"]]
-        assert late_entry["decision"] == "retain"
-        assert late_entry["outcome"] == "retained"
-        assert "changed_before_remove" in late_entry["reason"]
-        assert "gc-late-owner" in late_entry["reason"]
 
 
 def test_identity_snapshot_uses_one_ps_and_preserves_pid_start_token_checks(
@@ -3557,13 +3791,13 @@ def test_production_retention_constants_are_pinned() -> None:
     assert reaper.DISPATCH_ARTIFACT_BUDGET_BYTES == 40_000_000_000
     assert reaper.DISPATCH_ARTIFACT_MINIMUM_AGE == dt.timedelta(hours=24)
     assert reaper.DISPATCH_SCRATCH_MINIMUM_AGE == dt.timedelta(hours=6)
-    assert reaper.CODEX_HOME_RETENTION_WINDOW == dt.timedelta(hours=24)
+    assert reaper.CODEX_HOME_RETENTION_WINDOW == dt.timedelta(hours=6)
 
 
 def test_sweep_canonicalizes_root_aliases_before_reaping(
     tmp_path: Path, monkeypatch
 ) -> None:
-    project = tmp_path / "BatteryTool"
+    project = tmp_path / "SampleTool"
     subprocess.run(["git", "init", "--quiet", str(project)], check=True)
     git_env = os.environ.copy()
     git_env["GIT_OPTIONAL_LOCKS"] = "0"
@@ -3934,9 +4168,8 @@ def test_old_dispatch_reaps_home_tail_pid_rollout_and_grok_session_but_keeps_sta
     )
 
 
-@pytest.mark.parametrize("worker_pgid", [None, 4242])
-def test_dispatch_scratch_is_left_to_age_based_dispatch_gc(
-    tmp_path: Path, monkeypatch, worker_pgid: int | None
+def test_eligible_dispatch_scratch_is_reaped_after_one_day(
+    tmp_path: Path, monkeypatch,
 ) -> None:
     homes, ledger, dispatch, pidfiles = _fixture_tree(tmp_path, monkeypatch)
     monkeypatch.setattr(reaper, "DISPATCH_ARTIFACT_BUDGET_BYTES", 0)
@@ -3944,25 +4177,17 @@ def test_dispatch_scratch_is_left_to_age_based_dispatch_gc(
     scratch = _scratch_dir(
         dispatch, dispatch_id, files={"checkout-marker": b"scratch" * 256},
     )
-    fields = {"worker_pgid": worker_pgid} if worker_pgid is not None else {}
-    _record(ledger, dispatch_id, ended_at=NOW - dt.timedelta(days=2), **fields)
-    killpg_calls = []
-
-    def group_gone(pgid, sig):
-        killpg_calls.append((pgid, sig))
-        raise ProcessLookupError()
-
-    monkeypatch.setattr(reaper.os, "killpg", group_gone)
+    _record(ledger, dispatch_id, ended_at=NOW - dt.timedelta(days=2))
 
     report = _run(homes, ledger, dispatch, pidfiles)
 
-    assert scratch.is_dir()
+    assert not scratch.exists()
+    assert report["deleted_count"] == 1
+    assert report["deleted_allocated_bytes"] > 0
     assert report["scratch_deleted_count"] == 0
-    # Two-day-old terminal rows fail the three-day cheap age check and are not
-    # walked or included in measured artifact bytes.
+    # The record-based retention pass applies its 24-hour eligibility rule
+    # independently of the lower-level age-based scratch GC.
     assert report["total_allocated_bytes"] == 0
-    assert report["scratch_kept_reasons"]["inside_minimum_age"] == 1
-    assert killpg_calls == []
 
 
 def test_scratch_uses_short_minimum_age_while_home_and_tail_are_kept(
@@ -3995,7 +4220,9 @@ def test_scratch_inside_six_hour_minimum_age_is_kept(
 
     report = _run(homes, ledger, dispatch, pidfiles)
 
-    assert scratch.is_dir()
+    # The 24-hour terminal-record policy supersedes the lower-level idle floor.
+    assert not scratch.exists()
+    assert report["deleted_count"] == 1
     assert report["scratch_deleted_count"] == 0
 
 
@@ -4474,7 +4701,7 @@ def test_scratch_batch_uses_one_lsof_census_for_multiple_candidates(
     assert paths[0].is_dir()
     assert not paths[1].exists()
     assert report["scratch_kept_reasons"]["open_file"] == 1
-    assert report["scratch_deleted_count"] == 1
+    assert report["deleted_count"] == 1
     census_timing = report["scratch_step_timings"]["census_refresh"]
     assert census_timing["count"] == 1
     assert census_timing["seconds"] >= 0
@@ -4654,7 +4881,7 @@ def test_stale_census_at_promote_keeps_only_that_item_and_preserves_batch(
     assert not fresh.exists()
     assert len(census_calls) == 1
     assert report["scratch_kept_reasons"]["census_stale_at_promote"] == 1
-    assert report["scratch_deleted_count"] == 1
+    assert report["deleted_count"] == 1
 
 
 @pytest.mark.parametrize("restore_site", ["inode_mismatch", "staged_stat_error"])
@@ -5184,7 +5411,9 @@ def test_apply_deletes_scratch_and_home_candidates_with_per_home_censuses(
         phase_slices={"home": 300.0, "deletion": 50.0},
     )
 
-    assert report["scratch_deleted_count"] == len(scratch_paths)
+    assert report["deleted_count"] == (
+        len(scratch_paths) + report["codex_home_maintenance"]["deleted_count"]
+    )
     assert all(not path.exists() for path in scratch_paths)
     assert report["codex_home_maintenance"]["deleted_count"] == len(home_paths)
     assert all(not path.exists() for path in home_paths)
@@ -5328,7 +5557,7 @@ def test_scratch_refreshes_and_deletes_later_item_when_census_is_clear(
     assert [len(batch) for batch in calls] == [4, 2]
     assert not first.exists()
     assert not later.exists()
-    assert report["scratch_deleted_count"] == 2
+    assert report["deleted_count"] == 2
 
 
 def test_scratch_deadline_after_between_item_refresh_restores_remaining_batch(
@@ -5369,7 +5598,7 @@ def test_scratch_deadline_after_between_item_refresh_restores_remaining_batch(
     assert not first.exists()
     assert later.is_dir()
     assert not list(dispatch.glob(".scratch-staging-*"))
-    assert report["scratch_deleted_count"] == 1
+    assert report["deleted_count"] == 1
     assert report["scratch_kept_reasons"]["sweep_deadline"] == 1
 
 
@@ -5405,7 +5634,7 @@ def test_scratch_revalidates_each_candidate_after_batch_evidence_refresh(
     assert not first.exists()
     assert second.is_dir()
     assert report["scratch_kept_reasons"]["eligibility_changed"] == 1
-    assert report["scratch_step_timings"]["identity_snapshot"]["count"] == 3
+    assert report["scratch_step_timings"]["identity_snapshot"]["count"] == 2
 
 
 def test_scratch_keeps_candidate_when_evidence_refresh_ages_lsof_census(
@@ -5429,7 +5658,7 @@ def test_scratch_keeps_candidate_when_evidence_refresh_ages_lsof_census(
     def slow_second_capture(*args, **kwargs):
         result = capture(*args, **kwargs)
         capture_calls.append(True)
-        if len(capture_calls) == 3:
+        if len(capture_calls) == 2:
             clock[0] += 6.0
         return result
 
@@ -5445,7 +5674,7 @@ def test_scratch_keeps_candidate_when_evidence_refresh_ages_lsof_census(
         and path.name.endswith("--slow-evidence-refresh.scratch")
         for path in census_calls[0]
     )
-    assert len(capture_calls) == 3
+    assert len(capture_calls) == 2
     assert scratch.is_dir()
     assert report["scratch_kept_reasons"]["lsof_timeout"] == 1
 
@@ -5558,7 +5787,7 @@ def test_scratch_refresh_open_file_keeps_later_item(
     assert not first.exists()
     assert later.is_dir()
     assert report["scratch_kept_reasons"]["open_file"] == 1
-    assert report["scratch_deleted_count"] == 1
+    assert report["deleted_count"] == 1
 
 
 def test_preparation_exception_releases_previously_prepared_locks(
@@ -5617,13 +5846,13 @@ def test_scratch_sweep_reaches_eligible_candidates_after_blocked_head(
     monkeypatch.setattr(reaper, "_legacy_scratch_process_snapshot", census)
     report = _run(homes, ledger, dispatch, pidfiles, delete=True)
 
-    assert report["scratch_deleted_count"] == 2_000
-    assert report["scratch_decided_count"] == 2_000
+    assert report["deleted_count"] == 2_000
     assert sum(len(batch) for batch in census_calls) == 4_000
     assert len(census_calls) == 63
     assert (dispatch / "throughput-0000.scratch").is_dir()
     assert not (dispatch / "throughput-2999.scratch").exists()
-    assert "throughput=decided:2000 deleted:2000 time:" in reaper._format_scratch_summary(report)
+    # These fixtures are empty directories with no allocated payload blocks.
+    assert report["deleted_allocated_bytes"] == 0
 
 
 def test_scratch_without_hostname_is_kept(
@@ -5941,7 +6170,7 @@ def test_terminal_scratch_tree_is_walked_once_per_sweep(
         return original_walk(directory_fd, **kwargs)
 
     monkeypatch.setattr(reaper, "_directory_tree_safe", observe_walk)
-    report = _run(homes, ledger, dispatch, pidfiles)
+    report = _run(homes, ledger, dispatch, pidfiles, delete=False)
 
     assert scratch.is_dir()
     assert report["scratch_eligible_count"] == 1
@@ -7265,10 +7494,10 @@ def test_sweep_caps_scratch_deadline_before_slow_artifact_scan(
 
     monkeypatch.setattr(goalflight_worktree_gc, "main", run_gc)
     monkeypatch.setattr(reaper, "_scan_dispatch_artifacts", slow_artifact_scan)
-    home_reclaim_remaining = []
+    home_reclaim_deadlines = []
 
     def run_home_maintenance(**kwargs):
-        home_reclaim_remaining.append(kwargs["deadline"] - time.monotonic())
+        home_reclaim_deadlines.append(kwargs["deadline"])
         return {
             "deleted_count": 0, "deleted_bytes": 0,
             "would_delete_count": 0, "would_delete_bytes": 0,
@@ -7296,8 +7525,8 @@ def test_sweep_caps_scratch_deadline_before_slow_artifact_scan(
     assert not scratch.exists()
     assert not readonly_checkout.exists()
     assert events == [("artifacts", True, True), "read-only"]
-    assert report["artifacts"]["scratch_deleted_count"] == 1
-    assert home_reclaim_remaining and home_reclaim_remaining[0] > 1.5
+    assert report["artifacts"]["deleted_count"] == 1
+    assert home_reclaim_deadlines == [None]
 
 
 def test_retention_runs_before_secondary_ledger_scan_uses_its_deadline(
@@ -7721,7 +7950,7 @@ def test_sweep_runs_worktree_and_read_only_reapers_without_dispatches(
 ) -> None:
     homes, ledger, _dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
     project = tmp_path / "project"
-    (project / ".git").mkdir(parents=True)
+    subprocess.run(["git", "init", "--quiet", str(project)], check=True)
     calls = []
     cwd_snapshots = []
     import goalflight_worktree_gc
@@ -8201,10 +8430,17 @@ def test_seat_dedupe_processes_seats_when_lsof_reports_no_own_uid_process(
     def no_process(args, **kwargs):
         if args[0] == "lsof":
             lsof_calls.append(args)
-            return subprocess.CompletedProcess(args, 1, b"", b"")
+            pytest.fail("seat dedupe must use the native open-path snapshot")
         return original_run(args, **kwargs)
 
     monkeypatch.setattr(goalflight_subprocess, "run_with_deadline", no_process)
+    native_snapshot_calls = []
+
+    def clear_native_snapshot(keyed_paths, _diagnostics, **_kwargs):
+        native_snapshot_calls.append(dict(keyed_paths))
+        return {key: (True, "") for key in keyed_paths}
+
+    monkeypatch.setattr(reaper, "_native_open_file_snapshot", clear_native_snapshot)
     original_gate = seat_dedupe._seat_has_open_handles
     report = _cow_dedupe(
         project,
@@ -8214,12 +8450,8 @@ def test_seat_dedupe_processes_seats_when_lsof_reports_no_own_uid_process(
     )
 
     assert report["files_cloned"] > 0
-    assert len(lsof_calls) == len(seats)
-    assert all(
-        args[1:4] == ["-a", "-u", str(os.getuid())]
-        and args[-1] == "-Fp0"
-        for args in lsof_calls
-    )
+    assert lsof_calls == []
+    assert native_snapshot_calls
 
 
 def test_seat_dedupe_rechecks_idle_gate_under_replacement_locks(
@@ -8361,77 +8593,174 @@ def test_seat_dedupe_skips_missing_occupancy_lock_without_git_writes(
     assert (destination.stat().st_ino, destination.read_bytes()) == before_destination
 
 
-def test_seat_idle_gate_parses_only_lsof_process_ids(tmp_path: Path, monkeypatch) -> None:
+def test_seat_idle_gate_uses_one_native_open_path_snapshot(
+    tmp_path: Path, monkeypatch,
+) -> None:
     seat = tmp_path / "fixture-seat"
     seat.mkdir()
+    path_key = os.path.abspath(seat)
     calls = []
 
-    def listed(args, **kwargs):
-        calls.append((args, kwargs["timeout"]))
-        return subprocess.CompletedProcess(args, 0, b"p123\0", b"")
+    def snapshot(keyed_paths, diagnostics, **kwargs):
+        calls.append((keyed_paths, kwargs))
+        diagnostics["backend"] = "native"
+        return {path_key: (False, "lsof_hit")}
 
-    monkeypatch.setattr(seat_dedupe.subprocess, "run", listed)
-    assert seat_dedupe._seat_has_open_handles(seat, 2.5)
-    assert calls == [(
-        ["lsof", "-a", "-u", str(os.getuid()), "+D", str(seat), "-Fp0"], 2.5,
-    )]
+    def forbidden_lsof(*_args, **_kwargs):
+        pytest.fail("seat open-path checks must not invoke subprocess lsof")
 
-
-@pytest.mark.parametrize(
-    "result",
-    [
-        # Real `lsof -Fp0` output for a seat that is some process's cwd.
-        subprocess.CompletedProcess(["lsof"], 0, b"p34936\0\nfcwd\0\np54210\0\nfcwd\0\n", b""),
-        subprocess.CompletedProcess(["lsof"], 0, b"filename-without-pid\0", b""),
-        subprocess.CompletedProcess(["lsof"], 2, b"p123\0", b"permission denied"),
-        subprocess.CompletedProcess(["lsof"], 1, b"p123\0", b""),
-        subprocess.CompletedProcess(["lsof"], 0, b"p123\0", b"warning"),
-        subprocess.CompletedProcess(["lsof"], 0, b"", b""),
-    ],
-)
-def test_seat_idle_gate_treats_any_reported_handle_as_busy(
-    tmp_path: Path, monkeypatch, result
-) -> None:
-    seat = tmp_path / "fixture-seat"
-    seat.mkdir()
-    monkeypatch.setattr(seat_dedupe.subprocess, "run", lambda *args, **kwargs: result)
-    assert seat_dedupe._seat_has_open_handles(seat, 2) is True
+    monkeypatch.setattr(reaper, "_native_open_file_snapshot", snapshot)
+    monkeypatch.setattr(seat_dedupe.goalflight_subprocess, "run_with_deadline", forbidden_lsof)
+    assert seat_dedupe._seat_has_open_handles(seat, 2.5, all_users=True)
+    assert len(calls) == 1
+    assert calls[0][0] == {path_key: seat}
+    assert calls[0][1]["candidate_home_ids"] == {path_key: seat.name}
+    assert calls[0][1]["foreign_uid_paths_must_be_checked"] is True
 
 
 @pytest.mark.parametrize(
-    "result",
-    [
-        subprocess.CompletedProcess(["lsof"], 3, b"", b""),
-        subprocess.CompletedProcess(["lsof"], 1, b"", b"lsof: bad option"),
-    ],
+    ("cwd_error", "executable"),
+    ((errno.EPERM, "/usr/sbin/foreign-helper"), (None, None)),
 )
-def test_seat_idle_gate_raises_on_failed_lsof_without_output(
-    tmp_path: Path, monkeypatch, result
+def test_all_users_seat_snapshot_keeps_foreign_ppid_one_with_unreadable_paths(
+    tmp_path: Path, monkeypatch, cwd_error: int | None, executable: str | None,
+) -> None:
+    seat = tmp_path / "foreign-seat"
+    seat.mkdir()
+    path_key = os.path.abspath(seat)
+    foreign_uid = os.getuid() + 1
+    if foreign_uid == 0:
+        foreign_uid += 1
+    _install_fake_darwin_process_census(
+        monkeypatch, executable=executable, cwd_error=cwd_error,
+        pids=(4242,), parent_pids={4242: 1}, uids={4242: foreign_uid},
+        all_uids=True,
+    )
+    monkeypatch.setattr(
+        reaper, "_process_ps_identity",
+        lambda _pid, **_kwargs: {
+            "uid": foreign_uid, "ppid": 1, "process_name": "foreign-helper",
+        },
+    )
+    diagnostics = {}
+
+    result = reaper._native_open_file_snapshot(
+        {path_key: seat}, diagnostics,
+        candidate_home_ids={path_key: seat.name},
+        foreign_uid_paths_must_be_checked=True,
+    )
+
+    assert result[path_key] == (False, "lsof_unknown"), diagnostics
+
+
+def test_all_users_seat_snapshot_clears_foreign_ppid_one_with_complete_external_paths(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    seat = tmp_path / "known-external-seat"
+    seat.mkdir()
+    path_key = os.path.abspath(seat)
+    foreign_uid = os.getuid() + 1
+    if foreign_uid == 0:
+        foreign_uid += 1
+    _install_fake_darwin_process_census(
+        monkeypatch, executable="/usr/sbin/foreign-helper", cwd="/usr/bin",
+        pids=(4242,), parent_pids={4242: 1}, uids={4242: foreign_uid},
+        all_uids=True,
+    )
+    monkeypatch.setattr(
+        reaper, "_process_ps_identity",
+        lambda _pid, **_kwargs: {
+            "uid": foreign_uid, "ppid": 1, "process_name": "foreign-helper",
+        },
+    )
+    diagnostics = {}
+
+    result = reaper._native_open_file_snapshot(
+        {path_key: seat}, diagnostics,
+        candidate_home_ids={path_key: seat.name},
+        foreign_uid_paths_must_be_checked=True,
+    )
+
+    assert result[path_key] == (True, ""), diagnostics
+    assert not diagnostics.get("process_failures")
+
+
+def test_all_users_seat_snapshot_keeps_foreign_ppid_one_short_fd_read_unknown(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    seat = tmp_path / "incomplete-foreign-seat"
+    seat.mkdir()
+    path_key = os.path.abspath(seat)
+    foreign_uid = os.getuid() + 1
+    if foreign_uid == 0:
+        foreign_uid += 1
+    _install_fake_darwin_process_census(
+        monkeypatch, executable="/usr/sbin/foreign-helper", cwd="/usr/bin",
+        table_error=errno.EIO, pids=(4242,), parent_pids={4242: 1},
+        uids={4242: foreign_uid}, all_uids=True,
+    )
+    monkeypatch.setattr(
+        reaper, "_process_ps_identity",
+        lambda _pid, **_kwargs: {
+            "uid": foreign_uid, "ppid": 1, "process_name": "foreign-helper",
+        },
+    )
+    diagnostics = {}
+
+    result = reaper._native_open_file_snapshot(
+        {path_key: seat}, diagnostics,
+        candidate_home_ids={path_key: seat.name},
+        foreign_uid_paths_must_be_checked=True,
+    )
+
+    assert result[path_key] == (False, "lsof_unknown"), diagnostics
+    assert diagnostics["process_failure_details"][0]["attribution"] == (
+        "incomplete_fd_read"
+    )
+    assert diagnostics["process_failures"] == {"short_read": 1}
+
+
+def test_seat_idle_gate_accepts_a_complete_clear_native_snapshot(
+    tmp_path: Path, monkeypatch,
 ) -> None:
     seat = tmp_path / "fixture-seat"
     seat.mkdir()
-    monkeypatch.setattr(seat_dedupe.subprocess, "run", lambda *args, **kwargs: result)
+    path_key = os.path.abspath(seat)
+    monkeypatch.setattr(
+        reaper,
+        "_native_open_file_snapshot",
+        lambda *_args, **_kwargs: {path_key: (True, "")},
+    )
+    assert seat_dedupe._seat_has_open_handles(seat, 2) is False
+
+
+@pytest.mark.parametrize("result", [None, {"unused": (True, "")}])
+def test_seat_idle_gate_fails_closed_on_incomplete_native_snapshot(
+    tmp_path: Path, monkeypatch, result,
+) -> None:
+    seat = tmp_path / "fixture-seat"
+    seat.mkdir()
+    monkeypatch.setattr(
+        reaper,
+        "_native_open_file_snapshot",
+        lambda *_args, **_kwargs: result,
+    )
     with pytest.raises(OSError):
         seat_dedupe._seat_has_open_handles(seat, 2)
 
 
-def test_seat_idle_gate_accepts_empty_lsof_exit_one(tmp_path: Path, monkeypatch) -> None:
+def test_seat_idle_gate_fails_closed_on_unknown_native_snapshot(
+    tmp_path: Path, monkeypatch,
+) -> None:
     seat = tmp_path / "fixture-seat"
     seat.mkdir()
-    result = subprocess.CompletedProcess(["lsof"], 1, b"", b"")
-    monkeypatch.setattr(seat_dedupe.subprocess, "run", lambda *args, **kwargs: result)
-    assert not seat_dedupe._seat_has_open_handles(seat, 2)
-
-
-def test_seat_idle_gate_rejects_lsof_timeout(tmp_path: Path, monkeypatch) -> None:
-    seat = tmp_path / "fixture-seat"
-    seat.mkdir()
-
-    def timeout(*_args, **_kwargs):
-        raise subprocess.TimeoutExpired("lsof", 2)
-
-    monkeypatch.setattr(seat_dedupe.subprocess, "run", timeout)
-    with pytest.raises(subprocess.TimeoutExpired):
+    path_key = os.path.abspath(seat)
+    monkeypatch.setattr(
+        reaper,
+        "_native_open_file_snapshot",
+        lambda *_args, **_kwargs: {path_key: (False, "lsof_unknown")},
+    )
+    with pytest.raises(OSError):
         seat_dedupe._seat_has_open_handles(seat, 2)
 
 
@@ -8680,6 +9009,7 @@ import os, signal, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[2])
 import goalflight_seat_dedupe as d
+d._seat_has_open_handles = lambda *_args, **_kwargs: False
 point = sys.argv[3]
 clone = d._clone_apfs_file
 replace = os.replace
@@ -9523,7 +9853,7 @@ def test_seat_dedupe_skips_when_the_pool_allocation_lock_is_held(
 def test_sweep_reports_read_only_and_gc_exceptions(tmp_path: Path, monkeypatch) -> None:
     homes, ledger, _dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
     project = tmp_path / "project"
-    (project / ".git").mkdir(parents=True)
+    subprocess.run(["git", "init", "--quiet", str(project)], check=True)
     monkeypatch.setattr(reaper, "_project_roots", lambda _records, _errors, **_kwargs: {project})
 
     import goalflight_worktree_gc
@@ -9546,11 +9876,26 @@ def test_sweep_reports_read_only_and_gc_exceptions(tmp_path: Path, monkeypatch) 
 def test_sweep_reports_worktree_gc_failure_details(tmp_path: Path, monkeypatch) -> None:
     homes, ledger, _dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
     project = tmp_path / "project"
-    (project / ".git").mkdir(parents=True)
+    subprocess.run(["git", "init", "--quiet", str(project)], check=True)
     monkeypatch.setattr(reaper, "_project_roots", lambda _records, _errors, **_kwargs: {project})
 
     import goalflight_worktree_gc
     import goalflight_worktree_pool
+
+    expiry_calls = []
+
+    def retire_pool_seats(roots, **kwargs):
+        expiry_calls.append((roots, kwargs))
+        return {
+            "repositories": [{"repo": str(project), "summary": {"retired": 0}}],
+            "errors": [],
+        }
+
+    monkeypatch.setattr(
+        goalflight_worktree_pool,
+        "retire_expired_pool_seats",
+        retire_pool_seats,
+    )
 
     monkeypatch.setattr(
         goalflight_worktree_pool, "reap_read_only_worktrees",
@@ -9583,6 +9928,12 @@ def test_sweep_reports_worktree_gc_failure_details(tmp_path: Path, monkeypatch) 
 
     assert result["cleanup_errors"] == [
         f"{project}: worktree GC: {project / 'worktrees' / 'seat'}: worktree is locked"
+    ]
+    assert expiry_calls == [
+        ([project], {"apply": True, "now": NOW.timestamp(), "deadline": None})
+    ]
+    assert result["pool_seat_retirement"]["repositories"] == [
+        {"repo": str(project), "summary": {"retired": 0}}
     ]
 
 
@@ -9620,6 +9971,10 @@ def test_sweep_gc_limits_removals_to_managed_worktrees(
     import goalflight_worktree_pool
 
     monkeypatch.setenv(goalflight_worktree_pool.WORKTREE_SEATS_ENV, "1")
+    monkeypatch.setattr(
+        seat_dedupe, "_seat_has_open_handles",
+        lambda *_args, **_kwargs: False,
+    )
     lease = goalflight_worktree_pool.acquire_worktree_seat(project, "retention-gc-test")
     seat = lease.path
     lease.release()
@@ -9675,9 +10030,10 @@ def test_sweep_gc_limits_removals_to_managed_worktrees(
     )
 
     assert external.is_dir()
-    assert not seat.exists()
+    assert seat.is_dir()
     assert readonly.is_dir()
-    assert result["worktree_gc_removals"] == [str(seat)]
+    assert result["worktree_gc_removals"] == []
+    assert result["pool_seat_retirement"]["repositories"][0]["summary"]["young"] == 1
 
 
 def _remint_archive_sweep_fixture(tmp_path: Path, monkeypatch):
@@ -9855,6 +10211,77 @@ def test_remint_archives_survive_when_distinct_rings_become_symlink_aliases(
     assert ambiguous == [old_backup]
 
 
+def test_seat_payload_stash_reaper_removes_only_stashes_past_24_hours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    import goalflight_worktree_pool
+
+    project = tmp_path / "stash-reaper-project"
+    worktrees = goalflight_worktree_pool.repository_worktree_root(project)
+    default_stashes = worktrees / ".goalflight-seat-stash"
+    ring_stashes = worktrees / "controller-a" / ".goalflight-seat-stash"
+    old = default_stashes / "s-1-old-dispatch-20261011T185959.000000Z"
+    old_format = default_stashes / "s-3-20261011T185957.000000Z-old-format"
+    recent = ring_stashes / "s-2-recent-dispatch-20261011T190001.000000Z"
+    custom_seat = tmp_path / "configured-worktree-root" / "s-7"
+    custom_stash = (
+        custom_seat.parent
+        / ".goalflight-seat-stash"
+        / "s-7-custom-owner-20261011T185958.000000Z"
+    )
+    malformed = default_stashes / "keep-this"
+    old.mkdir(parents=True)
+    old_format.mkdir()
+    recent.mkdir(parents=True)
+    custom_stash.mkdir(parents=True)
+    malformed.mkdir()
+    cutoff = NOW.timestamp() - dt.timedelta(hours=24).total_seconds()
+    os.utime(old, (cutoff - 1, cutoff - 1))
+    os.utime(old_format, (cutoff - 1, cutoff - 1))
+    os.utime(recent, (cutoff + 1, cutoff + 1))
+    os.utime(custom_stash, (cutoff - 1, cutoff - 1))
+
+    lock_held = False
+    pruned_while_locked: list[bool] = []
+
+    @contextmanager
+    def hold_mutation_lock(_project_root: Path, *, deadline: float | None = None):
+        nonlocal lock_held
+        lock_held = True
+        try:
+            yield lambda: None
+        finally:
+            lock_held = False
+
+    real_rmtree = reaper.shutil.rmtree
+
+    def record_locked_rmtree(path, *args, **kwargs):
+        pruned_while_locked.append(lock_held)
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "_hold_worktree_mutation_lock", hold_mutation_lock
+    )
+    monkeypatch.setattr(reaper.shutil, "rmtree", record_locked_rmtree)
+
+    errors: list[str] = []
+    pruned = reaper._prune_seat_payload_stashes(
+        {project}, now=NOW, deadline=None, errors=errors,
+        worktree_paths_by_root={project: {custom_seat}},
+    )
+
+    assert pruned == 3
+    assert not old.exists()
+    assert not old_format.exists()
+    assert not custom_stash.exists()
+    assert recent.is_dir()
+    assert malformed.is_dir()
+    assert pruned_while_locked == [True, True, True]
+    assert errors == []
+
+
 def test_sweep_prunes_remint_archives_and_keeps_newest_and_unparseable(
     tmp_path: Path, monkeypatch,
 ) -> None:
@@ -9889,6 +10316,56 @@ def test_sweep_prunes_remint_archives_and_keeps_newest_and_unparseable(
     assert newest.is_dir()
     assert unparseable.is_dir()
     assert result["remint_archives_pruned"] == 2
+
+
+def test_remint_archive_cap_across_projects_protects_recent_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, _, _, pool = _remint_archive_sweep_fixture(tmp_path, monkeypatch)
+    now = dt.datetime.now(dt.timezone.utc)
+    snapshots = []
+    for project, minutes in (("one", 180), ("two", 90), ("two", 40), ("two", 10)):
+        repo = tmp_path / project
+        repo.mkdir(exist_ok=True)
+        seat = repo / "worktrees" / ("s-1" if minutes >= 90 else "s-2")
+        slot = pool._remint_archive_slot_root(repo, seat)
+        snapshot = slot / (now - dt.timedelta(minutes=minutes)).strftime("%Y%m%dT%H%M%S.%fZ")
+        _seed_remint_archive(snapshot, repo, seat)
+        (snapshot / "data").write_bytes(b"x" * 1024)
+        snapshots.append(snapshot)
+    oldest, second, recent, newest = snapshots
+    monkeypatch.setattr(pool, "REMINT_ARCHIVE_MAX_BYTES", sum(
+        file.stat().st_size for snapshot in snapshots[1:] for file in snapshot.iterdir()
+    ))
+    projects = {tmp_path / "one", tmp_path / "two"}
+    assert reaper._prune_remint_archive_fleet(projects, deadline=None, errors=[]) == 1
+    assert not oldest.exists() and second.exists()
+    monkeypatch.setattr(pool, "REMINT_ARCHIVE_MAX_BYTES", 0)
+    assert reaper._prune_remint_archive_fleet(projects, deadline=None, errors=[]) == 1
+    assert not second.exists() and recent.exists() and newest.exists()
+
+
+@pytest.mark.parametrize("reason", ["unregistered", "locked", "pending"])
+def test_remint_archive_cap_skips_ineligible_oldest(tmp_path: Path, monkeypatch, reason):
+    _, _, project, pool = _remint_archive_sweep_fixture(tmp_path, monkeypatch)
+    other = tmp_path / "unknown" if reason == "unregistered" else project
+    other.mkdir(exist_ok=True)
+    seat = other / "worktrees" / "s-1"
+    idle = project / "worktrees" / "s-2"
+    oldest = pool._remint_archive_slot_root(other, seat) / "20000101T000000.000000Z"
+    newer = pool._remint_archive_slot_root(project, idle) / "20000102T000000.000000Z"
+    for path, repo, checkout, gib in ((oldest, other, seat, 18), (newer, project, idle, 9)):
+        _seed_remint_archive(path, repo, checkout)
+        with (path / "payload").open("wb") as stream:
+            stream.truncate(gib * 1024**3)
+
+    if reason == "pending":
+        pool._remint_stash_root(seat).mkdir(parents=True)
+    with pool.worktree_lock_path_for_path(project, project / "worktrees" / "s-1").open("r+") as lock:
+        if reason == "locked":
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        assert reaper._prune_remint_archive_fleet({project}, deadline=None, errors=[]) == 1
+    assert oldest.exists() and not newer.exists()
 
 
 def test_sweep_skips_remint_archives_when_repository_root_is_unknown(
@@ -10444,7 +10921,7 @@ def test_sweep_logs_and_counts_pool_and_seat_dedupe_errors(
 ) -> None:
     homes, ledger, _dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
     project = tmp_path / "project"
-    (project / ".git").mkdir(parents=True)
+    subprocess.run(["git", "init", "--quiet", str(project)], check=True)
     monkeypatch.setattr(reaper, "_project_roots", lambda _records, _errors, **_kwargs: {project})
     monkeypatch.setattr(reaper, "_expire_trace_archives", lambda _root, **_kwargs: 0)
     monkeypatch.setattr(reaper, "_prune_task_store_snapshots", lambda: 0)
@@ -10479,9 +10956,10 @@ def test_sweep_logs_and_counts_pool_and_seat_dedupe_errors(
         reaper, "run_retention_sweep", lambda **_kwargs: {"ran": True, **body}
     )
 
-    assert reaper.main(["--delete", "--json"]) == 0
+    assert reaper.main(["--delete", "--json"]) == 1
 
     logged = capsys.readouterr().err
+    assert "INCOMPLETE" in logged
     assert "errors=2" in logged
     assert all(f"retention sweep cleanup error: {error}" in logged for error in errors)
 
@@ -10490,7 +10968,7 @@ def test_retention_runs_before_read_only_and_gc_and_stamps_cooldown(tmp_path: Pa
     homes, ledger, _dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
     roots = {tmp_path / "project-a", tmp_path / "project-b"}
     for root in roots:
-        (root / ".git").mkdir(parents=True)
+        subprocess.run(["git", "init", "--quiet", str(root)], check=True)
     ordered_roots = sorted(roots, key=os.fspath)
     events = []
 
@@ -10919,7 +11397,7 @@ def test_sweep_deadline_kills_git_descendant_and_releases_flock(tmp_path: Path) 
             "--delete", "--homes-dir", str(homes), "--ledger-dir", str(ledger),
         ])
         elapsed = time.monotonic() - started
-        assert status == 0
+        assert status == 1
         assert first.get("ran") is True
         assert first.get("deadline_reached") is True, first
         assert first.get("deadline_skipped")
@@ -10976,6 +11454,7 @@ def test_sweep_deadline_kills_git_descendant_and_releases_flock(tmp_path: Path) 
     stderr = stderr_path.read_text()
 
     assert child.returncode == 0, f"stdout={stdout}\nstderr={stderr}"
+    assert "INCOMPLETE" in stderr
     assert '"second_sweep_ran": true' in stdout
 
 
@@ -11344,6 +11823,7 @@ def _run_codex_maintenance(
     final_checks: bool = False,
     deadline: float | None = None,
     awake_age_by_home: dict[str, float | None] | None = None,
+    cursor_path: Path | None = None,
 ) -> dict:
     inventory = reaper._complete_record_inventory(ledger)
     assert inventory is not None
@@ -11355,6 +11835,7 @@ def _run_codex_maintenance(
         final_checks=final_checks,
         awake_age_by_home=awake_age_by_home,
         deadline=deadline,
+        cursor_path=cursor_path,
     )
 
 
@@ -12655,7 +13136,7 @@ def test_codex_home_does_not_delete_an_unmapped_home(
 ) -> None:
     homes, ledger, _dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
     home = _home(homes, "unmapped-home")
-    _set_home_creation_age(monkeypatch, home, (NOW - dt.timedelta(hours=23)).timestamp())
+    _set_home_creation_age(monkeypatch, home, (NOW - dt.timedelta(hours=5)).timestamp())
 
     report = _run_codex_maintenance(homes, ledger, delete=True)
 
@@ -12672,7 +13153,7 @@ def test_codex_home_dry_run_histogram_covers_all_homes_and_sizes(
     )
     unmapped_home = _home(homes, "histogram-unmapped")
     _set_home_creation_age(
-        monkeypatch, unmapped_home, (NOW - dt.timedelta(hours=23)).timestamp(),
+        monkeypatch, unmapped_home, (NOW - dt.timedelta(hours=5)).timestamp(),
     )
     inventory = reaper._complete_record_inventory(ledger)
     assert inventory is not None
@@ -12916,15 +13397,16 @@ def test_codex_home_reclaim_precedes_scan_but_incomplete_scan_blocks_artifacts(
         "home_inventory": 20.0,
         "grok_archive": 10.0,
     }
-    home_deadlines: list[float] = []
+    home_deadlines: list[float | None] = []
     scan_deadlines: list[float] = []
     monkeypatch.setattr(reaper.time, "monotonic", lambda: clock[0])
     real_home_maintenance = reaper._run_codex_home_maintenance
 
     def overrun_home_budget(**kwargs):
         home_deadlines.append(kwargs["deadline"])
+        assert kwargs["deadline"] is None
         report = real_home_maintenance(**kwargs)
-        clock[0] = kwargs["deadline"] + 0.1
+        clock[0] = 1300.1
         return report
 
     monkeypatch.setattr(reaper, "_run_codex_home_maintenance", overrun_home_budget)
@@ -12932,7 +13414,7 @@ def test_codex_home_reclaim_precedes_scan_but_incomplete_scan_blocks_artifacts(
 
     def incomplete_census(*_args, scan_status=None, **_kwargs):
         scan_deadlines.append(_kwargs["deadline"])
-        assert clock[0] > home_deadlines[0], "artifact scan must run after the home budget expires"
+        assert clock[0] > 1300.0, "artifact scan must run after the home reservation"
         assert not home.exists(), "home reclaim must run before the artifact census"
         assert scan_status is not None
         scan_status["complete"] = False
@@ -12951,7 +13433,7 @@ def test_codex_home_reclaim_precedes_scan_but_incomplete_scan_blocks_artifacts(
     )
 
     assert not home.exists()
-    assert home_deadlines == [1300.0]
+    assert home_deadlines == [None]
     assert scan_deadlines == [1350.1]
     assert tail.is_file()
     assert not Path(str(tail) + ".gz").exists()
@@ -13076,7 +13558,7 @@ def test_home_phase_precedes_bounded_artifact_rollout_scan(
 
     clock = [1000.0]
     scanned_entries = []
-    home_available_seconds = []
+    home_deadlines = []
     rollout_deadlines = []
     monkeypatch.setattr(reaper.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(
@@ -13119,7 +13601,7 @@ def test_home_phase_precedes_bounded_artifact_rollout_scan(
     real_home_maintenance = reaper._run_codex_home_maintenance
 
     def track_home_slice(**kwargs):
-        home_available_seconds.append(kwargs["deadline"] - clock[0])
+        home_deadlines.append(kwargs["deadline"])
         return real_home_maintenance(**kwargs)
 
     monkeypatch.setattr(reaper, "_run_codex_home_maintenance", track_home_slice)
@@ -13137,11 +13619,11 @@ def test_home_phase_precedes_bounded_artifact_rollout_scan(
     )
 
     assert len(scanned_entries) == 1, (
-        scanned_entries, rollout_deadlines, clock[0], home_available_seconds,
+        scanned_entries, rollout_deadlines, clock[0], home_deadlines,
     )
     assert rollout_deadlines == [1050.0]
     assert clock[0] == 1130.0
-    assert home_available_seconds == [300.0]
+    assert home_deadlines == [None]
     assert not home.exists(), result["artifacts"]["codex_home_maintenance"]["kept_reasons"]
     assert result["artifacts"]["codex_home_maintenance"]["deleted_count"] == 1
 
@@ -13192,7 +13674,7 @@ def test_artifact_scan_stops_at_slice_during_large_directory_inventory(
     assert status == {"complete": False}
 
 
-def test_partial_total_does_not_suppress_measured_eligible_deletions(
+def test_partial_total_keeps_budget_eligible_artifacts(
     tmp_path: Path, monkeypatch,
 ) -> None:
     homes, ledger, dispatch, pidfiles = _fixture_tree(tmp_path, monkeypatch)
@@ -13217,13 +13699,16 @@ def test_partial_total_does_not_suppress_measured_eligible_deletions(
 
     report = _run(homes, ledger, dispatch, pidfiles, delete=True)
 
-    assert not prompt.exists()
+    assert prompt.exists()
     assert report["budget_measurable"] is False
     assert report["budget_met"] is False
-    assert report["deleted_count"] == 1
+    assert report["deleted_count"] == 0
+    assert report["kept_reasons"]["budget_unmeasurable"] == 1
+    assert report["deletion_stop_reason"] == "budget_unmeasurable"
+    assert "could not be measured" in report["budget_error"]
 
 
-def test_deadline_skipped_home_inventory_is_unmeasured_and_still_reclaims(
+def test_sweep_deadline_does_not_skip_home_inventory_or_cleanup(
     tmp_path: Path, monkeypatch,
 ) -> None:
     homes, ledger, dispatch, pidfiles = _fixture_tree(tmp_path, monkeypatch)
@@ -13234,7 +13719,7 @@ def test_deadline_skipped_home_inventory_is_unmeasured_and_still_reclaims(
     )
     remaining = _home(homes, "deadline-home-left-unmeasured")
     _set_home_creation_age(
-        monkeypatch, remaining, (NOW - dt.timedelta(hours=23)).timestamp(),
+        monkeypatch, remaining, (NOW - dt.timedelta(hours=5)).timestamp(),
     )
     clock = [1000.0]
     sweep_deadline = clock[0] + 100.0
@@ -13248,14 +13733,14 @@ def test_deadline_skipped_home_inventory_is_unmeasured_and_still_reclaims(
 
     real_home_maintenance = reaper._run_codex_home_maintenance
 
-    def reclaim_then_expire_home_phase(**kwargs):
-        report = real_home_maintenance(**kwargs)
-        clock[0] = sweep_deadline - 5.0
-        return report
+    def continue_after_sweep_deadline(**kwargs):
+        assert kwargs["deadline"] is None
+        clock[0] = sweep_deadline + 5.0
+        return real_home_maintenance(**kwargs)
 
     monkeypatch.setattr(reaper, "_scan_dispatch_artifacts", complete_artifact_scan)
     monkeypatch.setattr(
-        reaper, "_run_codex_home_maintenance", reclaim_then_expire_home_phase,
+        reaper, "_run_codex_home_maintenance", continue_after_sweep_deadline,
     )
 
     report = reaper._run_dispatch_retention(
@@ -13267,8 +13752,8 @@ def test_deadline_skipped_home_inventory_is_unmeasured_and_still_reclaims(
     assert not eligible.exists()
     assert remaining.is_dir()
     assert report["codex_home_maintenance"]["deleted_count"] == 1
-    assert report["budget_measurable"] is False
-    assert report["budget_met"] is False
+    assert report["budget_measurable"] is True
+    assert report["budget_met"] is True
 
 
 def test_complete_artifact_census_uses_live_recorded_path_references(
@@ -13332,7 +13817,7 @@ def test_complete_artifact_census_uses_live_recorded_path_references(
 
     assert report["deadline_skipped"] == []
     assert not scratch.exists()
-    assert report["scratch_deleted_count"] == 1
+    assert report["deleted_count"] == 1
     assert not eligible_tail.exists()
     assert Path(str(eligible_tail) + ".gz").exists()
     assert compressed == [eligible_tail]
@@ -13583,10 +14068,11 @@ def test_complete_scan_eligibility_matches_production(
     assert tail_decisions[os.path.abspath(shared_tail)]["class"] == "skipped_live"
     assert live_id in tail_decisions[os.path.abspath(shared_tail)]["refs"]
 
-    cursor_path = goalflight_ledger.state_dir() / "dispatch-codex-home-retention.cursor"
+    legacy_cursor_path = goalflight_ledger.state_dir() / "dispatch-codex-home-retention.cursor"
+    candidate_cursor_path = goalflight_ledger.state_dir() / "homes-retention-cursor.json"
 
-    def run_cursor_capture(module):
-        cursor_path.write_text(home_ids[0] + "\n", encoding="utf-8")
+    def run_cursor_capture(module, cursor_path, cursor_value):
+        cursor_path.write_text(cursor_value, encoding="utf-8")
         traversal = []
 
         def stop_before_removal(home, **kwargs):
@@ -13605,13 +14091,29 @@ def test_complete_scan_eligibility_matches_production(
             records_complete=True, now=NOW, identity_probe=identity_probe,
             delete=True, process_snapshot=[], dispatch_dir=dispatch,
             cwd_snapshot=[],
+            **({"cursor_path": cursor_path} if module is reaper else {}),
         )
-        return tuple(traversal), cursor_path.read_text(encoding="utf-8").strip()
+        cursor_text = (
+            cursor_path.read_text(encoding="utf-8").strip()
+            if cursor_path.exists() else None
+        )
+        cursor = (
+            json.loads(cursor_text)
+            if cursor_text and cursor_text.startswith("{") else cursor_text
+        )
+        return tuple(traversal), cursor
 
-    production_cursor = run_cursor_capture(production)
-    candidate_cursor = run_cursor_capture(reaper)
+    production_cursor = run_cursor_capture(
+        production, legacy_cursor_path, home_ids[0] + "\n",
+    )
+    candidate_cursor = run_cursor_capture(
+        reaper, candidate_cursor_path,
+        json.dumps({"root": os.path.realpath(homes), "remaining": [home_ids[0]]}),
+    )
     assert production_cursor == ((home_ids[1], home_ids[0]), home_ids[0])
-    assert candidate_cursor == ((home_ids[0], home_ids[1]), home_ids[0])
+    assert candidate_cursor == (
+        (home_ids[0],), {"root": os.path.realpath(homes), "remaining": []},
+    )
 
 
 def test_low_space_partial_home_inventory_reclaims_oldest_eligible_homes(
@@ -13819,7 +14321,8 @@ def test_saturated_retention_tick_runs_every_phase_after_inventory_deadline(
 
     def record_home_maintenance(*args, **kwargs):
         phase_events.append(("home", time.monotonic(), kwargs["deadline"]))
-        clock[0] = kwargs["deadline"] + 0.1
+        assert kwargs["deadline"] is None
+        clock[0] = 400.1
         return {
             "deleted_count": 0, "deleted_bytes": 0,
             "would_delete_count": 0, "would_delete_bytes": 0,
@@ -13833,8 +14336,9 @@ def test_saturated_retention_tick_runs_every_phase_after_inventory_deadline(
     def record_home_snapshot(path, **kwargs):
         if path == home:
             phase_events.append(("home_inventory", time.monotonic(), kwargs["deadline"]))
+            assert kwargs["deadline"] is None
             result = real_tree_snapshot(path, **kwargs)
-            clock[0] = kwargs["deadline"]
+            clock[0] = 550.8
             return result
         return real_tree_snapshot(path, **kwargs)
 
@@ -13872,15 +14376,14 @@ def test_saturated_retention_tick_runs_every_phase_after_inventory_deadline(
         "home", "scratch_retention", "inventory", "candidate", "delete",
         "home_inventory", "grok",
     ]
-    assert phase_events[0] == ("home", 100.0, 400.0)
+    assert phase_events[0] == ("home", 100.0, None)
     assert phase_events[1] == ("scratch_retention", 400.1, 470.1)
     assert phase_events[2] == ("inventory", 400.1, 450.1)
     assert phase_events[3][0] == "candidate"
     assert phase_events[3][1:] == pytest.approx((450.2, 505.2))
-    assert phase_events[5] == ("home_inventory", 530.8, 550.8)
+    assert phase_events[5] == ("home_inventory", 530.8, None)
     assert phase_events[6] == ("grok", 550.8, 560.8)
     assert phase_events[3][1] < phase_events[3][2]
-    assert phase_events[5][1] < phase_events[5][2]
     assert phase_events[6][1] < phase_events[6][2]
     assert report["phase_timings"]["candidate_selection"] >= 0
 
@@ -13980,7 +14483,7 @@ def test_scratch_and_tail_share_one_size_ordered_deletion_pass(
         delete=True, dispatch_gc_apply=True,
     )
 
-    assert report["scratch_deleted_count"] == 1
+    assert report["deleted_count"] == 1
     assert order == ["scratch", "tail"]
     assert not scratch.exists()
     assert Path(str(tail) + ".gz").is_file()
@@ -14160,10 +14663,10 @@ def test_incomplete_scratch_census_deletes_verified_scratch_only(
     )
     assert tail.is_file()
     assert not Path(str(tail) + ".gz").exists()
-    assert apply_report["scratch_deleted_count"] == dry_report["dispatch_gc"][
+    assert apply_report["deleted_count"] == dry_report["dispatch_gc"][
         "classes"
     ]["would_remove"]["count"]
-    assert apply_report["scratch_deleted_count"] == 1
+    assert apply_report["deleted_count"] == 1
 
 
 def test_slow_home_inventory_does_not_consume_artifact_census_slice(
@@ -14206,7 +14709,7 @@ def test_slow_home_inventory_does_not_consume_artifact_census_slice(
     assert report["phase_timings"]["artifact_scan"] < 0.08
 
 
-def test_zero_home_budget_skips_inventory_and_archive_loading(
+def test_expired_sweep_deadline_does_not_skip_home_inventory(
     tmp_path: Path, monkeypatch,
 ) -> None:
     homes, ledger, dispatch, pidfiles = _fixture_tree(tmp_path, monkeypatch)
@@ -14215,10 +14718,15 @@ def test_zero_home_budget_skips_inventory_and_archive_loading(
         reaper, "_run_grok_orphan_archive",
         lambda **_kwargs: pytest.fail("Grok archive loading must be skipped"),
     )
-    monkeypatch.setattr(
-        reaper, "_tree_snapshot",
-        lambda *_args, **_kwargs: pytest.fail("home inventory must be skipped"),
-    )
+    tree_calls = []
+    real_tree_snapshot = reaper._tree_snapshot
+
+    def record_tree_snapshot(path, **kwargs):
+        tree_calls.append(path)
+        assert kwargs["deadline"] is None
+        return real_tree_snapshot(path, **kwargs)
+
+    monkeypatch.setattr(reaper, "_tree_snapshot", record_tree_snapshot)
 
     report = reaper._run_dispatch_retention(
         homes_dir=homes, ledger_dir=ledger, dispatch_dir=dispatch,
@@ -14227,10 +14735,8 @@ def test_zero_home_budget_skips_inventory_and_archive_loading(
         deadline=time.monotonic() - 1.0,
     )
 
-    assert report["phase_timings"]["home_inventory"] == 0.0
-    assert report["codex_home_maintenance"]["skipped_reason"] == (
-        "home maintenance budget exhausted"
-    )
+    assert tree_calls and all(path == homes / "zero-budget-home" for path in tree_calls)
+    assert "skipped_reason" not in report["codex_home_maintenance"]
 
 
 def test_codex_home_reclaims_terminal_lineage_past_retention_window(
@@ -14392,7 +14898,7 @@ def test_dispatch_cleanup_hold_keeps_24_hour_scratch_then_unheld_sweep_removes_i
     )
 
     assert not scratch.exists()
-    assert unheld_report["scratch_deleted_count"] == 1
+    assert unheld_report["deleted_count"] == 1
 
 
 @pytest.mark.parametrize(
@@ -14441,7 +14947,7 @@ def test_dispatch_cleanup_hold_applies_at_both_scratch_idle_floors(
     )
 
     assert not scratch.exists()
-    assert unheld_report["scratch_deleted_count"] == 1
+    assert unheld_report["deleted_count"] == 1
 
 
 @pytest.mark.parametrize("hold_spelling", ["name", "trailing-path"], ids=["scratch-name", "scratch-path-trailing-slash"])
@@ -14471,7 +14977,7 @@ def test_dispatch_cleanup_hold_matches_scratch_name_or_path_with_trailing_slash(
     )
 
     assert not scratch.exists()
-    assert unheld_report["scratch_deleted_count"] == 1
+    assert unheld_report["deleted_count"] == 1
 
 
 def test_dispatch_cleanup_hold_on_chain_member_keeps_parent_scratch(
@@ -14504,7 +15010,7 @@ def test_dispatch_cleanup_hold_on_chain_member_keeps_parent_scratch(
     )
 
     assert not scratch.exists()
-    assert unheld_report["scratch_deleted_count"] == 1
+    assert unheld_report["deleted_count"] == 1
 
 
 def test_dispatch_cleanup_hold_keeps_tombstoned_scratch_until_unheld(
@@ -15168,7 +15674,7 @@ def test_codex_home_retention_uses_latest_terminal_activity(
     tmp_path: Path, monkeypatch,
 ) -> None:
     homes, ledger, home, record = _codex_maintenance_fixture(tmp_path, monkeypatch)
-    record["ended_at"] = (NOW - dt.timedelta(hours=12)).isoformat().replace("+00:00", "Z")
+    record["ended_at"] = (NOW - dt.timedelta(hours=5)).isoformat().replace("+00:00", "Z")
     ledger_path = ledger / f"{reaper.goalflight_compat.safe_dispatch_filename(home.name)}.json"
     ledger_path.write_text(json.dumps(record), encoding="utf-8")
 
@@ -15855,6 +16361,7 @@ def test_missing_record_home_accepts_dead_sidecar_identity(
         }),
         encoding="utf-8",
     )
+    _set_tree_mtime(dispatch / f"{home.name}.status.json", (NOW - dt.timedelta(days=2)).timestamp())
     import goalflight_worktree_pool
     monkeypatch.setattr(goalflight_worktree_pool, "_process_cwd_snapshot", lambda **_kwargs: [])
     deadline = time.monotonic() + 5
@@ -15885,7 +16392,7 @@ def test_missing_record_home_accepts_dead_sidecar_identity(
     assert direct_probe_pids == [(987654321, deadline)]
 
 
-def test_missing_record_home_keeps_unknown_sidecar_identity(
+def test_missing_record_home_uses_dates_for_unknown_sidecar_identity(
     tmp_path: Path, monkeypatch,
 ) -> None:
     homes, ledger, dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
@@ -15902,13 +16409,13 @@ def test_missing_record_home_keeps_unknown_sidecar_identity(
         }),
         encoding="utf-8",
     )
+    _set_tree_mtime(dispatch / f"{home.name}.status.json", (NOW - dt.timedelta(days=2)).timestamp())
     gate = reaper._codex_home_eligibility(
         home, records=[], by_id={}, records_complete=True, now=NOW,
         identity_probe=lambda _record: (False, "identity_probe_error"),
         dispatch_dir=dispatch, cwd_snapshot=[], scan_tree=False,
     )
-    assert not gate["eligible"]
-    assert gate["reason"] == "worker_identity_unknown"
+    assert gate["eligible"], gate
 
 
 def test_missing_record_home_counts_post_creation_file_write_as_activity(
@@ -15948,13 +16455,13 @@ def test_missing_record_home_counts_post_creation_file_write_as_activity(
 @pytest.mark.parametrize(
     ("birth_age", "journal_age", "expected"),
     [
-        (dt.timedelta(days=10), dt.timedelta(hours=1), "missing_record_home_too_recent"),
+        (dt.timedelta(days=10), dt.timedelta(hours=1), "awake_age_unknown"),
         (dt.timedelta(hours=1), dt.timedelta(days=10), "missing_record_home_too_recent"),
         (None, dt.timedelta(days=10), "awake_age_unknown"),
-        (None, None, "missing_record_age_unknown"),
+        (None, None, "awake_age_unknown"),
     ],
 )
-def test_missing_record_home_uses_newest_reliable_creation_evidence(
+def test_missing_record_home_uses_disk_dates_for_age_instead_of_journal_dates(
     tmp_path: Path, monkeypatch, birth_age: dt.timedelta | None,
     journal_age: dt.timedelta | None, expected: str,
 ) -> None:
@@ -15971,8 +16478,17 @@ def test_missing_record_home_uses_newest_reliable_creation_evidence(
         _set_home_creation_age(monkeypatch, home, birth_time)
     project = _ledger.parent / "test-project"
     _write_project_registry([project])
+    (dispatch / f"{home.name}.status.json").write_text(
+        json.dumps({"dispatch_id": home.name, "project_root": str(project)}),
+        encoding="utf-8",
+    )
+    _set_tree_mtime(dispatch / f"{home.name}.status.json", (NOW - dt.timedelta(days=2)).timestamp())
     import goalflight_journal
     import goalflight_worktree_pool
+    monkeypatch.setattr(
+        reaper, "_journal_root_for_read",
+        lambda _root: ("ready", project, project / "journal.sqlite"),
+    )
     prepared_at = (
         (NOW - journal_age).isoformat().replace("+00:00", "Z")
         if journal_age is not None else None
@@ -16173,7 +16689,7 @@ def test_missing_record_postboot_activity_keeps_seven_day_fallback(
         assert gate["reason"] == "missing_record_home_too_recent"
 
 
-def test_missing_record_keeps_activity_evidence_after_boot(
+def test_missing_record_recent_journal_does_not_override_preboot_tree_dates(
     tmp_path: Path, monkeypatch,
 ) -> None:
     homes, ledger, dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
@@ -16189,8 +16705,17 @@ def test_missing_record_keeps_activity_evidence_after_boot(
     )
     project = ledger.parent / "test-project"
     _write_project_registry([project])
+    (dispatch / f"{home.name}.status.json").write_text(
+        json.dumps({"dispatch_id": home.name, "project_root": str(project)}),
+        encoding="utf-8",
+    )
+    _set_tree_mtime(dispatch / f"{home.name}.status.json", (NOW - dt.timedelta(days=2)).timestamp())
     import goalflight_journal
     import goalflight_worktree_pool
+    monkeypatch.setattr(
+        reaper, "_journal_root_for_read",
+        lambda _root: ("ready", project, project / "journal.sqlite"),
+    )
     prepared_at = (NOW - dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
     monkeypatch.setattr(
         goalflight_worktree_pool, "_bounded_journal_attempt_evidence",
@@ -16206,8 +16731,7 @@ def test_missing_record_keeps_activity_evidence_after_boot(
         check_open=False, scan_tree=False, tree_snapshot=snapshot,
     )
 
-    assert not gate["eligible"]
-    assert gate["reason"] == "missing_record_home_too_recent"
+    assert gate["eligible"], gate
 
 
 @pytest.mark.parametrize("unreadable", ["boot", "uptime"])
@@ -16239,7 +16763,7 @@ def test_missing_record_unreadable_boot_or_uptime_keeps_seven_day_rule(
 
 @pytest.mark.parametrize(
     ("blocker", "expected"),
-    [("live", "worker_identity_unknown"), ("held", "held"),
+    [("live", "live_worker"), ("held", "held"),
      ("pending", "pending_resume")],
 )
 def test_preboot_missing_record_still_obeys_live_hold_and_resume_guards(
@@ -16267,6 +16791,7 @@ def test_preboot_missing_record_still_obeys_live_hold_and_resume_guards(
             }),
             encoding="utf-8",
         )
+        _set_tree_mtime(dispatch / f"{home.name}.status.json", (NOW - dt.timedelta(days=2)).timestamp())
         identity_probe = lambda _record: (True, "live")
     elif blocker == "held":
         (homes.parent / "cleanup-holds.txt").write_text(home.name + "\n", encoding="utf-8")
@@ -16296,7 +16821,17 @@ def test_missing_record_sweep_runs_proofs_before_no_identity_boot_block(
     _set_tree_mtime(home, old)
     _set_home_creation_age(monkeypatch, home, old)
     _write_project_registry([tmp_path])
+    (dispatch / f"{home.name}.status.json").write_text(
+        json.dumps({"dispatch_id": home.name, "project_root": str(tmp_path)}),
+        encoding="utf-8",
+    )
+    _set_tree_mtime(dispatch / f"{home.name}.status.json", (NOW - dt.timedelta(days=2)).timestamp())
     import goalflight_worktree_pool
+
+    monkeypatch.setattr(
+        reaper, "_journal_root_for_read",
+        lambda raw: ("ready", Path(raw), Path(raw) / "journal.sqlite"),
+    )
 
     journal_checks = []
     monkeypatch.setattr(
@@ -16344,7 +16879,189 @@ def test_missing_record_sweep_runs_proofs_before_no_identity_boot_block(
     ) == maintenance["home_count"] == 1
 
 
-def test_missing_record_home_keeps_live_journal_attempt(
+def test_missing_record_home_uses_status_owner_project_journal(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    homes, _ledger, dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
+    home = homes / "missing-record-owner-journal"
+    home.mkdir(mode=0o700)
+    old = (NOW - dt.timedelta(days=10)).timestamp()
+    _set_tree_mtime(home, old)
+    _set_home_creation_age(monkeypatch, home, old)
+    owner = tmp_path / "owner-project"
+    other = tmp_path / "other-project"
+    (dispatch / f"{home.name}.status.json").write_text(
+        json.dumps({"dispatch_id": home.name, "project_root": str(owner)}),
+        encoding="utf-8",
+    )
+    _set_tree_mtime(dispatch / f"{home.name}.status.json", (NOW - dt.timedelta(days=2)).timestamp())
+    calls = []
+    import goalflight_journal
+    import goalflight_worktree_pool
+
+    monkeypatch.setattr(
+        reaper, "_journal_root_for_read",
+        lambda raw: ("ready", Path(raw), Path(raw) / "journal.sqlite"),
+    )
+    monkeypatch.setattr(
+        reaper, "_read_project_registry_strict",
+        lambda: pytest.fail("known owner must bypass the project registry"),
+    )
+    monkeypatch.setattr(
+        goalflight_worktree_pool, "_bounded_journal_attempt_evidence",
+        lambda root, dispatch_id, **_kwargs: (
+            calls.append((root, dispatch_id))
+            or (goalflight_journal.ATTEMPT_TERMINAL, None, False,
+                (NOW - dt.timedelta(days=10)).isoformat())
+        ),
+    )
+
+    gate = reaper._codex_home_eligibility(
+        home, records=[], by_id={}, records_complete=True, now=NOW,
+        identity_probe=_dead, dispatch_dir=dispatch, cwd_snapshot=[],
+        check_open=False, scan_tree=False,
+        awake_age_by_home={home.name: 10 * 86400},
+    )
+
+    assert gate["eligible"], gate
+    assert calls == [(owner, home.name)]
+    assert other not in [root for root, _dispatch_id in calls]
+
+
+def test_vanished_registry_root_is_missing_for_home_attempt(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    homes, _ledger, dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
+    home = homes / "missing-record-vanished-project"
+    home.mkdir(mode=0o700)
+    old = (NOW - dt.timedelta(days=10)).timestamp()
+    _set_tree_mtime(home, old)
+    _set_home_creation_age(monkeypatch, home, old)
+    vanished = tmp_path / "removed-project"
+    monkeypatch.setattr(
+        reaper, "_read_project_registry_strict",
+        lambda: [{"project_root": str(vanished)}],
+    )
+
+    gate = reaper._codex_home_eligibility(
+        home, records=[], by_id={}, records_complete=True, now=NOW,
+        identity_probe=_dead, dispatch_dir=dispatch, cwd_snapshot=[],
+        check_open=False, scan_tree=False,
+        awake_age_by_home={home.name: 10 * 86400},
+    )
+
+    assert gate["eligible"], gate
+
+
+def test_existing_project_without_journal_is_missing_for_home_attempt(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    homes, ledger, dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
+    home = homes / "missing-record-project-without-journal"
+    home.mkdir(mode=0o700)
+    old = (NOW - dt.timedelta(days=10)).timestamp()
+    _set_tree_mtime(home, old)
+    _set_home_creation_age(monkeypatch, home, old)
+    project = ledger.parent / "test-project"
+    (dispatch / f"{home.name}.status.json").write_text(
+        json.dumps({"dispatch_id": home.name, "project_root": str(project)}),
+        encoding="utf-8",
+    )
+    _set_tree_mtime(dispatch / f"{home.name}.status.json", (NOW - dt.timedelta(days=2)).timestamp())
+
+    gate = reaper._codex_home_eligibility(
+        home, records=[], by_id={}, records_complete=True, now=NOW,
+        identity_probe=_dead, dispatch_dir=dispatch, cwd_snapshot=[],
+        check_open=False, scan_tree=False,
+        awake_age_by_home={home.name: 10 * 86400},
+    )
+
+    assert gate["eligible"], gate
+
+
+def test_unreadable_existing_owner_journal_falls_through_to_dates(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    homes, ledger, dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
+    home = homes / "missing-record-unreadable-owner-journal"
+    home.mkdir(mode=0o700)
+    old = (NOW - dt.timedelta(days=10)).timestamp()
+    _set_tree_mtime(home, old)
+    _set_home_creation_age(monkeypatch, home, old)
+    project = ledger.parent / "test-project"
+    import goalflight_journal
+
+    journal_path = goalflight_journal.resolve_journal_path(project)
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    journal_path.write_bytes(b"not a sqlite journal")
+    (dispatch / f"{home.name}.status.json").write_text(
+        json.dumps({"dispatch_id": home.name, "project_root": str(project)}),
+        encoding="utf-8",
+    )
+    _set_tree_mtime(dispatch / f"{home.name}.status.json", (NOW - dt.timedelta(days=2)).timestamp())
+
+    gate = reaper._codex_home_eligibility(
+        home, records=[], by_id={}, records_complete=True, now=NOW,
+        identity_probe=_dead, dispatch_dir=dispatch, cwd_snapshot=[],
+        check_open=False, scan_tree=False,
+        awake_age_by_home={home.name: 10 * 86400},
+    )
+
+    assert gate["eligible"], gate
+
+
+def test_fallback_reads_each_registered_journal_once_for_multiple_homes(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    roots = [tmp_path / "project-a", tmp_path / "project-b", tmp_path / "project-c"]
+    monkeypatch.setattr(
+        reaper, "_read_project_registry_strict",
+        lambda: [{"project_root": str(root)} for root in roots],
+    )
+    monkeypatch.setattr(
+        reaper, "_journal_root_for_read",
+        lambda raw: ("ready", Path(raw), Path(raw) / "journal.sqlite"),
+    )
+    import goalflight_journal
+
+    opened = []
+
+    class Reader:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+
+        def read_all(self, _query: str) -> list:
+            opened.append(self.root)
+            if self.root == roots[0]:
+                raise TimeoutError("slow journal")
+            if self.root == roots[1]:
+                return [
+                    ("fallback-a", str(self.root), "RUNNING", None, None,
+                     '{"pid":123,"start_token":"live"}', None),
+                ]
+            return [
+                ("fallback-b", str(roots[1]), "RUNNING", None, None,
+                 '{"pid":123,"start_token":"live"}', None),
+            ]
+
+    monkeypatch.setattr(
+        reaper.goalflight_compat, "process_identity_matches", lambda *_args: True,
+    )
+    monkeypatch.setattr(
+        goalflight_journal.Journal, "open_reader",
+        classmethod(lambda _cls, root, **_kwargs: Reader(Path(root))),
+    )
+
+    assert reaper._registered_journal_attempt_evidence(
+        {"fallback-a", "fallback-b"},
+    ) == {"fallback-a": ("RUNNING", None, True, None)}
+    assert opened == roots
+    opened.clear()
+    assert reaper._registered_journal_attempt_evidence({"fallback-b"}) == {}
+    assert opened == roots
+
+
+def test_missing_record_home_uses_dates_for_running_attempt_without_live_worker(
     tmp_path: Path, monkeypatch,
 ) -> None:
     homes, _ledger, dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
@@ -16356,13 +17073,19 @@ def test_missing_record_home_keeps_live_journal_attempt(
     (dispatch / f"{home.name}.status.json").write_text(
         json.dumps({
             "dispatch_id": home.name,
+            "project_root": str(tmp_path),
             "worker_pid": 123,
             "expected_worker_identity": {"pid": 123, "start_token": "dead"},
         }),
         encoding="utf-8",
     )
+    _set_tree_mtime(dispatch / f"{home.name}.status.json", (NOW - dt.timedelta(days=2)).timestamp())
     import goalflight_worktree_pool
     _write_project_registry([tmp_path])
+    monkeypatch.setattr(
+        reaper, "_journal_root_for_read",
+        lambda raw: ("ready", Path(raw), Path(raw) / "journal.sqlite"),
+    )
     monkeypatch.setattr(
         goalflight_worktree_pool, "_bounded_journal_attempt_evidence",
         lambda *_args, **_kwargs: ("RUNNING", None, False),
@@ -16372,15 +17095,14 @@ def test_missing_record_home_keeps_live_journal_attempt(
         identity_probe=_dead, dispatch_dir=dispatch,
         cwd_snapshot=[], scan_tree=False,
     )
-    assert not gate["eligible"]
-    assert gate["reason"] == "journal_attempt_live"
+    assert gate["eligible"], gate
 
 
 @pytest.mark.parametrize(
     ("worker_live", "expected_reason"),
-    [(True, "journal_worker_live"), (None, "journal_worker_unknown")],
+    [(True, "journal_worker_live"), (None, "candidate")],
 )
-def test_missing_record_home_blocks_terminal_journal_with_live_or_unknown_worker(
+def test_missing_record_home_blocks_journal_with_confirmed_live_worker(
     tmp_path: Path, monkeypatch, worker_live: bool | None, expected_reason: str,
 ) -> None:
     homes, _ledger, dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
@@ -16390,8 +17112,17 @@ def test_missing_record_home_blocks_terminal_journal_with_live_or_unknown_worker
     _set_tree_mtime(home, old)
     _set_home_creation_age(monkeypatch, home, old)
     _write_project_registry([tmp_path])
+    (dispatch / f"{home.name}.status.json").write_text(
+        json.dumps({"dispatch_id": home.name, "project_root": str(tmp_path)}),
+        encoding="utf-8",
+    )
+    _set_tree_mtime(dispatch / f"{home.name}.status.json", (NOW - dt.timedelta(days=2)).timestamp())
     import goalflight_journal
     import goalflight_worktree_pool
+    monkeypatch.setattr(
+        reaper, "_journal_root_for_read",
+        lambda raw: ("ready", Path(raw), Path(raw) / "journal.sqlite"),
+    )
     monkeypatch.setattr(
         goalflight_worktree_pool, "_bounded_journal_attempt_evidence",
         lambda *_args, **_kwargs: (
@@ -16405,12 +17136,12 @@ def test_missing_record_home_blocks_terminal_journal_with_live_or_unknown_worker
         cwd_snapshot=[], scan_tree=False,
     )
 
-    assert not gate["eligible"]
+    assert gate["eligible"] == (worker_live is not True)
     assert gate["reason"] == expected_reason
 
 
 @pytest.mark.parametrize("failure", ["permission_error", "invalid_json"])
-def test_missing_record_home_kept_when_project_registry_is_unreadable(
+def test_missing_record_home_uses_dates_when_project_registry_is_unreadable(
     tmp_path: Path, monkeypatch, failure: str,
 ) -> None:
     homes, ledger, dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
@@ -16441,9 +17172,7 @@ def test_missing_record_home_kept_when_project_registry_is_unreadable(
         identity_probe=_dead, delete=False, cwd_snapshot=[],
     )
 
-    assert report["would_delete_count"] == 0
-    assert report["kept_reasons"]["project_registry_unreadable"] == 1
-    assert report["reason_histogram"]["project_registry_unreadable"]["count"] == 1
+    assert report["would_delete_count"] == 1
     assert home.is_dir()
 
 
@@ -16766,7 +17495,7 @@ def test_recent_keep_ref_pinned_codex_home_stays_inside_resume_window(
         check=True, capture_output=True, text=True,
     ).stdout.strip()
     _record(
-        ledger, dispatch_id, ended_at=NOW - dt.timedelta(hours=12),
+        ledger, dispatch_id, ended_at=NOW - dt.timedelta(hours=5),
         engine="codex", codex_session_id=SESSION_A, codex_home=str(home),
         codex_home_owner_dispatch_id=dispatch_id,
         project_root=str(project), worktree_head=commit,
@@ -16886,6 +17615,7 @@ def _install_fake_darwin_process_census(
     start_values: dict[int, tuple[tuple[int, int], ...]] | None = None,
     environments: dict[int, dict[str, str] | None] | None = None,
     sysctl_statuses: dict[int, int] | None = None,
+    table_short_bytes: int | None = None,
 ) -> list[int]:
     class FakeFunction:
         def __init__(self, implementation):
@@ -17017,6 +17747,8 @@ def _install_fake_darwin_process_census(
             for index, (fd, fd_type) in enumerate(descriptors):
                 words[index * 2] = fd
                 words[index * 2 + 1] = fd_type
+            if table_short_bytes is not None:
+                return table_short_bytes
             return len(descriptors) * ctypes.sizeof(ctypes.c_int32) * 2
         raise AssertionError(flavor)
 
@@ -18270,7 +19002,7 @@ def test_native_null_executable_short_read_still_alive_keeps_home(
     assert diagnostics["process_failure_details"][0]["proc_pidpath"] is None
 
 
-def test_native_unreadable_process_with_readable_unrelated_environment_is_clear(
+def test_native_short_fd_read_stays_unknown_with_readable_unrelated_environment(
     tmp_path: Path, monkeypatch,
 ) -> None:
     home = tmp_path / "crashpad-like-home"
@@ -18285,8 +19017,29 @@ def test_native_unreadable_process_with_readable_unrelated_environment_is_clear(
         [home], census_diagnostics=diagnostics,
     )
 
-    assert result[os.path.abspath(home)] == (True, ""), diagnostics
-    assert diagnostics["unknown_path_count"] == 0
+    assert result[os.path.abspath(home)] == (False, "lsof_unknown"), diagnostics
+    assert diagnostics["unknown_path_count"] == 1
+
+
+def test_native_partial_fd_table_read_keeps_home_unknown(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    home = tmp_path / "partial-fd-table-home"
+    home.mkdir(mode=0o700)
+    _install_fake_darwin_process_census(
+        monkeypatch, table_short_bytes=1,
+        environments={4242: {"PATH": "/usr/bin", "TMPDIR": "/tmp"}},
+    )
+    diagnostics = {}
+
+    result = reaper._legacy_scratch_process_snapshot(
+        [home], census_diagnostics=diagnostics,
+        candidate_home_ids={os.path.abspath(home): home.name},
+    )
+
+    assert result[os.path.abspath(home)] == (False, "lsof_unknown"), diagnostics
+    assert diagnostics["process_failures"] == {"short_read": 1}
+    assert diagnostics["unknown_path_count"] == 1
 
 
 def test_native_apple_platform_eperm_requires_eligibility_evidence(
@@ -19484,7 +20237,7 @@ def test_missing_record_integration_sizes_home_and_reports_would_delete(
     _set_home_creation_age(monkeypatch, home, old)
     recent_home = _home(homes, "lost-record-recent-home")
     _set_home_creation_age(
-        monkeypatch, recent_home, (NOW - dt.timedelta(hours=23)).timestamp(),
+        monkeypatch, recent_home, (NOW - dt.timedelta(hours=5)).timestamp(),
     )
     import goalflight_worktree_pool
     monkeypatch.setattr(goalflight_worktree_pool, "_process_cwd_snapshot", lambda **_kwargs: [])
@@ -21220,9 +21973,9 @@ def test_codex_home_keeps_sqlite_and_wal_before_retention_window(
     shm = Path(f"{database}-shm")
     wal.write_bytes(b"wal")
     shm.write_bytes(b"shm")
-    _set_tree_mtime(home, (NOW - dt.timedelta(hours=23)).timestamp())
+    _set_tree_mtime(home, (NOW - dt.timedelta(hours=5)).timestamp())
     record["ended_at"] = (
-        NOW - dt.timedelta(hours=23)
+        NOW - dt.timedelta(hours=5)
     ).isoformat().replace("+00:00", "Z")
     (ledger / f"{reaper.goalflight_compat.safe_dispatch_filename(home.name)}.json").write_text(
         json.dumps(record), encoding="utf-8",
@@ -21234,38 +21987,6 @@ def test_codex_home_keeps_sqlite_and_wal_before_retention_window(
     assert shm.is_file()
     assert result["would_delete_count"] == 0
     assert result["kept_reasons"]["recently_modified"] == 1
-
-
-def _fake_tar_zstd_run(
-    *, fail_zstd: bool = False, change: bool = False,
-    member_mismatch: bool = False,
-):
-    archive_entries = {}
-
-    def run(args, **kwargs):
-        if args[0] == "tar" and "-cf" in args:
-            archive = Path(args[args.index("-cf") + 1])
-            cwd = Path(args[args.index("-C") + 1])
-            session = cwd / args[-1]
-            archive_entries[archive] = sorted(reaper._tree_snapshot(session)["entries"])
-            archive.write_bytes(b"archive contents")
-            if change:
-                (session / "chat.json").write_text("changed", encoding="utf-8")
-            return subprocess.CompletedProcess(args, 0, b"", b"")
-        if args[0] == "zstd":
-            if fail_zstd:
-                raise subprocess.CalledProcessError(1, args, b"", b"corrupt archive")
-            return subprocess.CompletedProcess(args, 0, b"", b"")
-        if args[0] == "tar" and "-tf" in args:
-            members = archive_entries[Path(args[-1])]
-            if member_mismatch:
-                members = members[:-1]
-            return subprocess.CompletedProcess(
-                args, 0, "\n".join(members) + "\n", "",
-            )
-        raise AssertionError(f"unexpected archive command: {args}")
-
-    return run
 
 
 def _grok_archive_fixture(
@@ -21296,7 +22017,7 @@ def _clear_session_open_state(monkeypatch) -> None:
     )
 
 
-def test_grok_orphan_archive_verifies_and_removes_only_untracked_idle_session(
+def test_grok_orphan_archive_is_report_only(
     tmp_path: Path, monkeypatch,
 ) -> None:
     accounts, archive_root, session, ledger = _grok_archive_fixture(tmp_path, monkeypatch)
@@ -21309,22 +22030,24 @@ def test_grok_orphan_archive_verifies_and_removes_only_untracked_idle_session(
     (recent / "chat.json").write_text("recent", encoding="utf-8")
     _set_tree_mtime(recent, (NOW - dt.timedelta(days=1)).timestamp())
     _clear_session_open_state(monkeypatch)
-    monkeypatch.setattr(reaper.subprocess, "run", _fake_tar_zstd_run())
+    monkeypatch.setattr(
+        reaper.subprocess, "run",
+        lambda *args, **kwargs: pytest.fail("report-only mode must not run archive tools"),
+    )
 
     result = reaper._run_grok_orphan_archive(
         ledger_dir=ledger, now=NOW, delete=True,
         accounts_dir=accounts, archive_root=archive_root,
     )
 
-    archive = archive_root / "acct" / "cwd" / f"{SESSION_B}.tar.zst"
-    assert result["archived_count"] == 1
-    assert result["archive_file_bytes"] == len(b"archive contents")
-    assert result["reclaimed_bytes"] > 0
-    assert archive.read_bytes() == b"archive contents"
-    assert not session.exists()
+    assert result["would_archive_count"] == 1
+    assert result["would_archive_bytes"] > 0
+    assert result["archived_count"] == 0
+    assert result["reclaimed_bytes"] == 0
+    assert session.is_dir()
     assert tracked.is_dir()
     assert recent.is_dir()
-    assert archive_root.is_dir()
+    assert not archive_root.exists()
 
 
 @pytest.mark.parametrize("reason", ["lsof_hit", "lsof_error"])
@@ -21365,15 +22088,15 @@ def test_grok_orphan_archive_never_follows_session_symlinks(
     root_link.symlink_to(outside, target_is_directory=True)
     _set_tree_mtime(session, (NOW - dt.timedelta(days=8)).timestamp())
     _clear_session_open_state(monkeypatch)
-    monkeypatch.setattr(reaper.subprocess, "run", _fake_tar_zstd_run())
 
     result = reaper._run_grok_orphan_archive(
         ledger_dir=ledger, now=NOW, delete=True,
         accounts_dir=accounts, archive_root=archive_root,
     )
 
-    assert result["archived_count"] == 1
-    assert not session.exists()
+    assert result["would_archive_count"] == 1
+    assert result["archived_count"] == 0
+    assert session.is_dir()
     assert root_link.is_symlink()
     assert outside_file.read_text(encoding="utf-8") == "outside"
 
@@ -21407,7 +22130,7 @@ def test_grok_orphan_archive_skips_symlinked_session_root_before_snapshot(
 
     def record_archive_command(args, **kwargs):
         archive_commands.append(args)
-        raise AssertionError("skipped session candidates must not run archive tools")
+        raise AssertionError("report-only mode must not run archive tools")
 
     monkeypatch.setattr(reaper.subprocess, "run", record_archive_command)
     result = reaper._run_grok_orphan_archive(
@@ -21714,6 +22437,10 @@ def test_sweep_deletion_matches_deployed_base(tmp_path: Path, monkeypatch) -> No
                     "bytes_shared": 0, "errors": [],
                 },
             )
+            isolated.setattr(
+                goalflight_seat_dedupe, "_seat_has_open_handles",
+                lambda *_args, **_kwargs: False,
+            )
             report = module_globals["_run_sweep_body"](
                 homes_dir=homes, ledger_dir=ledger, now=NOW,
                 identity_probe=stable_identity,
@@ -21808,7 +22535,10 @@ def test_sweep_deletion_matches_deployed_base(tmp_path: Path, monkeypatch) -> No
         key: value for key, value in deployed[1].items()
         if key not in changed_legacy_counters
     }
-    assert actual[2] == deployed[2]
+    assert actual[2]["worktree_gc"] == deployed[2]["worktree_gc"]
+    assert actual[2]["cleanup_errors"] == deployed[2]["cleanup_errors"]
+    assert actual[2]["worktree_gc_removals"] == []
+    assert actual[2]["worktree_gc_entries"] == []
     # The t-547 apply path performs the required final evaluate_seat pass
     # under its action locks, adding two fresh ledger snapshots to both
     # reaper implementations. The revised sweep still saves one initial read.
@@ -21821,54 +22551,6 @@ def test_sweep_deletion_matches_deployed_base(tmp_path: Path, monkeypatch) -> No
     assert actual[6]["mode"] == "dry-run"
     assert actual[6]["removed_count"] == 0
     assert actual[6]["compressed_count"] == 0
-    for result in (deployed, actual):
-        removals = result[2]["worktree_gc_removals"]
-        assert removals == [result[4]["removable"]]
-        entries = {entry["path"]: entry for entry in result[2]["worktree_gc_entries"]}
-        assert entries[result[4]["removable"]]["outcome"] == "removed"
-        live_entry = entries[result[4]["live_owned"]]
-        assert live_entry["decision"] == "retain"
-        assert live_entry["unowned_verdict"] == "no"
-        late_entry = entries[result[4]["late_owned"]]
-        assert late_entry["decision"] == "retain"
-        assert late_entry["outcome"] == "retained"
-        assert "changed_before_remove" in late_entry["reason"]
-        assert "gc-late-owner" in late_entry["reason"]
-
-
-@pytest.mark.parametrize("worker_pgid", [None, 4242])
-def test_dispatch_scratch_counts_toward_budget_and_is_deleted_with_dispatch(
-    tmp_path: Path, monkeypatch, worker_pgid: int | None
-) -> None:
-    homes, ledger, dispatch, pidfiles = _fixture_tree(tmp_path, monkeypatch)
-    monkeypatch.setattr(reaper, "DISPATCH_ARTIFACT_BUDGET_BYTES", 0)
-    dispatch_id = "old:worker"
-    scratch = _scratch_dir(
-        dispatch, dispatch_id, files={"checkout-marker": b"scratch" * 256},
-    )
-    fields = {"worker_pgid": worker_pgid} if worker_pgid is not None else {}
-    _record(ledger, dispatch_id, ended_at=NOW - dt.timedelta(days=2), **fields)
-    killpg_calls = []
-
-    def group_gone(pgid, sig):
-        killpg_calls.append((pgid, sig))
-        raise ProcessLookupError()
-
-    monkeypatch.setattr(reaper.os, "killpg", group_gone)
-
-    report = _run(homes, ledger, dispatch, pidfiles)
-
-    assert scratch.is_dir()
-    assert report["scratch_deleted_count"] == 0
-    # Two-day-old rows fail the cheap three-day age check; their trees are not
-    # measured or included in artifact byte totals.
-    assert report["scratch_eligible_bytes"] == 0
-    assert report["total_allocated_bytes"] == 0
-    assert report["scratch_eligible_count"] == 0
-    assert report["scratch_would_delete_count"] == 0
-    assert report["scratch_would_delete_bytes"] == 0
-    assert report["scratch_kept_reasons"]["inside_minimum_age"] == 1
-    assert killpg_calls == []
 
 
 def test_scratch_short_minimum_age_is_rechecked_under_lock(
@@ -21955,6 +22637,80 @@ def test_homes_only_cli_skips_other_retention_phases(
     report = json.loads(capsys.readouterr().out)["codex_home_maintenance"]
     assert report["deleted_count" if apply else "would_delete_count"] == 1
     assert home.exists() is not apply
+
+
+def test_homes_only_resumes_unfinished_cursor(tmp_path, monkeypatch, capsys):
+    homes, ledger, home, _row = _codex_maintenance_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(goalflight_ledger, "identity_matches", _dead)
+    original = reaper._codex_home_eligibility
+    cursor = goalflight_ledger.state_dir() / "homes-retention-cursor.json"
+
+    def paused(*_args, **_kwargs):
+        return {"eligible": False, "reason": "home_timeout"}
+
+    args = ["--homes-only", "--homes-dir", str(homes), "--ledger-dir", str(ledger), "--apply"]
+    monkeypatch.setattr(reaper, "_codex_home_eligibility", paused)
+    assert reaper.main(args) == 1
+    captured = capsys.readouterr()
+    assert "INCOMPLETE: codex-home-retention" in captured.err
+    assert "not_reached=1" in captured.err
+    assert json.loads(cursor.read_text())["remaining"] == [home.name]
+    assert home.is_dir()
+
+    # A new path is considered on the next full run, after this cursor clears.
+    later = homes / "new-home"
+    later.mkdir(mode=0o700)
+    checked = []
+
+    def check(path, **kwargs):
+        checked.append(path)
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(reaper, "_codex_home_eligibility", check)
+    assert reaper.main(args) == 0
+    assert checked and set(checked) == {home}
+    assert not home.exists()
+    assert later.is_dir()
+    assert json.loads(cursor.read_text())["remaining"] == []
+
+
+def test_homes_only_cli_reports_incomplete_and_exits_nonzero(
+    tmp_path: Path, monkeypatch, capsys,
+) -> None:
+    homes, ledger, _dispatch, _pidfiles = _fixture_tree(tmp_path, monkeypatch)
+    reports = {
+        "schema": reaper.SCHEMA,
+        "mode": "dry-run",
+        "codex_home_maintenance": {
+            "incomplete": True,
+            "incomplete_reason": "sweep_deadline",
+            "home_count": 3,
+            "would_delete_count": 1,
+            "would_delete_bytes": 123,
+            "deleted_count": 0,
+            "deleted_bytes": 0,
+            "kept_reasons": {"recent": 1},
+            "not_reached_count": 1,
+            "resume_from": "home-c",
+        },
+    }
+    observed = {}
+
+    def incomplete(**kwargs):
+        observed.update(kwargs)
+        return reports
+
+    monkeypatch.setattr(reaper, "_clear_darwin_background_role", lambda: None)
+    monkeypatch.setattr(reaper, "_run_dispatch_retention", incomplete)
+
+    result = reaper.main([
+        "--homes-only", "--json", "--homes-dir", str(homes),
+        "--ledger-dir", str(ledger), "--dry-run",
+    ])
+
+    assert result == 1
+    assert observed["deadline"] is None
+    assert capsys.readouterr().err.count("INCOMPLETE: codex-home-retention") == 1
 
 
 @pytest.mark.parametrize("postboot_write", [False, True])

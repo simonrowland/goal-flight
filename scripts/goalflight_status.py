@@ -1119,12 +1119,9 @@ def _reconcile_worker_journal_outbox(record: dict) -> None:
         return
     try:
         import goalflight_messages
-        import goalflight_dispatch_paths
 
-        outbox_dir = goalflight_dispatch_paths.worker_question_outbox_dir(dispatch_id)
         goalflight_messages.project_worker_journal_outbox(
             dispatch_id,
-            outbox_dir=outbox_dir,
             messages_dir=goalflight_messages.default_messages_dir(),
             min_first_record_age_s=_WORKER_JOURNAL_OUTBOX_STATUS_GRACE_S,
         )

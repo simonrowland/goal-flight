@@ -191,7 +191,6 @@ PY
     if run_isolated_test_env python3 tests/run_python.py > "$_GF_TEST_ENV_BASE/goal-flight-test-$$.out" 2>&1; then
       grep '^FLAKE  ' "$_GF_TEST_ENV_BASE/goal-flight-test-$$.out" | sed 's/^/      /' || true
       echo "PASS  tests/python (isolated Python module runner)"
-      skip=$((skip + $(grep -Ec '^[[:space:]]*SKIP  ' "$_GF_TEST_ENV_BASE/goal-flight-test-$$.out" || true)))
       grep -E '^===== .* failed =====$|^LOCAL EXTENSION (TESTS|ZONE):|^      [0-9]+ passed files had case-level skips$' \
         "$_GF_TEST_ENV_BASE/goal-flight-test-$$.out" | sed 's/^ */      /'
       pass=$((pass + 1))

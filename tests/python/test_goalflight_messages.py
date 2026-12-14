@@ -387,7 +387,7 @@ def test_relay_drain_ambiguous_identity_refuses_instead_of_no_mail() -> None:
         with mock.patch.dict(os.environ, env, clear=False):
             os.environ.pop("GOALFLIGHT_CONTROLLER_LABEL", None)
             authority = goalflight_journal.open_or_create_journal(project)
-            for label in ("ghard", "example-controller", "example-controller-main"):
+            for label in ("ghard", "sample2", "sample2-main"):
                 claimed = authority.claim_or_renew_lease(
                     label,
                     principal={"principal_id": f"{label}-principal"},
@@ -396,16 +396,16 @@ def test_relay_drain_ambiguous_identity_refuses_instead_of_no_mail() -> None:
             _post_journal_controller_mail(
                 project=project,
                 messages_dir=messages_dir,
-                label="example-controller",
-                dispatch_id="stranded-example-project",
+                label="sample2",
+                dispatch_id="stranded-sample2",
             )
-            lease = authority.active_lease("example-controller")
-            assert_true("example-controller lease readable", lease is not None)
-            before = authority.cursor_peek("example-controller", nonce=lease.nonce, limit=1000)
-            assert_true("event is peekable for example-controller", len(list(before.items)) == 1)
+            lease = authority.active_lease("sample2")
+            assert_true("sample2 lease readable", lease is not None)
+            before = authority.cursor_peek("sample2", nonce=lease.nonce, limit=1000)
+            assert_true("event is peekable for sample2", len(list(before.items)) == 1)
 
         rc, stdout, stderr = run_drain(project, env)
-        after_refuse = authority.cursor_peek("example-controller", nonce=lease.nonce, limit=1000)
+        after_refuse = authority.cursor_peek("sample2", nonce=lease.nonce, limit=1000)
         assert_true("ambiguous drain exits 2", rc == 2)
         assert_true("ambiguous drain writes no stdout", stdout == "")
         assert_true(
@@ -420,7 +420,7 @@ def test_relay_drain_ambiguous_identity_refuses_instead_of_no_mail() -> None:
         assert_true("ambiguous drain uses NOT RECORDED", stderr.startswith("NOT RECORDED:"))
         assert_true(
             "ambiguous drain lists every ACTIVE label",
-            "example-controller, example-controller-main, ghard" in stderr,
+            "ghard, sample2, sample2-main" in stderr,
         )
         assert_true(
             "ambiguous drain names the identity knob",
@@ -444,45 +444,45 @@ def test_relay_drain_ambiguous_identity_refuses_instead_of_no_mail() -> None:
         )
 
         rc, stdout, stderr = run_drain(
-            project, env, extra_env={"GOALFLIGHT_CONTROLLER_LABEL": "example-controller"}
+            project, env, extra_env={"GOALFLIGHT_CONTROLLER_LABEL": "sample2"}
         )
-        after_drain = authority.cursor_peek("example-controller", nonce=lease.nonce, limit=1000)
+        after_drain = authority.cursor_peek("sample2", nonce=lease.nonce, limit=1000)
         assert_true("unambiguous drain succeeds", rc == 0)
         assert_true("unambiguous drain writes no stderr", stderr == "")
-        assert_true("unambiguous drain receipts the peekable item", "stranded-example-project" in stdout)
+        assert_true("unambiguous drain receipts the peekable item", "stranded-sample2" in stdout)
         assert_true("unambiguous drain empties that mailbox", len(list(after_drain.items)) == 0)
 
     with tempfile.TemporaryDirectory() as td:
         base = Path(td)
-        project = base / "example-controller"
+        project = base / "sample2"
         init_git_project(project)
         env = _journal_test_env(base)
         messages_dir = Path(env["GOALFLIGHT_MESSAGES_DIR"])
         with mock.patch.dict(os.environ, env, clear=False):
             os.environ.pop("GOALFLIGHT_CONTROLLER_LABEL", None)
             authority = goalflight_journal.open_or_create_journal(project)
-            for label in ("ghard", "example-controller", "example-controller-main"):
+            for label in ("ghard", "sample2", "sample2-main"):
                 claimed = authority.claim_or_renew_lease(
                     label,
                     principal={"principal_id": f"{label}-principal"},
                 )
-                assert_true(f"{label} lease claimed in example-controller-named project", claimed.committed)
+                assert_true(f"{label} lease claimed in sample2-named project", claimed.committed)
             _post_journal_controller_mail(
                 project=project,
                 messages_dir=messages_dir,
-                label="example-controller-main",
-                dispatch_id="stranded-example-controller-main",
+                label="sample2-main",
+                dispatch_id="stranded-sample2-main",
             )
-            lease = authority.active_lease("example-controller-main")
-            assert_true("example-controller-main lease readable", lease is not None)
-            peekable = authority.cursor_peek("example-controller-main", nonce=lease.nonce, limit=1000)
+            lease = authority.active_lease("sample2-main")
+            assert_true("sample2-main lease readable", lease is not None)
+            peekable = authority.cursor_peek("sample2-main", nonce=lease.nonce, limit=1000)
             assert_true(
-                "event is peekable for example-controller-main",
+                "event is peekable for sample2-main",
                 len(list(peekable.items)) == 1,
             )
 
         rc, stdout, stderr = run_drain(project, env)
-        still = authority.cursor_peek("example-controller-main", nonce=lease.nonce, limit=1000)
+        still = authority.cursor_peek("sample2-main", nonce=lease.nonce, limit=1000)
         assert_true("repo-name collision still exits 2", rc == 2)
         assert_true(
             "repo-name collision does not print no mail",
@@ -493,7 +493,7 @@ def test_relay_drain_ambiguous_identity_refuses_instead_of_no_mail() -> None:
             "ambiguous ACTIVE controller leases:" in stderr,
         )
         assert_true(
-            "example-controller-main mail remains peekable after the repo-name guess is refused",
+            "sample2-main mail remains peekable after the repo-name guess is refused",
             len(list(still.items)) == 1,
         )
 

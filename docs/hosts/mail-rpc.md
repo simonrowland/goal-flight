@@ -51,9 +51,8 @@ Do this on the **journal host** (the machine that already holds
    ```
 
    Append the other daemon settings in that same file (`GOALFLIGHT_MAIL_RPC_BIND`,
-   `GOALFLIGHT_CONTROLLER_LABEL`, `GOALFLIGHT_PROJECT_ROOT`). For remote
-   access over a private network, bind that interface address, for example
-   `100.x.y.z:8787`, not `0.0.0.0`.
+   `GOALFLIGHT_CONTROLLER_LABEL`, `GOALFLIGHT_PROJECT_ROOT`). For VPN,
+   bind that interface address, for example `100.x.y.z:8787`, not `0.0.0.0`.
 
 2. Run the daemon from the Goal Flight checkout (or the pinned skill root).
 

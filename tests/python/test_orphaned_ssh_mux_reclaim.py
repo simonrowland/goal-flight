@@ -234,7 +234,9 @@ def _bind_reclaim_probes(
     monkeypatch.setattr(pool, "_ssh_control_exit", control_exit)
     monkeypatch.setattr(pool.os, "kill", kill)
     monkeypatch.setattr(goalflight_compat, "process_argv", argv)
-    monkeypatch.setattr(pool, "_seat_cwd_snapshot", lambda path: list(snapshot))
+    monkeypatch.setattr(
+        pool, "_seat_cwd_snapshot", lambda path, **_kwargs: list(snapshot)
+    )
     monkeypatch.setattr(pool, "_cwd_pid_liveness", lambda pid: True)
     monkeypatch.setattr(pool, "SSH_MUX_EXIT_CONFIRM_S", 0.0)
     return events, seat
@@ -261,7 +263,7 @@ def test_reclaim_exits_socket_before_verified_term(tmp_path: Path, monkeypatch: 
         events.append(("term", checked, sig))
         ended["value"] = True
 
-    def snapshot(path: Path):
+    def snapshot(path: Path, **_kwargs):
         if ended["value"]:
             return []
         return [(pid, str(seat))]
@@ -411,7 +413,9 @@ def test_claim_refusal_names_cwd_live_pid_and_does_not_signal(
     sock = _scratch("old") / "cm.sock"
     sock.write_text("", encoding="utf-8")
     events: list[tuple] = []
-    monkeypatch.setattr(pool, "_seat_cwd_snapshot", lambda path: [(pid, str(seat))])
+    monkeypatch.setattr(
+        pool, "_seat_cwd_snapshot", lambda path, **_kwargs: [(pid, str(seat))]
+    )
     monkeypatch.setattr(pool, "_process_executable_path", lambda checked: "/usr/bin/python3")
     monkeypatch.setattr(pool, "_process_unix_socket_paths", lambda checked: [str(sock)])
     monkeypatch.setattr(pool, "_ssh_control_exit", lambda path: events.append(("exit", path)))
@@ -483,7 +487,7 @@ def test_acquire_reclaims_seat_pinned_only_by_dead_holder_mux(
     def census(**_kwargs):
         return [(pid, str(seat))]
 
-    def snapshot(path: Path):
+    def snapshot(path: Path, **_kwargs):
         if ended["value"]:
             return []
         return [(pid, str(seat))]
@@ -535,7 +539,9 @@ def test_occupy_refusal_names_other_cwd_live_process(
     sock.write_text("", encoding="utf-8")
     events: list[tuple] = []
     monkeypatch.setattr(pool, "_process_cwd_snapshot", lambda **_kwargs: [(pid, str(seat))])
-    monkeypatch.setattr(pool, "_seat_cwd_snapshot", lambda path: [(pid, str(seat))])
+    monkeypatch.setattr(
+        pool, "_seat_cwd_snapshot", lambda path, **_kwargs: [(pid, str(seat))]
+    )
     monkeypatch.setattr(pool, "_process_executable_path", lambda checked: "/usr/bin/python3")
     monkeypatch.setattr(pool, "_process_unix_socket_paths", lambda checked: [str(sock)])
     monkeypatch.setattr(pool, "_ssh_control_exit", lambda path: events.append(("exit", path)))

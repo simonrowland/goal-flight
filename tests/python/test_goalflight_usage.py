@@ -1057,7 +1057,7 @@ def test_stale_served_dispatch_shows_without_false_conflict(
     tmp_path: Path,
     new_york_tz,
 ):
-    """Sample 2026-08-05 shape: seat 000001 served at 19:41Z, genuinely walled
+    """Live 2026-08-05 shape: seat 000001 served at 19:41Z, genuinely walled
     afterwards, and the 20:35Z probe then measured walled. The probe is the
     freshest reading, so both are shown with NO conflict banner - time alone
     explains the difference, and a banner here teaches operators to ignore it.
@@ -1613,7 +1613,7 @@ def test_grok_stale_host_token_folds_into_matching_named_account():
             },
             {
                 "label": "grok",
-                "account": "simon",
+                "account": "alex",
                 "ok": True,
                 "used_percent": 4.0,
                 "identity": identity,
@@ -1624,12 +1624,12 @@ def test_grok_stale_host_token_folds_into_matching_named_account():
     row = rows[0]
     assert tuple(row) == usage.ROW_KEYS
     assert row["provider"] == "grok"
-    assert row["account"] == "simon"
+    assert row["account"] == "alex"
     assert row["used"] == "4% · stale host token"
     assert row["remaining"] == "96% · stale host token"
     assert row["flags"] == []
     rendered = usage.render_table(rows, now=2_000_000_000)
-    assert "grok simon" in rendered
+    assert "grok alex" in rendered
     assert "stale host token" in rendered
     assert "⚠auth" not in rendered
     assert "needs-login" not in rendered
@@ -1646,7 +1646,7 @@ def test_grok_healthy_host_folds_into_matching_named_account(host_first):
         "used_percent": 91.0,
         "identity": "acct-shared",
     }
-    named = {**host, "account": "simon", "used_percent": 92.0}
+    named = {**host, "account": "alex", "used_percent": 92.0}
     records = [host, named] if host_first else [named, host]
     original = json.dumps(records, sort_keys=True)
 
@@ -1654,12 +1654,12 @@ def test_grok_healthy_host_folds_into_matching_named_account(host_first):
 
     assert len(rows) == 1
     assert tuple(rows[0]) == usage.ROW_KEYS
-    assert rows[0]["account"] == "simon"
+    assert rows[0]["account"] == "alex"
     assert rows[0]["used"] == "92%"
     assert rows[0]["remaining"] == "8%"
     assert rows[0]["flags"] == []
     rendered = usage.render_table(rows, now=2_000_000_000)
-    assert "grok simon" in rendered
+    assert "grok alex" in rendered
     assert "stale host token" not in rendered
     assert "needs-login" not in rendered
     assert json.dumps(records, sort_keys=True) == original
@@ -1672,11 +1672,11 @@ def test_grok_unmatched_healthy_host_keeps_own_headroom():
         [
             {"account": None, "ok": True, "used_percent": 91.0,
              "identity": "acct-host"},
-            {"account": "simon", "ok": True, "used_percent": 4.0,
+            {"account": "alex", "ok": True, "used_percent": 4.0,
              "identity": "acct-other"},
         ],
     )
-    assert [row["account"] for row in rows] == [None, "simon"]
+    assert [row["account"] for row in rows] == [None, "alex"]
     assert [row["remaining"] for row in rows] == ["9%", "96%"]
     assert all(row["flags"] == [] for row in rows)
 
@@ -1688,12 +1688,12 @@ def test_grok_healthy_host_does_not_clear_matching_failed_named_account():
         [
             {"account": None, "ok": True, "used_percent": 91.0,
              "identity": "acct-shared"},
-            {"account": "simon", "ok": False,
+            {"account": "alex", "ok": False,
              "error": "billing endpoint returned HTTP 401",
              "identity": "acct-shared"},
         ],
     )
-    assert [row["account"] for row in rows] == [None, "simon"]
+    assert [row["account"] for row in rows] == [None, "alex"]
     assert [row["remaining"] for row in rows] == ["9%", "needs-login"]
     assert rows[0]["flags"] == []
     assert rows[1]["flags"] == ["auth-broken"]
@@ -1718,7 +1718,7 @@ def test_grok_unmatched_host_auth_failure_still_needs_login():
             },
             {
                 "label": "grok",
-                "account": "simon",
+                "account": "alex",
                 "ok": True,
                 "used_percent": 4.0,
                 "identity": "acct-other",
@@ -1729,7 +1729,7 @@ def test_grok_unmatched_host_auth_failure_still_needs_login():
     assert rows[0]["account"] is None
     assert rows[0]["remaining"] == "needs-login"
     assert rows[0]["flags"] == ["auth-broken"]
-    assert rows[1]["account"] == "simon"
+    assert rows[1]["account"] == "alex"
     assert "auth-broken" not in rows[1]["flags"]
     assert "stale" not in str(rows[1]["remaining"]).lower()
     rendered = usage.render_table(rows, now=2_000_000_000)
@@ -1783,7 +1783,7 @@ def test_grok_matching_identity_does_not_clear_a_failed_named_account():
             },
             {
                 "label": "grok",
-                "account": "simon",
+                "account": "alex",
                 "ok": False,
                 "error": "billing endpoint returned HTTP 401",
                 "identity": identity,

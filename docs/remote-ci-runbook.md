@@ -18,8 +18,14 @@ them in a `bash -c` or `sh -c` argument. The controller installs the node
 helper under
 `<managed-root>/helpers/remote-ci/` at a content-addressed path, verifies its
 SHA-256 before every operation, and atomically reinstalls missing, mismatched,
-or unreadable copies. Direct SSH operations reuse established connections where
-available; otherwise they open a fresh connection.
+or unreadable copies. Direct SSH commands use a private control socket under
+`/tmp/gf-ssh-<uid>` with `ControlMaster=auto` and `ControlPersist=5m`. Its
+content-derived key hashes the configured box name and exact `remote_exec` argv
+template. The box configuration defines the connection identity; two boxes with
+different SSH setup use separate sockets. SSH configuration edits during a
+session can reuse the existing master until it expires after five idle minutes.
+An unsafe socket directory or a path at or above the 104-byte macOS socket
+limit disables multiplexing with a warning.
 
 `runner.command` is a **node-local foreground argv**, not an SSH command. The
 wrapper submits the repository root, relative cwd, command, and allowlisted
@@ -57,10 +63,36 @@ Workers invoke the installed wrapper with:
 
 If `GOALFLIGHT_REMOTE_RUN` is unset, run the command locally.
 
-For a command that must not inherit selected box variables, configure a
-per-command environment override. Overrides apply on the node after the box
-environment is assembled; the configured test requirements environment stays
-enabled. Only `env_set` and `env_unset` are accepted:
+Use `--remote-hosts box-a,box-b` to restrict one request and
+`--deny-hosts box-b` to exclude boxes from it. Use the box keys from the remote
+CI config. Workers can inherit `GOALFLIGHT_REMOTE_HOSTS` and
+`GOALFLIGHT_DENY_HOSTS` as comma-separated lists for the whole dispatch. Each
+flag overrides its corresponding variable. Denials take precedence, and both
+arms of a matched pair use the same eligible box. A request with no eligible
+box is rejected immediately. Host lists apply per request without a daemon
+reload.
+
+Per-command overrides accept `command`, `env_set`, `env_unset`, `whole_suite`,
+`pytest_args`, `wall_timeout_seconds`, and `exclusive_per_box`. A configured
+`command` is a non-empty argv list that replaces `runner.command` for that
+command ID. It runs as configured, without caller test selectors; requests that
+include `test_files` or `selection` are rejected. A fixed `command` cannot be
+combined with `whole_suite` or `pytest_args`. Environment overrides apply on the
+node after the box environment is assembled; the configured test requirements
+environment stays enabled.
+Configured commands receive `GOALFLIGHT_RUN_SHA` for the current arm,
+`GOALFLIGHT_CANDIDATE_SHA` for the candidate snapshot, and
+`GOALFLIGHT_DEFAULT_BRANCH_SHA` for the project's default branch. The client
+resolves the local `origin/HEAD` ref once at submission, falling back to local
+`main` then `master`. The checkpoint preserves that commit for recovery.
+Fixed-command pairs always run both arms fresh, with the same default-branch
+commit and `GOALFLIGHT_BASE_SHA`. Pass the exact configured argv after `--`.
+Fixed commands run from the checkout root, retain profile setup and use the
+verified exit status for their verdict. Like whole-suite commands, they cannot
+run when `never_route` is configured. Command overrides cannot set or unset
+variables whose names start with `GOALFLIGHT_REMOTE_CI_`.
+Use the normal pytest runner for pytest workloads. Fixed commands reject
+`python -m pytest`, `py.test` and executable names containing `pytest`.
 
 ```json
 {
@@ -68,6 +100,7 @@ enabled. Only `env_set` and `env_unset` are accepted:
     "heavy_command_ids": ["example-command-isolated"],
     "command_overrides": {
       "example-command-isolated": {
+        "command": ["./scripts/run-project-train.sh", "--ci"],
         "env_set": {"PYTHONPATH": "src"},
         "env_unset": ["EXAMPLE_DEP_ROOT", "EXAMPLE_DEP_EXTRACT_ROOT"]
       }
@@ -133,9 +166,9 @@ heavy for remote routing. Override values are not included in receipts.
 
 Run one daemon and spool per project. Use the existing `repo` id as the
 project id and path segment, and give each project's queue, state, results,
-lock, and PID paths distinct locations. For example, a `pm2` project uses
-`<controller-state>/remote-ci/projects/pm2/spool/{requests,results}` and
-`<controller-state>/remote-ci/projects/pm2/state/{daemon.lock,daemon.pid}`.
+lock, and PID paths distinct locations. For example, a `ex2` project uses
+`<controller-state>/remote-ci/projects/ex2/spool/{requests,results}` and
+`<controller-state>/remote-ci/projects/ex2/state/{daemon.lock,daemon.pid}`.
 The worker accepts only `queue_dir=<spool>/requests` and
 `result_dir=<spool>/results`; a mismatch records
 `fallback_reason=invalid-spool-layout` and follows the configured fallback
@@ -234,7 +267,7 @@ KiB. A receipt marks legacy retained runs with missing captures as unavailable.
 ### Project profiles
 
 `boxes` is also the per-project host allowlist: a project can name only the
-boxes it may use. Keep every project that targets one physical host on the
+boxes it may use. Keep every project that targets one physical Studio on the
 same managed root and P-core/token defaults.
 
 Choose one `environment` recipe per project:
@@ -297,7 +330,8 @@ For example, a project can declare:
 }
 ```
 
-Configured output retention is unsupported and rejected with a typed config error.
+Configured output retention is rejected with a typed config error. Use the
+hand-run `store regen` and `score_store` lanes.
 
 Each box may declare `required_paths`, using absolute paths or `${NAME}` from
 that box's `env`. The health preflight skips a box with a missing path and
@@ -321,12 +355,11 @@ by repository pytest configuration are not covered, so use a project marker or
 configuration for those selections.
 
 The node does not provision external project inputs. The project controller
-must configure their required paths and receipt probes. The example project
-policy in `configs/remote-ci-example-sim.example.json` declares copied
-`private-data` and `example-data/config.toml` overlays, a `.venv` symlink, and
-the external example dependency `PYTHONPATH`. It pins dependency configuration
-and cache versions, the imported example dependency path and tree commit, and
-NumPy before the workload starts.
+must configure their required paths and receipt probes. The Sample-sim example
+in `configs/remote-ci-multi-project.example.json` declares copied `docs-private`
+and `engines/engines.local.toml` overlays, a `.venv` symlink, and the external
+SampleLib `PYTHONPATH`. It pins engine configuration and cache versions, the
+imported SampleLib path and tree commit, and NumPy before the workload starts.
 An absent or mismatched pin is a typed setup failure. Its `fallback=queue`
 policy returns `RemoteUnavailable` after the bounded admission wait instead
 of starting the command on the controller.
@@ -338,14 +371,14 @@ the hermetic fake node:
 
 - Confirm the configured interpreter/version and imported dependency versions.
 - Check every required external path and exact receipt-probe pin, including Git
-  HEADs, the imported example dependency tree, and the example dependency config hash.
-- Confirm installed dependencies and their reported versions match the
+  HEADs, the imported SampleLib tree, and the slot-local engines config hash.
+- Confirm installed engine binaries and their reported versions match the
   project controller's local environment.
 - Run each opted-in focused test locally and remotely on the allowed Studio,
   compare verdicts and relevant imported module paths, and confirm missing or
   mismatched inputs follow the configured fallback policy.
-- Verify the example-sim allowlist uses the configured `example-box` and
-  `example-box-2` boxes.
+- Verify the allowlist excludes example-box-1 for sample-pm/ex2 and excludes example-box-1
+  and example-box-3 for sample-sim.
 
 One managed root per box holds the whole lifecycle:
 
@@ -370,7 +403,7 @@ The node command receives `GOALFLIGHT_REMOTE_CI_SLOT_DIR` for the leased seat
 and `GOALFLIGHT_REMOTE_CI_CHECKOUT_DIR` for the repository checkout inside it
 (equal to the seat unless `checkout_basename` is set). It
 also receives `GOALFLIGHT_REMOTE_CI_RUN_DIR` and
-`GOALFLIGHT_REMOTE_CI_RESULT_INDEX`. Adapters (battery, pm2, sample-repo) must use
+`GOALFLIGHT_REMOTE_CI_RESULT_INDEX`. Adapters (sample-tool, ex2, sample-loop) must use
 `checkout_dir` for repository operations and keep the checkout inside the
 assigned slot. They must not `git worktree add` a per-SHA path or write a
 checkout under `$HOME`. Migrating those scripts is a later change; this runner
@@ -445,8 +478,9 @@ Runner placeholders are `{box}`, `{host}`, `{arm}`, `{sha}`,
 A whole argument `{selection}`, `{test_files}`, or `{test_command}`
 expands to an argv list for non-profiled runners. Profile runner templates use
 the strict grammar above; the controller appends the validated selection after
-the template flags. Corresponding `GOALFLIGHT_REMOTE_CI_*` environment values,
-the lease record, and JSON selection/test lists reach the node runner.
+the template flags. The runner receives JSON selection/test lists and corresponding
+`GOALFLIGHT_REMOTE_CI_*` environment values except for the lease token.
+The workload environment omits the lease record and remote start token.
 Only configured environment values are forwarded to the workload, not the
 controller's entire environment.
 
@@ -490,7 +524,7 @@ controller's matched BASE/CANDIDATE gate. See
 
 ### Copy-on-write repo pool
 
-The example fleet config enables two seats each on `example-box` and
+The example project policy enables two seats each on `example-box-2` and
 `example-box-3`; `example-box-1` is disabled for this pilot.
 
 Each configured box stores one bare mirror per repo at
@@ -581,12 +615,15 @@ has disappeared.
 
 ## First live run
 
-Before routing the full gate, verify remote health for each configured host.
-Admitted runs keep using the server that was verified at admission. Confirm
+Before routing the full gate, verify each configured SSH alias with
+`hostname`; compare it to `expected_hostname` (case and an optional `.local`
+suffix are ignored). This hostname check runs for every arm. During placement,
+the health response also reports the SSH peer address; all operations for the
+admitted lease stay pinned to that address. Confirm
 `/opt/homebrew/bin/python3 --version`, `node --version`, and
 `git --version` work in the non-login SSH environment, and that the node can
 write under `~/.goal-flight/remote-ci-managed` (or the configured managed root).
-Source arrives in a Git bundle from the controller, so the remote host does not need
+Source arrives in a Git bundle from the laptop, so the Studio does not need
 repository access. Confirm package-index
 access or a complete cache for the configured requirements, including nested
 `-r`/`--requirement` and `-c`/`--constraint` files.
@@ -597,13 +634,13 @@ missing Node makes a Studio ineligible and the wrapper runs the command locally.
 
 Start only the laptop daemon, then run the worker command from
 `protocols/worker-contract.md` and inspect its atomic result receipt. For the
-first live gate, require `route=studio`, successful remote health verification,
-the worker `HEAD` and snapshot SHA, and a non-empty requirements hash. Admitted
-runs keep using the server that was verified at admission. Completed receipts
-retain the admitted `box_id` and `expected_hostname` alongside the actual
-`measured_hostname`. Follow-up operations stay pinned to the measured SSH peer
-address from verification; control operations also check the expected hostname.
-Check the expected command id, box id, CPU/wall time, and load at start/end. A local-fallback
+first live gate, require `route=studio`, a receipt hostname that agrees with
+the measured host, the worker `HEAD` and snapshot SHA, and a non-empty
+requirements hash. The expected hostname is checked during placement; the
+enqueue lease must report that hostname and the pinned SSH peer address before
+the controller starts work. Completed receipts retain the admitted `box_id`
+and `expected_hostname` alongside the actual `measured_hostname`. Check the
+expected command id, box id, CPU/wall time, and load at start/end. A local-fallback
 receipt is useful evidence that fallback works, but it does not verify the
 Studio.
 Before expanding the heavy-command allowlist, drill an SSH drop, daemon death,

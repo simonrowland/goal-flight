@@ -82,7 +82,7 @@ Still pending before implementation:
 
 - engineering review of command boundaries and failure modes
 - security review of SSH git fetch/push ref handling
-- live workflow review against `studio-1.example`
+- live workflow review against `example-box-1`
 
 ## Current State
 
@@ -177,7 +177,7 @@ Controller prepares a base ref:
 Local-only base sync is a controller operation:
 
 ```text
-git push studio-1.example:<remote-repo-root> \
+git push example-box-1:<remote-repo-root> \
   HEAD:refs/heads/gf/base/<dispatch-id>
 ```
 
@@ -242,8 +242,8 @@ Worker terminal status must include:
 Controller fetches directly from the remote repo:
 
 ```text
-git fetch studio-1.example:<remote-repo-root> \
-  gf/worker/<dispatch-id>:refs/remotes/fleet/studio-1.example/<dispatch-id>/sha/<head-sha>
+git fetch example-box-1:<remote-repo-root> \
+  gf/worker/<dispatch-id>:refs/remotes/fleet/example-box-1/<dispatch-id>/sha/<head-sha>
 ```
 
 The concrete SSH target must be derived from the fleet node record, preserving
@@ -567,7 +567,7 @@ Persist controller integration state per dispatch:
 ```json
 {
   "dispatch_id": "acp-...",
-  "node": "studio-1.example",
+  "node": "example-box-1",
   "remote_repo_root": "<remote-repo-root>",
   "remote_worktree": "~/.goal-flight/worktrees/acp-...",
   "remote_status_path": "~/.goal-flight/dispatches/acp-.../status.json",
@@ -730,12 +730,12 @@ and must emit the exact remote/ref before executing.
 
 ### Manual Live Test
 
-Use `studio-1.example`:
+Use `example-box-1`:
 
 ```text
 GOALFLIGHT_LIVE_SSH=1 \
-GOALFLIGHT_FLEET_SSH_ALIAS=studio-1.example \
-GOALFLIGHT_FLEET_NODE=studio-1.example \
+GOALFLIGHT_FLEET_SSH_ALIAS=example-box-1 \
+GOALFLIGHT_FLEET_NODE=example-box-1 \
 python3 scripts/goalflight_fleet.py dispatch ...
 ```
 
@@ -751,7 +751,7 @@ python3 scripts/goalflight_fleet.py collect \
 
 Verify:
 
-- remote hostname is `studio-1.example`
+- remote hostname is `example-box-1`
 - remote branch exists
 - local fetched ref matches remote `head_sha`
 - controller worktree remains clean after fetch-only
@@ -849,7 +849,7 @@ Verify:
 
 ## Acceptance Criteria
 
-- A worker on `studio-1.example` can produce a clean commit in a remote worktree.
+- A worker on `example-box-1` can produce a clean commit in a remote worktree.
 - Controller can fetch that commit without public GitHub publication.
 - Controller can review and land the commit locally.
 - Controller can push origin only after explicit approval.

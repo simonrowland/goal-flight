@@ -78,6 +78,16 @@ startup warn when the controller's ambient Grok credentials are restricted;
 workers must get credentials through the binding path because inherited
 restricted credentials are outside that guard.
 
+Each dispatch watcher also enforces the per-process worker RSS ceiling on
+descendants and members of the worker's process group, including reparented
+helpers. The default is 6 GiB; `GOALFLIGHT_WORKER_RSS_CEILING_MB` or
+`worker_rss_ceiling_mb` in `capacity.local.json` can override it. Darwin uses
+physical footprint so compressed memory is counted; Linux uses `ps` RSS. The
+worker process itself is exempt. An over-limit process receives `SIGTERM`,
+then `SIGKILL` after five seconds if it is still alive. The watcher does not
+apply an aggregate cap to the worker tree. Status retains the event count and
+last offender across watcher restarts.
+
 `python3 scripts/goalflight_capacity.py release --lease-id <id> --reason <text>`
 releases only when worker evidence proves release safe; `--keep` retains the
 terminal lease in history. Automatic cleanup never overrides unknown identity.

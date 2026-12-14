@@ -590,9 +590,7 @@ def test_pinned_codex_dispatch_refuses_walled_account_with_reset(
     monkeypatch.setattr(
         dispatch,
         "_codex_usage_probe_rows",
-        lambda *_args, **_kwargs: [
-            _codex_probe_row("walled", "0%", state="walled")
-        ],
+        lambda *_args, **_kwargs: [_codex_probe_row("walled", "0%", state="walled")],
     )
     monkeypatch.setattr(dispatch, "_account_quota_blocked", lambda *args, **kwargs: False)
 
@@ -631,6 +629,40 @@ def test_pinned_codex_dispatch_refuses_unknown_health(
     ):
         dispatch._resolve_account_env(
             SimpleNamespace(agent="codex", account="unknown", model=None)
+        )
+
+
+@pytest.mark.parametrize(
+    "seat_reason",
+    ["seat daemon cooldown", "seat daemon reports quota exhausted"],
+)
+def test_pinned_codex_dispatch_refuses_seat_cooldown_and_quota_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    seat_reason: str,
+) -> None:
+    monkeypatch.setattr(dispatch, "_warn_codex_pin_reset_order", lambda *_args: None)
+    monkeypatch.setattr(
+        dispatch,
+        "_codex_seat_api",
+        lambda: SimpleNamespace(resolve_codex_seat=lambda *_args, **_kwargs: None),
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "_codex_seat_admission_reason",
+        lambda _account: seat_reason,
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "_codex_usage_probe_rows",
+        lambda *_args, **_kwargs: pytest.fail("seat refusal must precede usage probe"),
+    )
+
+    with pytest.raises(dispatch.DispatchUsageError, match=seat_reason):
+        dispatch._pre_resolve_pinned_codex_account(
+            SimpleNamespace(agent="codex", account="cooling", model=None),
+            project_root=tmp_path,
+            dispatch_id="pinned-seat-refusal",
         )
 
 
@@ -688,6 +720,145 @@ def test_pinned_codex_resume_refuses_walled_account_with_reset(
             project_root=tmp_path,
             dispatch_id="resume-walled",
         )
+
+
+@pytest.mark.parametrize("walled", [False, True])
+def test_occupied_worktree_codex_pin_allows_unknown_but_not_wall(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    walled: bool,
+) -> None:
+    account = "occupied-seat"
+    probe_rows = (
+        [_codex_probe_row(account, "0%", state="walled")]
+        if walled
+        else []
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "_codex_usage_probe_rows",
+        lambda *_args, **_kwargs: probe_rows,
+    )
+    monkeypatch.setattr(
+        dispatch, "_codex_seat_admission_reason", lambda _account: None
+    )
+    monkeypatch.setattr(
+        dispatch, "_account_quota_blocked", lambda *_args, **_kwargs: False
+    )
+    home = tmp_path / "occupied-home"
+    monkeypatch.setattr(
+        dispatch,
+        "_codex_seat_api",
+        lambda: SimpleNamespace(
+            resolve_codex_seat=lambda *_args, **_kwargs: (str(home), account),
+            cleanup_dispatch_home=lambda *_args: None,
+        ),
+    )
+    monkeypatch.setattr(dispatch, "_warn_codex_pin_reset_order", lambda *_args: None)
+    args = SimpleNamespace(
+        agent="codex",
+        account=account,
+        model=None,
+        occupied_worktree_forced=True,
+    )
+
+    if walled:
+        with pytest.raises(dispatch.DispatchUsageError, match="quota-walled"):
+            dispatch._pre_resolve_pinned_codex_account(
+                args, project_root=tmp_path, dispatch_id="occupied-walled"
+            )
+    else:
+        dispatch._pre_resolve_pinned_codex_account(
+            args, project_root=tmp_path, dispatch_id="occupied-unknown"
+        )
+        assert args._codex_pre_resolved_account == account
+
+
+def test_resolve_codex_home_allows_unknown_override_but_refuses_known_wall(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    account = "occupied-seat"
+    home = tmp_path / "occupied-home"
+    home.mkdir()
+    monkeypatch.setattr(dispatch, "_codex_seat_admission_reason", lambda _account: None)
+    monkeypatch.setattr(
+        dispatch,
+        "_codex_seat_api",
+        lambda: SimpleNamespace(
+            resolve_codex_seat=lambda *_args: (str(home), account)
+        ),
+    )
+    monkeypatch.setattr(dispatch, "_account_quota_blocked", lambda *_a, **_k: False)
+    monkeypatch.setattr(dispatch, "_codex_usage_probe_rows", lambda *_a, **_k: [])
+
+    assert dispatch.resolve_codex_home(
+        tmp_path,
+        account,
+        "occupied-unknown",
+        allow_unknown_explicit=True,
+    ) == (str(home), account)
+
+    monkeypatch.setattr(
+        dispatch,
+        "_codex_usage_probe_rows",
+        lambda *_a, **_k: [_codex_probe_row(account, "0%", state="walled")],
+    )
+    with pytest.raises(dispatch.DispatchUsageError, match="quota-walled"):
+        dispatch.resolve_codex_home(
+            tmp_path,
+            account,
+            "occupied-walled",
+            allow_unknown_explicit=True,
+        )
+
+
+def test_same_account_canonical_resume_refuses_wall(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    account = "resume-seat"
+    canonical_home = tmp_path / "canonical-home"
+    seat_checks: list[str] = []
+    monkeypatch.setattr(dispatch, "_warn_codex_pin_reset_order", lambda *_args: None)
+    monkeypatch.setattr(
+        dispatch,
+        "_find_dispatch_record",
+        lambda _dispatch_id: {
+            "effective_account": account,
+            "codex_home": str(canonical_home),
+        },
+    )
+    monkeypatch.setattr(
+        dispatch.goalflight_codex_sessions,
+        "canonical_account_home",
+        lambda _account: canonical_home,
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "_codex_seat_admission_reason",
+        lambda checked: seat_checks.append(checked) or None,
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "_codex_usage_probe_rows",
+        lambda *_args, **_kwargs: [_codex_probe_row(account, "0%", state="walled")],
+    )
+    monkeypatch.setattr(
+        dispatch, "_account_quota_blocked", lambda *_args, **_kwargs: False
+    )
+    args = SimpleNamespace(
+        agent="codex",
+        account=account,
+        model=None,
+        parent_dispatch_id="parent-dispatch",
+    )
+
+    with pytest.raises(dispatch.DispatchUsageError, match="quota-walled"):
+        dispatch._pre_resolve_pinned_codex_account(
+            args, project_root=tmp_path, dispatch_id="same-account-resume"
+        )
+    assert seat_checks == [account]
 
 
 def test_walled_grok_account_does_not_block_healthy_account(monkeypatch):
@@ -1576,7 +1747,7 @@ def test_prefix_collision_does_not_admit_sibling_project(
     isolated_capacity, monkeypatch, tmp_path
 ):
     allowed = tmp_path / "pm"
-    collision = tmp_path / "pm2"
+    collision = tmp_path / "ex2"
     allowed.mkdir()
     collision.mkdir()
     subprocess.run(["git", "init", "-q", str(allowed)], check=True)

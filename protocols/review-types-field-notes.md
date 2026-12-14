@@ -17,7 +17,7 @@ anchor at every cluster/campaign start, record the anchor SHA, pin during the
 cycle, re-sync at the next boundary. Tooling task filed for a deterministic
 staleness check (status WARN when a working base trails the integration tip).
 
-## 2026-07-17 (latest) — separation-FF: isolate CONFIRMED from HELD before commit (battery bugs controller)
+## 2026-07-17 (latest) — separation-FF: isolate CONFIRMED from HELD before commit (sample-tool bugs controller)
 
 **[Type-1 FIX/commit — gap] When one fixer's diff mixes CONFIRMED-clean and HOLD findings in
 shared files, the protocol has no rule for landing the clean part.** Field: twice in one burn a
@@ -38,7 +38,7 @@ one extra round; it converts "hold everything" into "land the good half + scope 
 which is what honest burn-down needs. Composes with the attribution map [gap 5]: the confirmed
 hunks are the attributable-and-verified ones; the held hunks are exactly what you revert.
 
-## 2026-07-17 (later) — re-review width escalation (battery bugs controller, relayed via operator)
+## 2026-07-17 (later) — re-review width escalation (sample-tool bugs controller, relayed via operator)
 
 **[Type-1 FIND/re-review — gap] Yield-triggered width escalation is stated for the
 first FIND wave but silent on re-review after a fix.** Field: a C2 patchset serialized

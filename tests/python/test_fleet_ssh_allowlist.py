@@ -192,11 +192,11 @@ def test_parse_ssh_config() -> None:
     with tempfile.TemporaryDirectory() as td:
         cfg = Path(td) / "config"
         cfg.write_text(
-            "Host build-1\n  HostName 10.0.0.5\n  User simon\n  Port 2222\n  IdentityFile ~/.ssh/id_ed25519\n"
+            "Host build-1\n  HostName 10.0.0.5\n  User alex\n  Port 2222\n  IdentityFile ~/.ssh/id_ed25519\n"
         )
         host = ssh.parse_ssh_config("build-1", cfg)
         assert_true("hostname", host.hostname == "10.0.0.5")
-        assert_true("user", host.user == "simon")
+        assert_true("user", host.user == "alex")
         assert_true("port", host.port == 2222)
 
 
@@ -206,7 +206,7 @@ def test_parse_ssh_config_loopback_without_stanza() -> None:
 
     with tempfile.TemporaryDirectory() as td:
         cfg = Path(td) / "config"
-        cfg.write_text("Host build-1\n  HostName 10.0.0.5\n  User simon\n")
+        cfg.write_text("Host build-1\n  HostName 10.0.0.5\n  User alex\n")
         host = ssh.parse_ssh_config("localhost", cfg)
         assert_true("loopback hostname", host.hostname == "127.0.0.1")
         assert_true("loopback user", host.user == getpass.getuser())

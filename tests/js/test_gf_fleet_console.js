@@ -226,16 +226,16 @@ function fleetPayload(overrides) {
     remote: { available: true, history_excluded: 0, nodes: [], workers: [] },
     controllers: [],
     projects: [{
-      project_id: "sample-repo-abc123",
-      name: "sample-repo",
+      project_id: "sample-loop-abc123",
+      name: "sample-loop",
       registered: true,
       last_seen: "2030-01-01T00:02:00Z",
       skill_version: "1.3.0",
       history_excluded: 0,
-      parent_project_id: "sample-repo-abc123",
-      parent_name: "sample-repo",
+      parent_project_id: "sample-loop-abc123",
+      parent_name: "sample-loop",
       worktree_name: null,
-      repo_identity: "github.com/simonrowland/sample-repo",
+      repo_identity: "github.com/example/sample-loop",
       queue: {
         depth: 7,
         lanes: [{ agent: "codex", count: 5 }, { agent: "claude", count: 2 }],
@@ -359,7 +359,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "GOALFLIGHT_TEST_MODE": "1",
     })
     claimed = F.goalflight_journal.open_or_create_journal(project_root).claim_or_renew_lease(
-        "battery-main",
+        "sample-tool-main",
         principal={"principal_id": "fleet-console-renderer-probe"},
         nonce="controller-session",
     )
@@ -892,7 +892,7 @@ print(json.dumps({
   const controllerHealth = descendants(byId.fleet)
     .filter((node) => /^controller-health /.test(node.className));
   assert("controller label/session/unknown-owner/unowned states remain distinct", [
-    controllers.some((node) => node.textContent === "battery-main" && node.className === "controller-id label"),
+    controllers.some((node) => node.textContent === "sample-tool-main" && node.className === "controller-id label"),
     controllers.some((node) => /^session · [0-9a-f]{16}$/.test(node.textContent) && node.className === "controller-id session"),
     controllers.some((node) => node.textContent === "owned · identity unknown" && node.className === "controller-id owned_unknown"),
     controllers.some((node) => node.textContent === "unowned" && node.className === "controller-id unowned"),
@@ -971,7 +971,7 @@ print(json.dumps({
   const { byId } = loadConsole(kept, attentionPayload({ items: [] }));
   const all = [byId.machine, byId.fleet, byId["live-status"]].map((node) => node.textContent).join("|");
   assert("incomplete last-good fleet still shows prior rows plus the error", [
-    all.includes("sample-repo") || all.includes("local-"),
+    all.includes("sample-loop") || all.includes("local-"),
     all.includes("budget:TimeoutExpired"),
     all.includes("Untrusted: fleet"),
   ].every(Boolean));
@@ -984,17 +984,17 @@ print(json.dumps({
     registry_deep_sampled: 4,
     registry_unsampled: 436,
     registry_unsampled_projects: [
-      { name: "sample-repo-old", project_id: "sample-repo-old-aaa", repo_identity: null, last_seen: null },
-      { name: "papers-propulsion", project_id: "pp-bbb", repo_identity: null, last_seen: null },
-      { name: "project", project_id: "project-b6a85f68da", repo_identity: "github.com/simonrowland/sample-project-analysis", last_seen: null },
+      { name: "sample-loop-old", project_id: "sample-loop-old-aaa", repo_identity: null, last_seen: null },
+      { name: "sample-papers", project_id: "pp-bbb", repo_identity: null, last_seen: null },
+      { name: "project", project_id: "project-b6a85f68da", repo_identity: "github.com/example/sample-sim", last_seen: null },
       { name: "project", project_id: "project-95bdb94978", repo_identity: null, last_seen: null },
     ],
   }), attentionPayload({ items: [] }));
   assert("truncated registry names omitted projects", [
     byId.machine.textContent.includes("+436 registered projects unsampled"),
-    byId.machine.textContent.includes("sample-repo-old"),
-    byId.machine.textContent.includes("papers-propulsion"),
-    byId.machine.textContent.includes("simonrowland/sample-project-analysis"),
+    byId.machine.textContent.includes("sample-loop-old"),
+    byId.machine.textContent.includes("sample-papers"),
+    byId.machine.textContent.includes("example/sample-sim"),
     byId.machine.textContent.includes("project · 95bdb94978"),
     !/\bproject, project\b/.test(byId.machine.textContent),
   ].every(Boolean));
@@ -1816,9 +1816,9 @@ async function testInteractiveHistoryAndKeyedRows() {
             controller_key: "p:sample-tool-v2",
             label: "sample-tool-v2",
             project_id: "p",
-            project_name: "battery",
+            project_name: "sample-tool",
             parent_project_id: "p",
-            parent_name: "battery",
+            parent_name: "sample-tool",
             controller_liveness_state: "DEAD",
             in_flight_count: 0,
             owned_live: 0,
@@ -1827,12 +1827,12 @@ async function testInteractiveHistoryAndKeyedRows() {
             retire_command: "python3 scripts/goalflight_session_status.py --retire sample-tool-v2",
           },
           {
-            controller_key: "p:battery-main",
-            label: "battery-main",
+            controller_key: "p:sample-tool-main",
+            label: "sample-tool-main",
             project_id: "p",
-            project_name: "battery",
+            project_name: "sample-tool",
             parent_project_id: "p",
-            parent_name: "battery",
+            parent_name: "sample-tool",
             controller_liveness_state: "ALIVE",
             in_flight_count: 2,
             owned_live: 2,
@@ -1851,7 +1851,7 @@ async function testInteractiveHistoryAndKeyedRows() {
       node.className === "controller-toggle dead-controllers-toggle"
     );
     assert("controllers panel shows live rows and collapses dead leftovers", [
-      liveLabels.includes("battery-main"),
+      liveLabels.includes("sample-tool-main"),
       !liveLabels.includes("sample-tool-v2"),
       toggle && toggle.textContent.includes("1 dead"),
       toggle && toggle.getAttribute("aria-expanded") === "false",
@@ -1870,18 +1870,18 @@ async function testInteractiveHistoryAndKeyedRows() {
     const { byId } = loadConsole(
       fleetPayload({
         controllers: [controllerRow({
-          controller_key: "pm2:pm2",
-          label: "pm2",
-          project_id: "pm2",
-          project_name: "pm2",
-          parent_project_id: "pm2",
-          parent_name: "pm2",
+          controller_key: "ex2:ex2",
+          label: "ex2",
+          project_id: "ex2",
+          project_name: "ex2",
+          parent_project_id: "ex2",
+          parent_name: "ex2",
           controller_liveness_state: "UNKNOWN",
           in_flight_count: 0,
           owned_live: 0,
           generation: 11,
           last_error: "lease lock file missing",
-          probe_command: "python3 scripts/goalflight_fleet_console.py probe-holder --label pm2 --generation 11",
+          probe_command: "python3 scripts/goalflight_fleet_console.py probe-holder --label ex2 --generation 11",
         })],
       }),
       attentionPayload({ items: [] })
@@ -1890,7 +1890,7 @@ async function testInteractiveHistoryAndKeyedRows() {
     assert("UNKNOWN controller names the missing lock and the probe that settles it", [
       section.includes("UNKNOWN"),
       section.includes("lease lock file missing"),
-      section.includes("python3 scripts/goalflight_fleet_console.py probe-holder --label pm2 --generation 11"),
+      section.includes("python3 scripts/goalflight_fleet_console.py probe-holder --label ex2 --generation 11"),
       !section.includes("--retire"),
     ].every(Boolean));
   }
@@ -1899,7 +1899,7 @@ async function testInteractiveHistoryAndKeyedRows() {
     const { byId } = loadConsole(
       fleetPayload({
         controllers: [controllerRow({
-          controller_key: "battery:stream",
+          controller_key: "sample-tool:stream",
           label: "stream-controller",
           wake_mode: "persistent",
           listener_live: 1,
@@ -1936,22 +1936,22 @@ async function testInteractiveHistoryAndKeyedRows() {
       fleetPayload({
         projects: [
           projectRow(mainWorkers, {
-            project_id: "battery", name: "sample-tool-v2",
-            parent_project_id: "battery", parent_name: "sample-tool-v2", worktree_name: null,
-            repo_identity: "github.com/sample-org/sample-tool-v2"
+            project_id: "sample-tool", name: "sample-tool-v2",
+            parent_project_id: "sample-tool", parent_name: "sample-tool-v2", worktree_name: null,
+            repo_identity: "github.com/example/sample-tool-v2"
           }),
           projectRow(adapterWorkers, {
             project_id: "bt-adapter", name: "bt-adapter",
-            parent_project_id: "battery", parent_name: "sample-tool-v2", worktree_name: "bt-adapter",
-            repo_identity: "github.com/sample-org/sample-tool-v2"
+            parent_project_id: "sample-tool", parent_name: "sample-tool-v2", worktree_name: "bt-adapter",
+            repo_identity: "github.com/example/sample-tool-v2"
           }),
         ],
         controllers: [{
-          controller_key: "battery:webui",
+          controller_key: "sample-tool:webui",
           label: "webui",
-          project_id: "battery",
+          project_id: "sample-tool",
           project_name: "sample-tool-v2",
-          parent_project_id: "battery",
+          parent_project_id: "sample-tool",
           parent_name: "sample-tool-v2",
           controller_liveness_state: "ALIVE",
           in_flight_count: 2,
@@ -1964,7 +1964,7 @@ async function testInteractiveHistoryAndKeyedRows() {
       attentionPayload({ items: [] })
     );
     assert("worktree projects group under the parent repo band", [
-      byId.fleet.textContent.includes("sample-org/sample-tool-v2"),
+      byId.fleet.textContent.includes("example/sample-tool-v2"),
       byId.fleet.textContent.includes("2 checkouts") || byId.fleet.textContent.includes("bt-adapter"),
       byId.fleet.textContent.includes("webui-adapter"),
     ].every(Boolean));
@@ -1975,13 +1975,13 @@ async function testInteractiveHistoryAndKeyedRows() {
     assert("controller expansion lists owned workers by worktree name, not a raw path", [
       byId["fleet-section"].textContent.includes("webui-main"),
       byId["fleet-section"].textContent.includes("webui-adapter"),
-      byId["fleet-section"].textContent.includes("sample-org/sample-tool-v2 / bt-adapter"),
+      byId["fleet-section"].textContent.includes("example/sample-tool-v2 / bt-adapter"),
       !byId["fleet-section"].textContent.includes("/Users/"),
     ].every(Boolean));
   }
 
   {
-    const shared = "github.com/sample-org/sample-tool-v2";
+    const shared = "github.com/example/sample-tool-v2";
     const cloneA = projectRow([workerRow({ dispatch_id: "clone-a-live" })], {
       project_id: "bt-main", name: "sample-tool-v2",
       parent_project_id: "bt-main", parent_name: "sample-tool-v2",
@@ -2002,10 +2002,10 @@ async function testInteractiveHistoryAndKeyedRows() {
       parent_project_id: "scratch-right", parent_name: "scratch",
       repo_identity: null,
     });
-    const solo = projectRow([workerRow({ dispatch_id: "sample-repo-live" })], {
-      project_id: "sample-repo-id", name: "sample-repo-checkout",
-      parent_project_id: "sample-repo-id", parent_name: "sample-repo-checkout",
-      repo_identity: "github.com/simonrowland/sample-repo",
+    const solo = projectRow([workerRow({ dispatch_id: "sample-loop-live" })], {
+      project_id: "sample-loop-id", name: "sample-loop-checkout",
+      parent_project_id: "sample-loop-id", parent_name: "sample-loop-checkout",
+      repo_identity: "github.com/example/sample-loop",
     });
     const { byId } = loadConsole(
       fleetPayload({ projects: [cloneA, cloneB, unlinkedA, unlinkedB, solo] }),
@@ -2019,7 +2019,7 @@ async function testInteractiveHistoryAndKeyedRows() {
       .filter((node) => node.className === "proj-path")
       .map((node) => node.textContent);
     assert("separate clones of one GitHub repo share one owner/name band", [
-      titles.filter((title) => title === "sample-org/sample-tool-v2").length === 1,
+      titles.filter((title) => title === "example/sample-tool-v2").length === 1,
       fleetText.includes("2 checkouts"),
       fleetText.includes("clone-a-live"),
       fleetText.includes("bt-verify-live"),
@@ -2040,9 +2040,9 @@ async function testInteractiveHistoryAndKeyedRows() {
       pathBits.filter((text) => text === "2 checkouts").length === 1,
     ].every(Boolean));
     assert("a repo with one checkout renders flat, without a nested checkout list", [
-      titles.includes("simonrowland/sample-repo"),
+      titles.includes("example/sample-loop"),
       !fleetText.includes("1 checkouts"),
-      fleetText.includes("sample-repo-live"),
+      fleetText.includes("sample-loop-live"),
     ].every(Boolean));
     // Mutation control: parent-checkout grouping cannot unify these clones.
     assert("parent ids stay distinct so a directory lens would have split the clones", [
@@ -2053,7 +2053,7 @@ async function testInteractiveHistoryAndKeyedRows() {
   }
 
   {
-    const shared = "github.com/sample-org/sample-tool-v2";
+    const shared = "github.com/example/sample-tool-v2";
     const live = projectRow([workerRow({ dispatch_id: "bt-live" })], {
       project_id: "bt-live-id", name: "bt-live",
       repo_identity: shared,
@@ -2076,7 +2076,7 @@ async function testInteractiveHistoryAndKeyedRows() {
       attentionPayload({ items: [] })
     );
     assert("multi-checkout repos collapse idle checkouts by default", [
-      byId.fleet.textContent.includes("sample-org/sample-tool-v2"),
+      byId.fleet.textContent.includes("example/sample-tool-v2"),
       byId.fleet.textContent.includes("2 checkouts"),
       byId.fleet.textContent.includes("bt-live"),
       !byId.fleet.textContent.includes("bt-idle"),
@@ -2097,7 +2097,7 @@ async function testInteractiveHistoryAndKeyedRows() {
   }
 
   {
-    const repo = "github.com/sample-org/sample-tool-v2";
+    const repo = "github.com/example/sample-tool-v2";
     const labeled = (dispatchId, label, extras) => workerRow(Object.assign({
       dispatch_id: dispatchId,
       controller_label: label,
@@ -2108,10 +2108,10 @@ async function testInteractiveHistoryAndKeyedRows() {
     }, extras || {}));
     const payload = fleetPayload({
       projects: [projectRow([
-        labeled("main-a", "battery-main"),
-        labeled("bugs-a", "battery-bugs"),
-        labeled("webui-a", "battery-webui", { task_ids: ["t-262"] }),
-        labeled("webui-b", "battery-webui"),
+        labeled("main-a", "sample-tool-main"),
+        labeled("bugs-a", "sample-tool-bugs"),
+        labeled("webui-a", "sample-tool-webui", { task_ids: ["t-262"] }),
+        labeled("webui-b", "sample-tool-webui"),
         workerRow({
           dispatch_id: "orphan-a",
           controller_label: null,
@@ -2119,14 +2119,14 @@ async function testInteractiveHistoryAndKeyedRows() {
           controller_state: "unowned",
         }),
       ], {
-        project_id: "battery", name: "sample-tool-v2",
-        parent_project_id: "battery", parent_name: "sample-tool-v2",
+        project_id: "sample-tool", name: "sample-tool-v2",
+        parent_project_id: "sample-tool", parent_name: "sample-tool-v2",
         repo_identity: repo,
       })],
       controllers: [
-        controllerRow({ controller_key: "battery-main", label: "battery-main", owned_live: 1 }),
-        controllerRow({ controller_key: "battery-bugs", label: "battery-bugs", owned_live: 1 }),
-        controllerRow({ controller_key: "battery-webui", label: "battery-webui", owned_live: 2 }),
+        controllerRow({ controller_key: "sample-tool-main", label: "sample-tool-main", owned_live: 1 }),
+        controllerRow({ controller_key: "sample-tool-bugs", label: "sample-tool-bugs", owned_live: 1 }),
+        controllerRow({ controller_key: "sample-tool-webui", label: "sample-tool-webui", owned_live: 2 }),
       ],
     });
     const { api, byId } = loadConsole(payload, attentionPayload({ items: [] }));
@@ -2139,9 +2139,9 @@ async function testInteractiveHistoryAndKeyedRows() {
       byId.fleet.textContent.includes("unowned"),
     ].every(Boolean));
 
-    const webui = controllerEntry(byId["fleet-section"], "battery-webui");
-    const main = controllerEntry(byId["fleet-section"], "battery-main");
-    const bugs = controllerEntry(byId["fleet-section"], "battery-bugs");
+    const webui = controllerEntry(byId["fleet-section"], "sample-tool-webui");
+    const main = controllerEntry(byId["fleet-section"], "sample-tool-main");
+    const bugs = controllerEntry(byId["fleet-section"], "sample-tool-bugs");
     const unowned = controllerEntry(byId["fleet-section"], "unowned");
     assert("unowned controller row is present for unlabeled workers", unowned != null);
     const expandOf = (entry) => descendants(entry).find((node) =>

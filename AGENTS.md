@@ -128,13 +128,14 @@ responsibility:
 selection_json="$(python3 scripts/dispatch_watcher_gate.py --review-pattern '<pattern-1>' --review-pattern '<pattern-2>')"
 ```
 
-The policy's `optional_untracked_modules` are gitignored local-only tests. The
-selector includes each declared path when present and ignores it when absent,
-so a clean clone can select a gate. When local-only coverage is needed, prefer
+The policy's `required_untracked_modules` are gitignored local-only tests. A
+green selector requires every declared path to exist in the checkout. Prefer
 copying `tests/python/ext/` from the main checkout into the dedicated gate
-worktree before selecting. If that is unavailable, run the selector in the main
-checkout, where the selector itself is read-only. Do not run a test suite in the
-main checkout because tests can reset live worktree seats.
+worktree before selecting because that keeps the module inventory with the
+isolated gate environment. If that is unavailable, run the selector in the main
+checkout, where the selector itself is read-only. The selector's error lists
+missing paths and gives this remedy. Do not run a test suite in the main
+checkout because tests can reset live worktree seats.
 
 After the gate run, remove the copied directory; using a throwaway gate
 worktree and removing it wholesale avoids leaving stale local-only files in a
@@ -164,7 +165,7 @@ selector requests the deployed baseline and candidate; a candidate-only policy
 uses a single remote run. Unsupported target lists stop before execution.
 
 ```sh
-export GOALFLIGHT_REMOTE_CI_CONFIG=$HOME/Repos/goal-flight/.goal-flight/remote-ci.json
+export GOALFLIGHT_REMOTE_CI_CONFIG=/Users/me/Repos/goal-flight/.goal-flight/remote-ci.json
 DEPLOYED_SHA='<deployed-sha>'
 python3 - "$selection_json" "$DEPLOYED_SHA" <<'PY'
 import json

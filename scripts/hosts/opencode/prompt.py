@@ -7,7 +7,7 @@ This helper keeps a single headless server (or attaches to one) and sends the
 prompt through POST /session/{id}/message.
 
 Usage:
-  source ~/.config/opencode/litellm.env
+  source ~/.config/goal-flight/litellm.env
   ./scripts/hosts/opencode/prompt.py -m litellm/nano "Reply with one word: pong"
   ./scripts/hosts/opencode/prompt.py --routing-test
 """
@@ -43,7 +43,7 @@ EXPECTED_ROUTING = ("AGENTS.md", "SKILL.md")
 def _load_litellm_env() -> None:
     if os.environ.get("LITELLM_API_KEY") or os.environ.get("LITELLM_MASTER_KEY"):
         return
-    env_file = Path.home() / ".config/opencode/litellm.env"
+    env_file = Path.home() / ".config/goal-flight/litellm.env"
     if not env_file.is_file():
         return
     for line in env_file.read_text().splitlines():

@@ -19,6 +19,7 @@ from pathlib import Path
 import subprocess
 import struct
 import sys
+import tempfile
 import time
 from typing import Awaitable, Callable
 import uuid
@@ -29,6 +30,7 @@ import goalflight_output_redact
 import goalflight_terminal
 
 SYSTEM_STARVED_CACHE_TTL_S = 30.0
+DARWIN_LOW_POWER_CACHE_TTL_S = 60.0
 SYSTEM_STARVED_IDLE_PCT = 20.0
 LOW_POWER_RELAX_FACTOR = 3.0
 # Absolute ceiling on the EXTRA grace the low-power relax may add, in seconds.
@@ -52,6 +54,7 @@ TREE_PROBE_SKIPPED = "skipped"
 TREE_PROBE_MEASURED = "measured"
 TREE_PROBE_UNAVAILABLE = "unavailable"
 _SYSTEM_STARVED_CACHE: tuple[float, bool] | None = None
+_DARWIN_LOW_POWER_CACHE: tuple[float, bool] | None = None
 _STATUS_EPOCH_SCHEMAS = {"goalflight.acp-run.v1", "goalflight.status.v1"}
 _STATUS_EPOCH_CACHE: dict[str, str] = {}
 _TEST_ACTIVE_TIME_SCALE: tuple[float, float] | None = None
@@ -240,6 +243,25 @@ def _parse_last_idle_pct(output: str) -> float | None:
 def _darwin_low_power_mode_enabled(
     check_output: Callable[..., str] = subprocess.check_output,
 ) -> bool | None:
+    global _DARWIN_LOW_POWER_CACHE
+    monotonic_now = time.monotonic()
+    if _DARWIN_LOW_POWER_CACHE is not None:
+        cached_at, enabled = _DARWIN_LOW_POWER_CACHE
+        if 0 <= monotonic_now - cached_at < DARWIN_LOW_POWER_CACHE_TTL_S:
+            return enabled
+
+    cache_path = goalflight_compat.resolve_state_dir() / "liveness-low-power.json"
+    try:
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        captured_at = cached.get("captured_at") if isinstance(cached, dict) else None
+        enabled = cached.get("enabled") if isinstance(cached, dict) else None
+        age = time.time() - float(captured_at)
+        if isinstance(enabled, bool) and 0 <= age < DARWIN_LOW_POWER_CACHE_TTL_S:
+            _DARWIN_LOW_POWER_CACHE = (monotonic_now - age, enabled)
+            return enabled
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        pass
+
     output = check_output(
         ["pmset", "-g"],
         stderr=subprocess.DEVNULL,
@@ -251,7 +273,27 @@ def _darwin_low_power_mode_enabled(
     for raw_line in output.splitlines():
         parts = raw_line.strip().lower().split()
         if len(parts) >= 2 and parts[0] == "lowpowermode":
-            return parts[-1] == "1"
+            enabled = parts[-1] == "1"
+            _DARWIN_LOW_POWER_CACHE = (monotonic_now, enabled)
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                fd, temporary = tempfile.mkstemp(
+                    prefix=".liveness-low-power-", dir=cache_path.parent
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                        json.dump(
+                            {"captured_at": time.time(), "enabled": enabled},
+                            stream,
+                            separators=(",", ":"),
+                        )
+                    os.replace(temporary, cache_path)
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.unlink(temporary)
+            except OSError:
+                pass
+            return enabled
     # pmset ran but did not report the key. That is not proof the machine is
     # in high-power mode; treat as unknown so the watcher grants the same
     # bounded starvation grace as a failed read.

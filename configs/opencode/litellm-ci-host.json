@@ -7,9 +7,9 @@
   "provider": {
     "litellm": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "LiteLLM (example)",
+      "name": "LiteLLM",
       "options": {
-        "baseURL": "http://model-proxy.example:4000/v1",
+        "baseURL": "http://ci-host-3:4000/v1",
         "apiKey": "{env:LITELLM_API_KEY}"
       }
     }

@@ -392,41 +392,40 @@ def test_missing_record_age_carries_only_for_matching_tree_identity(
     assert not gates[file_changed.name]["eligible"], gates[file_changed.name]
 
 
-def test_journal_attempt_unknown_is_kept_and_home_counts_are_disjoint(
+def test_recent_status_keeps_home_and_counts_are_disjoint(
     tmp_path: Path, monkeypatch,
 ) -> None:
-    homes, ledger, _dispatch, _pidfiles = reaper_tests._fixture_tree(
+    homes, ledger, dispatch, _pidfiles = reaper_tests._fixture_tree(
         tmp_path, monkeypatch,
     )
-    journal_home = reaper_tests._home(homes, "journal-unknown-home")
+    status_home = reaper_tests._home(homes, "recent-status-home")
     unreached_home = reaper_tests._home(homes, "not-reached-home")
+    old = (reaper_tests.NOW - dt.timedelta(days=10)).timestamp()
+    reaper_tests._set_tree_mtime(status_home, old - 1)
+    reaper_tests._set_tree_mtime(unreached_home, old)
+    reaper_tests._set_home_creation_age(monkeypatch, status_home, old)
+    status = dispatch / f"{status_home.name}.status.json"
+    status.write_text("{invalid", encoding="utf-8")
+    recent = (reaper_tests.NOW - dt.timedelta(minutes=5)).timestamp()
+    os.utime(status, (recent, recent))
     clock = [0.0]
     monkeypatch.setattr(reaper.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(
-        reaper, "_read_project_registry_strict",
-        lambda: [{"project_root": str(tmp_path / "project")}],
-    )
-    import goalflight_worktree_pool
-    monkeypatch.setattr(
-        goalflight_worktree_pool, "_bounded_journal_attempt_evidence",
-        lambda *_args, **_kwargs: ("unreadable", None, None, None),
-    )
     original_eligibility = reaper._codex_home_eligibility
 
-    def expire_after_unknown(home, **kwargs):
+    def expire_after_recent_status(home, **kwargs):
         result = original_eligibility(home, **kwargs)
-        if home == journal_home and result.get("reason") == "journal_attempt_unknown":
+        if home == status_home and result.get("reason") == "recent_status":
             clock[0] = 10.0
         return result
 
-    monkeypatch.setattr(reaper, "_codex_home_eligibility", expire_after_unknown)
+    monkeypatch.setattr(reaper, "_codex_home_eligibility", expire_after_recent_status)
     report = reaper_tests._run_codex_maintenance(
         homes, ledger, delete=True, deadline=10.0,
     )
 
-    assert journal_home.is_dir()
+    assert status_home.is_dir()
     assert unreached_home.is_dir()
-    assert report["kept_reasons"]["journal_attempt_unknown"] == 1
+    assert report["kept_reasons"]["recent_status"] == 1
     assert report["not_reached_count"] == 1
     _assert_home_counts_add_up(report)
 

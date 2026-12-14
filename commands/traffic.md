@@ -1,5 +1,5 @@
 ---
-description: "Use when the user invokes /goal-flight traffic to show live workers by model (luna/sol/astra/grok/...) and controller, flagging sol and astra overuse."
+description: "Use when the user invokes /goal-flight traffic to show live workers by model (luna/sol/astra/grok/...) and controller, flagging astra for sparing use."
 ---
 
 # traffic

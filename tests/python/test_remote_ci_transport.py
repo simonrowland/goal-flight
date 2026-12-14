@@ -1025,14 +1025,14 @@ def test_box_daemon_processes_cancellation_before_wrapper_result(tmp_path, monke
 
 def test_checkout_basename_is_a_single_directory_name(tmp_path):
     raw = _profile_raw_config(tmp_path)
-    raw["checkout_basename"] = "pm2"
+    raw["checkout_basename"] = "ex2"
     raw["environment"] = {"requirements": ["pytest==9.1.1"]}
     path = tmp_path / "config.json"
     path.write_text(json.dumps(raw), encoding="utf-8")
     config = _load_fake_node_config(path)
-    assert config.checkout_basename == "pm2"
+    assert config.checkout_basename == "ex2"
 
-    raw["checkout_basename"] = "../pm2"
+    raw["checkout_basename"] = "../ex2"
     path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(ci.ConfigError, match="checkout_basename"):
         _load_fake_node_config(path)
@@ -1073,11 +1073,11 @@ def test_box_required_paths_gate_remote_health_with_a_reason(tmp_path):
 def test_profile_receipt_probes_require_named_expected_outputs(tmp_path):
     raw = _profile_raw_config(tmp_path)
     raw["environment"] = {"requirements": ["pytest==9.1.1"]}
-    raw["boxes"]["box-a"]["env"]["SAMPLE_REPO"] = str(tmp_path / "sample-repo")
-    raw["local_env"] = {"SAMPLE_REPO": str(tmp_path / "sample-repo")}
+    raw["boxes"]["box-a"]["env"]["SAMPLE_LOOP"] = str(tmp_path / "sample-loop")
+    raw["local_env"] = {"SAMPLE_LOOP": str(tmp_path / "sample-loop")}
     raw["receipt_probes"] = {
-        "sample-repo_commit": {
-            "command": ["git", "-C", "${SAMPLE_REPO}", "rev-parse", "--short=8", "HEAD"],
+        "sample_loop_commit": {
+            "command": ["git", "-C", "${SAMPLE_LOOP}", "rev-parse", "--short=8", "HEAD"],
             "expected": "b1c53115",
         },
         "engine_version": {"command": [sys.executable, "--version"]},
@@ -1094,7 +1094,7 @@ def test_profile_receipt_probes_require_named_expected_outputs(tmp_path):
     config_path.write_text(json.dumps(raw), encoding="utf-8")
     config = _load_fake_node_config(config_path)
 
-    assert config.receipt_probes["sample-repo_commit"] == raw["receipt_probes"]["sample-repo_commit"]
+    assert config.receipt_probes["sample_loop_commit"] == raw["receipt_probes"]["sample_loop_commit"]
     assert config.receipt_probes["engine_version"] == raw["receipt_probes"]["engine_version"]
 
 @pytest.mark.parametrize("entry", [
@@ -1721,13 +1721,16 @@ def test_wrapper_rejects_dirty_lfs_pointer_even_when_tree_verdict_is_cached(
         ci._worktree_snapshot_identity(repo, policy_cache_dir=cache_dir)
 
 
-def test_daemon_rejects_lfs_pointer_in_submitted_snapshot_tree(tmp_path: Path):
+@pytest.mark.parametrize("warm", [False, True])
+def test_daemon_rejects_lfs_pointer_in_submitted_snapshot_tree(tmp_path: Path, warm):
     repo = tmp_path / "repo"
     _init_repo(repo)
     (repo / "README").write_text("source\n", encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "source")
     head_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    if warm:
+        assert ci._unsupported_snapshot_reason(repo, policy_cache_dir=tmp_path / "state") is None
     pointer = (
         b"version https://git-lfs.github.com/spec/v1\n"
         b"oid sha256:" + b"e" * 64 + b"\nsize 123\n"
@@ -2190,6 +2193,24 @@ def test_snapshot_inspection_rejects_an_expired_setup_deadline(tmp_path: Path):
         )
     assert str(exc_info.value) == "snapshot setup deadline exceeded"
 
+
+def test_snapshot_inspection_slow_walk_within_setup_budget(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(ci, "SNAPSHOT_SETUP_TIMEOUT_SECONDS", 2.0)
+
+    def slow_inspector(argv, *args, **kwargs):
+        assert kwargs["timeout"] == pytest.approx(2.0)
+        time.sleep(1.0)
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps({"untracked_nested_repositories": []}), "",
+        )
+
+    monkeypatch.setattr(ci.subprocess, "run", slow_inspector)
+
+    assert ci._inspect_worktree_paths_bounded(
+        tmp_path, [], [], deadline=time.monotonic() + 5,
+    ) == {"untracked_nested_repositories": []}
+
+
 def test_snapshot_inspection_subprocess_observes_setup_deadline(tmp_path: Path, monkeypatch):
     repo = tmp_path / "repo"
     _init_repo(repo)
@@ -2197,15 +2218,36 @@ def test_snapshot_inspection_subprocess_observes_setup_deadline(tmp_path: Path, 
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "source")
     original_run = subprocess.run
+    monkeypatch.setattr(ci, "SNAPSHOT_SETUP_TIMEOUT_SECONDS", 1.0)
 
     def timeout_inspector(argv, *args, **kwargs):
         if len(argv) > 1 and argv[1] == "-c" and "_inspect_worktree_paths" in argv[2]:
+            assert kwargs["timeout"] == pytest.approx(1.0)
+            time.sleep(kwargs["timeout"] + 0.01)
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
         return original_run(argv, *args, **kwargs)
 
     monkeypatch.setattr(ci.subprocess, "run", timeout_inspector)
     with pytest.raises(ci.RemoteCIError, match="worktree inspection command timed out"):
         ci._unsupported_snapshot_reason(repo, deadline=time.monotonic() + 10)
+
+
+def test_snapshot_inspection_rejects_subsecond_remaining_budget(
+    tmp_path: Path, monkeypatch,
+):
+    def unexpected_inspector(*args, **kwargs):
+        pytest.fail("inspection subprocess must not start below the timeout floor")
+
+    monkeypatch.setattr(ci.subprocess, "run", unexpected_inspector)
+
+    with pytest.raises(ci.RemoteCIError) as exc_info:
+        ci._inspect_worktree_paths_bounded(
+            tmp_path, [], [], deadline=time.monotonic() + 0.5,
+        )
+
+    assert str(exc_info.value) == (
+        "snapshot setup deadline exceeded while inspecting worktree"
+    )
 
 
 def test_snapshot_git_command_cap_keeps_timeout_exception(tmp_path: Path, monkeypatch):
@@ -3142,44 +3184,70 @@ def test_pair_result_budget_scales_with_recheck_arms(tmp_path):
     ) == single_request_budget * (2 + 2 * 3 * 2)
 
 
-def test_node_execution_deadline_uses_cpu_with_a_wall_backstop():
+def test_node_execution_deadline_uses_cpu_and_no_progress_budgets():
     cpu_budget = 3 * 60 * 60
     wall_budget = ci_node._execution_wall_timeout(cpu_budget)
+    no_progress_timeout = 1800
 
     assert wall_budget == max(3 * cpu_budget, cpu_budget + 6 * 60 * 60)
-    # 1.6 CPU hours fits the configured 3-hour budget, while the observed
-    # 5.5-hour wall run would have exceeded a 3-hour wall deadline.
-    assert ci_node._execution_deadline_kind(1.6 * 3600, 5.5 * 3600,
-                                            cpu_budget, wall_budget) is None
+    assert ci_node._execution_deadline_kind(1.6 * 3600, 100,
+                                            cpu_budget, no_progress_timeout) is None
     assert ci_node._execution_deadline_kind(cpu_budget + 1, 100,
-                                            cpu_budget, wall_budget) == "cpu"
-    assert ci_node._execution_deadline_kind(0, wall_budget,
-                                            cpu_budget, wall_budget) == "wall"
+                                            cpu_budget, no_progress_timeout) == "cpu"
+    assert ci_node._execution_deadline_kind(0, no_progress_timeout,
+                                            cpu_budget, no_progress_timeout) == "no-progress"
     assert ci_node._execution_wall_timeout(7200, 12600) == 12600
-    assert ci_node._execution_deadline_kind(0, 12600, 7200, 12600) == "wall"
 
 
-def test_node_enforces_configured_command_wall_timeout(node_env):
+@pytest.mark.parametrize("output", ["stdout", "stderr", "junit", None])
+def test_node_wall_warning_and_no_progress_deadline(node_env, output):
     _config_value, _executor, _runner, node = node_env
     admitted = node.call(
-        "enqueue", request_id="explicit-wall-cap", arm="candidate",
+        "enqueue", request_id="wall-warning-and-stall", arm="candidate",
         owner=RemoteRunner._owner(), repo="goal-flight",
         max_concurrent_seats=2, queue_wait_seconds=5,
     )
     held = wait_state(node, admitted, {"admitted"})
+    if output is None:
+        script = "import time; time.sleep(20)"
+    else:
+        script = (
+            "import sys, time; from pathlib import Path\n"
+            "for _ in range(20):\n"
+            "    time.sleep(0.1)\n"
+        )
+        if output == "junit":
+            script += (
+                f"    path = Path({held['run_directory']!r}) / 'pytest-results.xml'\n"
+                "    with path.open('a') as report:\n"
+                "        report.write('progress\\n')\n"
+            )
+        else:
+            script += f"    print('progress', file=sys.{output}, flush=True)\n"
     node.call(
         "start", **key(held),
         command={
-            "argv": [sys.executable, "-c", "import time; time.sleep(2)"],
-            "env": _source_bundle_env(held), "timeout": 30, "wall_timeout": 0.3,
+            "argv": [sys.executable, "-c", script],
+            "env": {**_source_bundle_env(held), ci_node.NO_PROGRESS_TIMEOUT_ENV: "1.25"},
+            "timeout": 30, "wall_timeout": 0.3,
         },
     )
 
-    completed = wait_state(node, held, {"released"}, timeout_seconds=5)
-
-    assert completed["result"]["status"] == "killed-by-deadline"
-    assert completed["result"]["deadline_kind"] == "wall"
+    completed = wait_state(node, held, {"released"}, timeout_seconds=10)
+    result = completed["result"]
+    stderr = (Path(held["run_directory"]) / "stderr").read_text().splitlines()
+    warnings = [line for line in stderr if line.startswith("WARN slow-run:")]
+    assert len(warnings) == 2
+    assert "passed 1x wall_timeout_seconds=0.3s" in warnings[0]
+    assert "passed 2x wall_timeout_seconds=0.3s" in warnings[1]
     assert completed["wall_timeout_seconds"] == 0.3
+    if output is None:
+        assert result["status"] == "killed-by-deadline"
+        assert result["returncode"] == 124
+        assert result["deadline_kind"] == "no-progress"
+        assert "INCOMPLETE: no-progress window=1.25s last-progress age=" in result["error"]
+    else:
+        assert result["returncode"] == 0
 
 
 def test_node_cpu_sampler_uses_own_cpu_high_water(monkeypatch):
@@ -3193,6 +3261,16 @@ def test_node_cpu_sampler_uses_own_cpu_high_water(monkeypatch):
     assert first == 0.1
     assert second == 0.2
     assert ci_node._execution_deadline_kind(second, 0.5, 0.15, 8.0) == "cpu"
+
+
+def test_cpu_sampler_leaves_accounted_cpu_unchanged_on_partial_sample(monkeypatch):
+    members = {101: (1, 1), 102: (1, 2)}
+    samples = {}
+    monkeypatch.setattr(ci_node, "_process_cpu_usage",
+                        lambda pid, _started: 0.25 if pid == 101 else None)
+
+    assert ci_node._process_tree_cpu_seconds({}, samples, members=members) is None
+    assert samples == {}
 
 
 def test_rusage_info_v2_abi_size_is_160_bytes():
@@ -3264,7 +3342,7 @@ def test_cpu_sampler_counts_reused_pid_as_new_incarnation(monkeypatch):
     ) is None
     assert ci_node._execution_deadline_kind(
         tracker["seconds"], 8.0, 2.0, 8.0, cpu_accounting_fallback=True,
-    ) == "wall"
+    ) == "no-progress"
 
 
 def _memory_sample(footprint, *, pressure=8, unreadable=0, readable=1, top=()):
@@ -3857,7 +3935,7 @@ def test_new_node_memory_result_remains_terminal_for_an_old_client_shape():
     assert ci._remote_returncode(new_node_result) == 1
 
 
-def test_incomplete_coalition_scans_latch_unavailable_and_only_wall_backstop_kills(
+def test_incomplete_coalition_scans_latch_unavailable_and_only_no_progress_kills(
     monkeypatch, tmp_path,
 ):
     monkeypatch.setattr(ci_node, "_coalition_members", lambda _cid: None)
@@ -3873,12 +3951,13 @@ def test_incomplete_coalition_scans_latch_unavailable_and_only_wall_backstop_kil
     ) is None
     assert ci_node._execution_deadline_kind(
         tracker["seconds"], 8.0, 2.0, 8.0, cpu_accounting_fallback=True,
-    ) == "wall"
+    ) == "no-progress"
 
 
 @pytest.mark.parametrize("status, expected_kind", [
     ("killed-by-deadline", "cpu"),
     ("killed-by-deadline", "wall"),
+    ("killed-by-deadline", "no-progress"),
 ])
 def test_watch_preserves_node_deadline_label_and_metrics(
     tmp_path, status, expected_kind,
@@ -3895,6 +3974,8 @@ def test_watch_preserves_node_deadline_label_and_metrics(
                     "deadline_kind": expected_kind, "wall_seconds": 22000,
                     "cpu_seconds": 10801 if expected_kind == "cpu" else 0,
                     "last_progress": 8192,
+                    "error": "INCOMPLETE: no-progress window=1800s last-progress age=1801s"
+                    if expected_kind == "no-progress" else None,
                 },
             }
 
@@ -3906,6 +3987,8 @@ def test_watch_preserves_node_deadline_label_and_metrics(
     assert outcome.status == "killed-by-deadline"
     assert f"killed-by-deadline/{expected_kind}" in outcome.error
     assert "last_progress=8192 bytes" in outcome.error
+    if expected_kind == "no-progress":
+        assert "INCOMPLETE: no-progress window=1800s last-progress age=1801s" in outcome.error
 
 def test_watch_gives_setup_execution_and_finalization_separate_deadlines(
     tmp_path, monkeypatch,
@@ -4038,8 +4121,8 @@ def test_blocking_watch_publishes_fresh_heartbeat_past_execution_deadline(
                 },
             }
 
-    def advance(seconds):
-        clock["now"] += seconds
+    def advance(_seconds):
+        clock["now"] += 800 if clock["now"] == 0 else 80
 
     runner = RemoteRunner(config, executor=lambda *_a, **_k: None, sleeper=advance)
     config.queue_dir.mkdir(parents=True, exist_ok=True)
@@ -4058,7 +4141,7 @@ def test_blocking_watch_publishes_fresh_heartbeat_past_execution_deadline(
     progress_path = config.result_dir / "blocking-heartbeat.json"
     progress = json.loads(progress_path.read_text(encoding="utf-8"))
     assert outcome.status == "green"
-    assert clock["now"] > config.runner.timeout_seconds
+    assert clock["now"] > sum(ci._remote_phase_budgets(config).values())
     assert progress["status"] == "SUBMITTED"
     assert progress["candidate"]["lease"]["heartbeat_at"] > 1000.05
 
@@ -6448,14 +6531,14 @@ def test_remote_ci_worker_environment_uses_each_projects_spool(tmp_path, monkeyp
     state = tmp_path / "controller-state"
     monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(state))
     goalflight_root = tmp_path / "goal-flight"
-    pm2_root = tmp_path / "pm2"
+    ex2_root = tmp_path / "ex2"
     goalflight_config = goalflight_root / ".goal-flight" / "remote-ci.json"
-    pm2_config = pm2_root / ".goal-flight" / "remote-ci.json"
+    ex2_config = ex2_root / ".goal-flight" / "remote-ci.json"
     goalflight_spool = state / "remote-ci" / "spool"
-    pm2_spool = state / "remote-ci" / "projects" / "pm2" / "spool"
+    ex2_spool = state / "remote-ci" / "projects" / "ex2" / "spool"
     projects = (
         (goalflight_root, goalflight_config, goalflight_spool, {}),
-        (pm2_root, pm2_config, pm2_spool, {}),
+        (ex2_root, ex2_config, ex2_spool, {}),
     )
     worktree = tmp_path / "worker-worktree"
     worktree.mkdir()
@@ -6503,15 +6586,15 @@ def test_remote_ci_worker_environment_uses_each_projects_spool(tmp_path, monkeyp
         assert own_requests in resolved_seatbelt_roots
         assert other_requests not in resolved_seatbelt_roots
 
-def test_pm2_worker_routes_to_its_project_daemon(tmp_path, monkeypatch):
-    project_root = tmp_path / "pm2"
+def test_ex2_worker_routes_to_its_project_daemon(tmp_path, monkeypatch):
+    project_root = tmp_path / "ex2"
     config_path = project_root / ".goal-flight" / "remote-ci.json"
     _init_repo(project_root)
     state = tmp_path / "controller-state"
-    spool = state / "remote-ci" / "projects" / "pm2" / "spool"
-    state_dir = state / "remote-ci" / "projects" / "pm2" / "state"
+    spool = state / "remote-ci" / "projects" / "ex2" / "spool"
+    state_dir = state / "remote-ci" / "projects" / "ex2" / "state"
     raw = _raw_config(tmp_path, token_pool_size=1)
-    raw["repo"] = "pm2"
+    raw["repo"] = "ex2"
     raw["fallback"] = "local"
     raw["paths"].update({
         "queue_dir": str(spool / "requests"),
@@ -6525,7 +6608,7 @@ def test_pm2_worker_routes_to_its_project_daemon(tmp_path, monkeypatch):
     raw["boxes"]["box-a"]["managed_run_directory"] = "/var/lib/goalflight/remote-ci-test"
     config_path.parent.mkdir(parents=True)
     config_path.write_text(json.dumps(raw), encoding="utf-8")
-    _declare_repo_identity(project_root, "pm2")
+    _declare_repo_identity(project_root, "ex2")
 
     monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(state))
     monkeypatch.delenv("GOALFLIGHT_REMOTE_CPU_ROUTE", raising=False)
@@ -6555,7 +6638,7 @@ def test_pm2_worker_routes_to_its_project_daemon(tmp_path, monkeypatch):
     monkeypatch.setattr(ci, "submit_request", submit)
     monkeypatch.setattr(
         ci, "_run_local_command",
-        lambda *_args, **_kwargs: pytest.fail("pm2 worker fell back locally"),
+        lambda *_args, **_kwargs: pytest.fail("ex2 worker fell back locally"),
         raising=False,
     )
 
@@ -6564,22 +6647,22 @@ def test_pm2_worker_routes_to_its_project_daemon(tmp_path, monkeypatch):
         sys.executable, "-c", "print('local')",
     ]) == 0
 
-    assert submitted["repo"] == "pm2"
-    assert submitted["payload"]["project_id"] == "pm2"
+    assert submitted["repo"] == "ex2"
+    assert submitted["payload"]["project_id"] == "ex2"
     assert submitted["queue_dir"] == spool / "requests"
     assert submitted["result_dir"] == spool / "results"
 
 def test_invalid_remote_ci_spool_shape_exits_two_without_local_run(
     tmp_path, monkeypatch, capsys,
 ):
-    project_root = tmp_path / "pm2"
+    project_root = tmp_path / "ex2"
     config_path = project_root / ".goal-flight" / "remote-ci.json"
     _init_repo(project_root)
     state = tmp_path / "controller-state"
-    configured_spool = state / "remote-ci" / "projects" / "pm2" / "spool"
-    wrong_results = state / "remote-ci" / "projects" / "pm2" / "other-results"
+    configured_spool = state / "remote-ci" / "projects" / "ex2" / "spool"
+    wrong_results = state / "remote-ci" / "projects" / "ex2" / "other-results"
     raw = _raw_config(tmp_path, token_pool_size=1)
-    raw["repo"] = "pm2"
+    raw["repo"] = "ex2"
     raw["fallback"] = "local"
     raw["paths"].update({
         "queue_dir": str(configured_spool / "requests"),
@@ -6591,7 +6674,7 @@ def test_invalid_remote_ci_spool_shape_exits_two_without_local_run(
     raw["boxes"]["box-a"]["managed_run_directory"] = "/var/lib/goalflight/remote-ci-test"
     config_path.parent.mkdir(parents=True)
     config_path.write_text(json.dumps(raw), encoding="utf-8")
-    _declare_repo_identity(project_root, "pm2")
+    _declare_repo_identity(project_root, "ex2")
 
     monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(state))
     monkeypatch.delenv("GOALFLIGHT_REMOTE_CPU_ROUTE", raising=False)
@@ -6620,14 +6703,14 @@ def test_invalid_remote_ci_spool_shape_exits_two_without_local_run(
 def test_spool_creation_failure_launches_without_grant_and_follows_fallback(
     tmp_path, monkeypatch, capsys, fallback, expected_rc,
 ):
-    project_root = tmp_path / "pm2"
+    project_root = tmp_path / "ex2"
     config_path = project_root / ".goal-flight" / "remote-ci.json"
     _init_repo(project_root)
     state = tmp_path / "controller-state"
-    spool = state / "remote-ci" / "projects" / "pm2" / "spool"
-    state_dir = state / "remote-ci" / "projects" / "pm2" / "state"
+    spool = state / "remote-ci" / "projects" / "ex2" / "spool"
+    state_dir = state / "remote-ci" / "projects" / "ex2" / "state"
     raw = _raw_config(tmp_path, token_pool_size=1)
-    raw["repo"] = "pm2"
+    raw["repo"] = "ex2"
     raw["fallback"] = fallback
     raw["paths"].update({
         "queue_dir": str(spool / "requests"),
@@ -6640,7 +6723,7 @@ def test_spool_creation_failure_launches_without_grant_and_follows_fallback(
     raw["boxes"]["box-a"]["managed_run_directory"] = "/var/lib/goalflight/remote-ci-test"
     config_path.parent.mkdir(parents=True)
     config_path.write_text(json.dumps(raw), encoding="utf-8")
-    _declare_repo_identity(project_root, "pm2")
+    _declare_repo_identity(project_root, "ex2")
     spool.parent.mkdir(parents=True)
     spool.write_text("blocks spool directory creation", encoding="utf-8")
     monkeypatch.setenv("GOALFLIGHT_STATE_DIR", str(state))
@@ -6899,11 +6982,11 @@ def test_request_without_project_id_is_refused_without_borrowing_daemon_identity
     assert result["fallback_reason"] == "missing-project-id"
 
 def test_profile_pytest_workers_cap_rewrites_commands_and_selections(tmp_path):
-    root = tmp_path / "example-sim"
+    root = tmp_path / "sample-sim"
     (root / "tests").mkdir(parents=True)
     (root / "tests" / "test_cap.py").write_text("def test_cap(): pass\n", encoding="utf-8")
     raw = _profile_raw_config(root)
-    raw["repo"] = "example-sim"
+    raw["repo"] = "sample-sim"
     raw["fallback"] = "queue"
     raw["boxes"]["box-a"]["max_concurrent_seats"] = 1
     raw["runner"]["pytest_workers_cap"] = 4
@@ -6912,7 +6995,7 @@ def test_profile_pytest_workers_cap_rewrites_commands_and_selections(tmp_path):
     path.write_text(json.dumps(raw), encoding="utf-8")
     config = _load_fake_node_config(path)
 
-    command_request = _command_request("cap-command", repo_root=root, project_id="example-sim")
+    command_request = _command_request("cap-command", repo_root=root, project_id="sample-sim")
     command_request["command"] = [
         sys.executable, "-m", "pytest", "-n", "auto", "tests/test_cap.py",
     ]
@@ -6921,7 +7004,7 @@ def test_profile_pytest_workers_cap_rewrites_commands_and_selections(tmp_path):
     selection_request = {
         "schema": ci.REQUEST_SCHEMA,
         "request_id": "cap-selection",
-        "project_id": "example-sim",
+        "project_id": "sample-sim",
         "kind": "targeted",
         "tip_sha": "a" * 40,
         "candidate_sha": "b" * 40,
@@ -6936,7 +7019,7 @@ def test_profile_pytest_workers_cap_rewrites_commands_and_selections(tmp_path):
     assert normalized_selection["selection"] == ["-n", "4", "tests/test_cap.py"]
 
 def test_profile_pytest_workers_cap_preserves_serial_execution(tmp_path):
-    root = tmp_path / "example-sim"
+    root = tmp_path / "sample-sim"
     (root / "tests").mkdir(parents=True)
     (root / "tests" / "test_cap.py").write_text("def test_cap(): pass\n", encoding="utf-8")
     raw = _profile_raw_config(root)
@@ -6960,7 +7043,7 @@ def test_profile_pytest_workers_cap_preserves_serial_execution(tmp_path):
 def test_profile_worker_cap_rejects_unsupported_or_duplicate_worker_options(
     tmp_path, worker_args,
 ):
-    root = tmp_path / "example-sim"
+    root = tmp_path / "sample-sim"
     (root / "tests").mkdir(parents=True)
     (root / "tests" / "test_cap.py").write_text("def test_cap(): pass\n", encoding="utf-8")
     raw = _profile_raw_config(root)
@@ -7417,6 +7500,36 @@ def test_choose_box_drain_wait_does_not_extend_request_deadline(tmp_path, monkey
     assert flag.exists()
 
 
+def test_single_box_drain_wait_prepares_only_after_drain_clears(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    runner = RemoteRunner(config, executor=lambda *_a, **_k: None)
+    node = runner.nodes["box-a"]
+    prepared = []
+    calls = []
+    blocked = [True]
+
+    def drain_boxes(_config):
+        return {"box-a"} if blocked[0] else set()
+
+    monkeypatch.setattr(ci, "_drain_unavailable_boxes", drain_boxes)
+    runner.sleeper = lambda _delay: blocked.__setitem__(0, False)
+    node.call = lambda operation, **_kwargs: calls.append(operation) or {"ok": True}
+
+    def prepare(placement):
+        prepared.append(placement)
+        return node, {}
+
+    selected, _node, result = runner._admit_new_work(
+        "box-a", "submit", with_host=False, deadline=time.monotonic() + 1,
+        prepare=prepare, box_set=("box-a",),
+    )
+
+    assert selected == "box-a"
+    assert result == {"ok": True}
+    assert prepared == ["box-a"]
+    assert calls == ["submit"]
+
+
 def test_request_box_set_limits_placement(tmp_path, monkeypatch):
     config = _two_box_config(tmp_path)
 
@@ -7470,10 +7583,67 @@ def test_project_deny_boxes_are_excluded_from_placement(tmp_path, monkeypatch):
     assert runner.choose_box() == "studio-one"
 
 
-def test_empty_request_box_intersection_is_refused_before_runner_start(tmp_path):
+def test_exhausted_multi_box_pin_remains_no_healthy_box(tmp_path):
+    runner = RemoteRunner(_two_box_config(tmp_path), executor=lambda *_a, **_k: None)
+    with pytest.raises(ci.NoHealthyBox, match="studio-one.*excluded.*studio-two.*excluded"):
+        runner.choose_box(
+            box_set=("studio-one", "studio-two"),
+            excluding=("studio-one", "studio-two"),
+            deadline=time.monotonic() + 1,
+        )
+
+
+def test_requested_multi_box_pin_drain_waits_for_capacity(tmp_path, monkeypatch):
+    runner = RemoteRunner(_two_box_config(tmp_path), executor=lambda *_a, **_k: None)
+    monkeypatch.setattr(ci, "_drain_unavailable_boxes", lambda _config: {
+        "studio-one", "studio-two",
+    })
+    monkeypatch.setattr(runner, "_eligible_box_names", lambda _box_set: {
+        "studio-one", "studio-two",
+    })
+
+    with pytest.raises(ci.NoCapacityAvailable, match="studio-one.*project drain"):
+        runner.choose_box(
+            requested="studio-one", box_set=("studio-one", "studio-two"),
+            deadline=time.monotonic() + 1,
+        )
+
+
+def test_unpinned_multi_studio_request_waits_while_all_boxes_drain(tmp_path, monkeypatch):
+    config = replace(_two_box_config(tmp_path), fallback="queue")
+    runner = RemoteRunner(config, executor=lambda *_a, **_k: None)
+    monkeypatch.setattr(ci, "_drain_unavailable_boxes", lambda _config: {
+        "studio-one", "studio-two",
+    })
+    clock = [0.0]
+    sleeps = []
+
+    def sleeper(delay):
+        sleeps.append(delay)
+        clock[0] += delay
+
+    runner.sleeper = sleeper
+    monkeypatch.setattr(ci, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    runner._choose_box_queue = lambda *_a, **_k: pytest.fail("drained boxes were probed")
+
+    with pytest.raises(ci.NoCapacityAvailable, match="timed out waiting for Studio capacity"):
+        ci._run_arm_with_placement_retries(
+            {"request_id": "multi-drain-wait", "box_set": ["studio-one", "studio-two"]},
+            runner, spec("multi-drain-wait"), deadline=0.25,
+        )
+
+    assert sleeps and clock[0] == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize("host_fields", [
+    {"box_set": ["absent-box"]},
+    {"deny_hosts": ["box-a"]},
+    {"box_set": ["box-a"], "deny_hosts": ["box-a"]},
+])
+def test_empty_request_box_intersection_is_refused_before_runner_start(tmp_path, host_fields):
     config = _config(tmp_path)
     request = _command_request("empty-box-intersection")
-    request["box_set"] = ["absent-box"]
+    request.update(host_fields)
     request_path = config.queue_dir / f"{request['request_id']}.json"
     request_path.parent.mkdir(parents=True, exist_ok=True)
     request_path.write_text(json.dumps(request), encoding="utf-8")
@@ -7486,6 +7656,8 @@ def test_empty_request_box_intersection_is_refused_before_runner_start(tmp_path)
 
     assert result["status"] == "ERROR"
     assert "requested box set has no eligible boxes" in result["error"]
+    if "deny_hosts" in host_fields:
+        assert "request deny_hosts: box-a" in result["error"]
 
 
 def test_requested_cordoned_box_is_refused_without_waiting_or_starting(tmp_path):
@@ -8169,7 +8341,7 @@ def test_health_probes_run_concurrently_with_fixed_timeout_and_place_slow_health
 @pytest.mark.parametrize(
     ("stderr", "expected_attempts"),
     [
-        ("Read from remote host studio-2.example: Connection reset by peer", 3),
+        ("Read from remote host example-box-1.network.example: Connection reset by peer", 3),
         ("Connection to studio.example closed by remote host", 3),
         ("Connection to studio.example port 22 timed out", 3),
         ("ssh: connect to host studio.example port 22: Connection refused", 3),
@@ -8709,21 +8881,22 @@ def test_matched_pair_reports_elapsed_admission_time_including_queue_wait(tmp_pa
         def run_arm(self, arm_spec, *, admission_deadline=None):
             return ci.ArmOutcome(arm_spec.arm, "capacity", 75, None)
 
-    with pytest.raises(ci.NoCapacityAvailable, match="timed out waiting for Studio capacity") as raised:
-        ci.run_matched_pair({
-            "request_id": "elapsed-admission", "kind": "gate", "box": None,
-            "tip_sha": "a" * 40, "base_sha": "a" * 40,
-            "candidate_sha": "b" * 40, "head_sha": "b" * 40,
-            "snapshot_sha": "b" * 40, "dirty": False,
-            "test_files": ["tests/test_one.py"], "selection": [],
-            "repo_root": str(tmp_path), "cwd_relative": "",
-            "command": ["python3", "-m", "pytest", "tests/test_one.py"],
-            "command_id": "heavy-gate",
-            "_admission_deadline": deadline,
-            "_admission_started_at": started,
-        }, SaturatedPairRunner())
+    result = ci.run_matched_pair({
+        "request_id": "elapsed-admission", "kind": "gate", "box": None,
+        "tip_sha": "a" * 40, "base_sha": "a" * 40,
+        "candidate_sha": "b" * 40, "head_sha": "b" * 40,
+        "snapshot_sha": "b" * 40, "dirty": False,
+        "test_files": ["tests/test_one.py"], "selection": [],
+        "repo_root": str(tmp_path), "cwd_relative": "",
+        "command": ["python3", "-m", "pytest", "tests/test_one.py"],
+        "command_id": "heavy-gate",
+        "_admission_deadline": deadline,
+        "_admission_started_at": started,
+    }, SaturatedPairRunner())
 
-    waited = re.search(r"after ([0-9]+(?:\.[0-9]+)?)s", str(raised.value))
+    assert result["status"] == "ERROR"
+    assert result["fallback_reason"] == "pair-not-placed"
+    waited = re.search(r"after ([0-9]+(?:\.[0-9]+)?)s", result["error"])
     assert waited is not None
     assert float(waited.group(1)) >= 0.4
 
@@ -11382,7 +11555,7 @@ def test_wrapper_returns_spooled_result_within_one_poll_interval(
     config_path, spool = _wrapper_config(tmp_path)
     raw = json.loads(config_path.read_text(encoding="utf-8"))
     poll_seconds = 0.05
-    expected_hostname = "example-box"
+    expected_hostname = "example-box-2"
     peer_address = "100.64.0.60"
     raw["daemon"]["poll_seconds"] = poll_seconds
     raw["boxes"]["box-a"]["expected_hostname"] = expected_hostname
@@ -11548,13 +11721,13 @@ def _mux_failure_ssh_node(tmp_path, monkeypatch):
     ssh_config = tmp_path / "ssh_config"
     ssh_config_text = (
         "Host box-a.alias\n"
-        "  HostName example-box.local\n"
+        "  HostName example-box-2.local\n"
         "  HostKeyAlias Studio-Known-Host\n"
         f"  UserKnownHostsFile {known_hosts}\n"
         "  StrictHostKeyChecking yes\n"
     )
     _config, runner = _ssh_pin_runner(
-        tmp_path, "example-box.local", ssh_config_text=ssh_config_text,
+        tmp_path, "example-box-2.local", ssh_config_text=ssh_config_text,
     )
     node = runner.nodes["box-a"]
     fake_ssh = tmp_path / "bin" / "ssh"
@@ -11573,7 +11746,7 @@ def _mux_failure_ssh_node(tmp_path, monkeypatch):
         "if '-G' in args:\n"
         "    pinned = next((arg.partition('=')[2] for arg in args "
         "if arg.startswith('-oHostName=')), None)\n"
-        "    print('hostname ' + (pinned or 'example-box.local'))\n"
+        "    print('hostname ' + (pinned or 'example-box-2.local'))\n"
         "    print('hostkeyalias Studio-Known-Host')\n"
         "    print('userknownhostsfile ' + KNOWN_HOSTS)\n"
         "    print('stricthostkeychecking yes')\n"
@@ -11696,13 +11869,13 @@ def test_pinned_ssh_bundle_transfer_uses_a_fresh_unmultiplexed_connection(
 
 @pytest.mark.parametrize(("configured_alias", "expected_key_name"), [
     ("Studio-Known-Host", "studio-known-host"),
-    (None, "example-box.local"),
+    (None, "example-box-2.local"),
 ])
 def test_pinned_ssh_preserves_the_configured_host_key_lookup_name(
     tmp_path, configured_alias, expected_key_name,
 ):
     _config, runner = _ssh_pin_runner(
-        tmp_path, "example-box.local", host_key_alias=configured_alias,
+        tmp_path, "example-box-2.local", host_key_alias=configured_alias,
     )
     node = runner.nodes["box-a"].with_pinned_host("100.64.0.25")
 
@@ -11713,7 +11886,7 @@ def test_pinned_ssh_preserves_the_configured_host_key_lookup_name(
 
 
 def test_ssh_host_key_lookup_is_reused_only_for_the_same_pin(tmp_path, monkeypatch):
-    _config, runner = _ssh_pin_runner(tmp_path, "example-box.local")
+    _config, runner = _ssh_pin_runner(tmp_path, "example-box-2.local")
     probes = []
     run = ci.subprocess.run
 
@@ -11726,7 +11899,7 @@ def test_ssh_host_key_lookup_is_reused_only_for_the_same_pin(tmp_path, monkeypat
     base_node = runner.nodes["box-a"]
     node = base_node.with_pinned_host("100.64.0.25")
     node.with_pinned_host("100.64.0.25")
-    assert _ssh_host_key_alias(node._command_template()) == "example-box.local"
+    assert _ssh_host_key_alias(node._command_template()) == "example-box-2.local"
 
     (tmp_path / "ssh_config").write_text(
         "Host box-a.alias\n  HostName updated-studio.local\n", encoding="utf-8",
@@ -11750,7 +11923,7 @@ def test_nondefault_port_uses_port_qualified_known_hosts_name(
     tmp_path, ssh_config_text,
 ):
     _config, runner = _ssh_pin_runner(
-        tmp_path, "example-box.local", ssh_config_text=ssh_config_text,
+        tmp_path, "example-box-2.local", ssh_config_text=ssh_config_text,
     )
     node = runner.nodes["box-a"].with_pinned_host("100.64.0.25")
     lookup_name = _ssh_host_key_alias(node._command_template())
@@ -11779,14 +11952,14 @@ def test_nondefault_port_uses_port_qualified_known_hosts_name(
 
 def test_pinned_ssh_honors_port_option_after_host_in_template(tmp_path):
     _config, runner = _ssh_pin_runner(
-        tmp_path, "example-box.local",
+        tmp_path, "example-box-2.local",
         remote_exec_options_after_host=("-p", "2222"),
     )
 
     node = runner.nodes["box-a"].with_pinned_host("100.64.0.25")
 
     assert _ssh_host_key_alias(node._command_template()) == (
-        "[example-box.local]:2222"
+        "[example-box-2.local]:2222"
     )
 
 
@@ -11796,7 +11969,7 @@ def test_pinned_ssh_honors_port_option_after_host_in_template(tmp_path):
 ])
 def test_pinned_ssh_refuses_config_drift_in_match_blocks(tmp_path, match_block):
     _config, runner = _ssh_pin_runner(
-        tmp_path, "example-box.local",
+        tmp_path, "example-box-2.local",
         ssh_config_text=(
             "Host box-a.alias\n  HostName studio.example\n" + match_block
         ),
@@ -11808,7 +11981,7 @@ def test_pinned_ssh_refuses_config_drift_in_match_blocks(tmp_path, match_block):
 
 def test_pinned_ssh_preserves_openssh_lookup_for_bracketed_ipv6_hostname(tmp_path):
     _config, runner = _ssh_pin_runner(
-        tmp_path, "example-box.local",
+        tmp_path, "example-box-2.local",
         ssh_config_text=(
             "Host box-a.alias\n  HostName [2001:db8::25]\n  Port 2222\n"
         ),
@@ -11827,6 +12000,8 @@ def test_pinned_ssh_preserves_openssh_lookup_for_bracketed_ipv6_hostname(tmp_pat
     assert generated.returncode == 0, generated.stderr
     known_hosts = tmp_path / "known_hosts"
     public_key = Path(f"{key_path}.pub").read_text(encoding="utf-8").strip()
+    # OpenSSH puts the ssh -G hostname (including its brackets) inside
+    # put_host_port's brackets when recording a non-default port.
     known_hosts.write_text(f"{lookup_name} {public_key}\n", encoding="utf-8")
     result = subprocess.run(
         ["ssh-keygen", "-F", lookup_name, "-f", str(known_hosts)],
@@ -11839,7 +12014,7 @@ def test_pinned_ssh_preserves_openssh_lookup_for_bracketed_ipv6_hostname(tmp_pat
 
 def test_pinned_ssh_allows_destination_dependent_control_path(tmp_path):
     _config, runner = _ssh_pin_runner(
-        tmp_path, "example-box.local",
+        tmp_path, "example-box-2.local",
         ssh_config_text=(
             "Host box-a.alias\n  HostName studio.example\n"
             "  ControlPath ~/.ssh/cm-%C\n"
@@ -11857,7 +12032,7 @@ def test_pinned_ssh_allows_destination_dependent_control_path(tmp_path):
 ])
 def test_ssh_host_key_lookup_failure_refuses_to_pin(tmp_path, ssh_config_text):
     _config, runner = _ssh_pin_runner(
-        tmp_path, "example-box.local",
+        tmp_path, "example-box-2.local",
         ssh_config_text=ssh_config_text,
     )
 
@@ -11875,7 +12050,7 @@ def _remote_response(value):
 def test_ssh_submission_transfers_bundle_and_fetches_with_fresh_health_pins(
     tmp_path, monkeypatch,
 ):
-    measured_hostname = "example-box"
+    measured_hostname = "example-box-2"
     admission_address = "100.64.0.40"
     bulk_addresses = iter(("100.64.0.41", "100.64.0.42"))
     config, runner = _ssh_pin_runner(tmp_path, f"{measured_hostname}.local")
@@ -11996,7 +12171,7 @@ def test_ssh_submission_transfers_bundle_and_fetches_with_fresh_health_pins(
 
 
 def test_admission_pins_enqueue_then_uses_configured_route(tmp_path, monkeypatch):
-    measured_hostname = "example-box"
+    measured_hostname = "example-box-2"
     health_address = "100.64.0.20"
     later_alias_address = "100.64.0.21"
     config, runner = _ssh_pin_runner(tmp_path, f"{measured_hostname}.local")
@@ -12086,8 +12261,8 @@ def test_admission_pins_enqueue_then_uses_configured_route(tmp_path, monkeypatch
 
 
 def test_wrong_enqueue_identity_is_cancelled_before_start(tmp_path):
-    measured_hostname = "example-box"
-    wrong_hostname = "Studio-1"
+    measured_hostname = "example-box-2"
+    wrong_hostname = "example-box-1"
     health_address = "100.64.0.30"
     later_alias_address = "100.64.0.31"
     config, runner = _ssh_pin_runner(tmp_path, measured_hostname)
@@ -12154,7 +12329,7 @@ def test_wrong_enqueue_identity_is_cancelled_before_start(tmp_path):
     "peer_address", "measured_hostname", "destination_address",
 ])
 def test_missing_pinned_identity_fields_refuse_before_start(tmp_path, missing_field):
-    measured_hostname = "example-box"
+    measured_hostname = "example-box-2"
     peer_address = "100.64.0.35"
     config, runner = _ssh_pin_runner(tmp_path, measured_hostname)
     commands = []
@@ -12214,7 +12389,7 @@ def test_missing_pinned_identity_fields_refuse_before_start(tmp_path, missing_fi
 
 
 def test_status_error_cleanup_stays_on_the_pinned_destination(tmp_path, monkeypatch):
-    measured_host = "example-box"
+    measured_host = "example-box-2"
     peer_address = "100.64.0.40"
     config, runner = _ssh_pin_runner(tmp_path, measured_host)
     commands = []
@@ -12265,7 +12440,7 @@ def test_status_error_cleanup_stays_on_the_pinned_destination(tmp_path, monkeypa
 def test_reaper_cancels_lan_pinned_lease_through_configured_route(
     tmp_path, monkeypatch,
 ):
-    stored_host = "example-box"
+    stored_host = "example-box-2"
     stored_address = "192.168.2.51"
     config, runner = _ssh_pin_runner(tmp_path, f"{stored_host}.local")
     commands = []
@@ -12311,7 +12486,7 @@ def test_reaper_cancels_lan_pinned_lease_through_configured_route(
 def test_forgotten_lease_with_lan_address_uses_configured_route(
     tmp_path, monkeypatch, state, action, expected,
 ):
-    measured_host = "example-box"
+    measured_host = "example-box-2"
     lan_address = "192.168.2.51"
     alias_address = "100.64.0.90"
     _config, runner = _ssh_pin_runner(tmp_path, measured_host)
@@ -12355,7 +12530,7 @@ def test_forgotten_lease_with_lan_address_uses_configured_route(
 def test_submission_recovers_lan_pinned_orphan_through_configured_route(
     tmp_path, monkeypatch,
 ):
-    measured_host = "example-box"
+    measured_host = "example-box-2"
     alias_address = "100.64.0.90"
     lan_address = "192.168.2.51"
     _config, runner = _ssh_pin_runner(tmp_path, measured_host)
@@ -12437,7 +12612,7 @@ def test_submission_recovers_lan_pinned_orphan_through_configured_route(
 def test_submission_skips_forgotten_lease_for_removed_box(
     tmp_path, monkeypatch, caplog,
 ):
-    measured_host = "example-box"
+    measured_host = "example-box-2"
     alias_address = "100.64.0.90"
     _config, runner = _ssh_pin_runner(tmp_path, measured_host)
     node = runner.nodes["box-a"]
@@ -12513,7 +12688,7 @@ def test_submission_skips_forgotten_lease_for_removed_box(
 def test_clear_routes_lan_pinned_lease_through_configured_node(
     tmp_path, monkeypatch, capsys,
 ):
-    measured_host = "example-box"
+    measured_host = "example-box-2"
     lan_address = "192.168.2.51"
     alias_address = "100.64.0.90"
     config, runner = _ssh_pin_runner(tmp_path, measured_host)
@@ -12968,15 +13143,15 @@ def test_daemon_down_returns_remote_unavailable_without_local_execution(tmp_path
 def test_nonlocal_fallback_policies_return_typed_remote_unavailable(
     tmp_path, monkeypatch, capsys, policy,
 ):
-    config_path, spool = _wrapper_config(tmp_path, repo_id="example-sim-main")
+    config_path, spool = _wrapper_config(tmp_path, repo_id="sample-sim-main")
     raw = json.loads(config_path.read_text(encoding="utf-8"))
-    raw["repo"] = "example-sim-main"
+    raw["repo"] = "sample-sim-main"
     raw["fallback"] = policy
     raw["admission"]["max_wait_seconds"] = 0.05
     config_path.write_text(json.dumps(raw), encoding="utf-8")
-    project_root = tmp_path / "example-sim-main"
+    project_root = tmp_path / "sample-sim-main"
     _init_repo(project_root)
-    _declare_repo_identity(project_root, "example-sim-main")
+    _declare_repo_identity(project_root, "sample-sim-main")
     monkeypatch.chdir(project_root)
     monkeypatch.setattr(ci, "daemon_is_running", lambda _config: True)
 
@@ -13941,7 +14116,7 @@ def test_blocking_wrapper_keeps_execution_deadline_while_command_runs(
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["status"] == "GREEN"
 
 
-def test_fresh_node_heartbeat_does_not_extend_request_budget(
+def test_fresh_node_heartbeat_extends_request_budget(
     tmp_path, monkeypatch, capsys,
 ):
     config_path, spool = _wrapper_config(tmp_path)
@@ -14001,14 +14176,9 @@ def test_fresh_node_heartbeat_does_not_extend_request_budget(
     monkeypatch.setattr(ci, "_run_local_command",
                         lambda *_a, **_k: pytest.fail("accepted node run fell back locally"), raising=False)
 
-    assert _run_wrapper(monkeypatch, config_path, spool) == ci.REMOTE_UNAVAILABLE_EXIT
-    assert clock["now"] == pytest.approx(1.0)
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "remote-result-deadline: still waiting" in captured.err
-    assert json.loads(request_info["result_path"].read_text())[
-        "status"
-    ] == "SUBMITTED"
+    assert _run_wrapper(monkeypatch, config_path, spool) == 0
+    assert clock["now"] == pytest.approx(1.2)
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["status"] == "GREEN"
 
 
 def test_client_result_deadline_returns_after_node_heartbeat_goes_stale(
@@ -14020,6 +14190,7 @@ def test_client_result_deadline_returns_after_node_heartbeat_goes_stale(
                  "BUNDLE_PREPARATION_TIMEOUT_SECONDS", "BUNDLE_TRANSFER_TIMEOUT_SECONDS"):
         monkeypatch.setattr(ci, name, 0)
     monkeypatch.setattr(ci, "_remote_result_budget_seconds", lambda *_a, **_k: 0.1)
+    monkeypatch.setattr(ci, "REMOTE_FINALIZATION_TIMEOUT_SECONDS", 2)
     monkeypatch.setattr(ci, "daemon_is_running", lambda _config: True)
     monkeypatch.setattr(ci, "_worktree_snapshot_identity",
                         lambda _root, **_kwargs: ("a" * 40, "b" * 40, False))
@@ -14062,7 +14233,9 @@ def test_client_result_deadline_returns_after_node_heartbeat_goes_stale(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "remote-result-deadline: still waiting" in captured.err
-    assert clock["now"] == 1.0
+    config = ci.load_config(config_path)
+    expires = ci._remote_heartbeat_stale_seconds(config) + 2
+    assert expires <= clock["now"] < expires + 1
     result_path = next((spool / "results").glob("*.json"))
     assert json.loads(result_path.read_text())["status"] == "SUBMITTED"
 
@@ -14563,6 +14736,63 @@ def test_workload_receipt_ignores_pytest_shaped_stdout_without_junit_nodes(tmp_p
         "environment_version": "Python 3.14.1",
         "receipt_probes": {"fixture_pin": "fixture-pin"},
     }
+
+
+@pytest.mark.parametrize(("returncode", "expected_status"), [(0, "pass"), (7, "fail")])
+def test_named_nonpytest_profile_receipt_uses_exit_code_and_stream_paths(
+    tmp_path, returncode, expected_status,
+):
+    run = tmp_path / "run"
+    run.mkdir()
+    validator = tmp_path / "validate_sources.py"
+    validator.write_text(
+        "import sys\n"
+        "print('stdout-progress')\n"
+        "print('stderr-output', file=sys.stderr)\n"
+        "raise SystemExit(int(sys.argv[1]))\n",
+        encoding="utf-8",
+    )
+    (run / "stdout").touch()
+    (run / "stderr").touch()
+    spec_path = run / "workload.json"
+    gate = run / "start"
+    gate.touch()
+    prefix = [sys.executable, "validate_sources.py"]
+    spec_path.write_text(json.dumps({
+        "cwd": str(tmp_path),
+        "argv": [*prefix, str(returncode)],
+        "env": {
+            "PATH": os.environ.get("PATH", ""),
+            "GOALFLIGHT_REMOTE_CI_COMMAND_ID": "validate_sources",
+        },
+        "emit_receipt": True,
+        "command_profile_prefix": prefix,
+    }), encoding="utf-8")
+
+    with (run / "stdout").open("w", encoding="utf-8") as stdout, \
+            (run / "stderr").open("w", encoding="utf-8") as stderr:
+        result = subprocess.run(
+            [sys.executable, "-c", ci_node._WORKLOAD_WRAPPER, str(spec_path), str(gate)],
+            stdout=stdout, stderr=stderr, check=False, timeout=15,
+        )
+
+    receipt = json.loads((run / "stdout").read_text(encoding="utf-8").splitlines()[-1])
+    assert result.returncode == returncode
+    assert receipt["status"] == expected_status
+    assert receipt["returncode"] == returncode
+    assert receipt["stdout_path"] == str((run / "stdout").resolve())
+    assert receipt["stderr_path"] == str((run / "stderr").resolve())
+    assert "stderr-output" in (run / "stderr").read_text(encoding="utf-8")
+    assert not {
+        "passed", "failed", "skipped", "errors", "failing_node_ids",
+        "collection_import_errors", "first_error_lines",
+    } & receipt.keys()
+    parsed = ci.parse_receipt(receipt)
+    assert not parsed.has_test_counts
+    assert ci._receipt_is_green(parsed) is (returncode == 0)
+    assert not {
+        "passed", "failed", "skipped", "errors",
+    } & parsed.to_dict().keys()
 
 
 def test_workload_receipt_catches_pipeline_red_when_tail_exits_zero(tmp_path):
@@ -15208,7 +15438,7 @@ def test_gc_type_error_in_one_repo_advances_cursor_and_later_retires_base(
 
     monkeypatch.setattr(ci_node, "_repo_gc_locked", fail_one_repo)
 
-    first_rows = ci_node.gc_managed_runs(managed, {}, True, deadline=20)
+    first_rows = ci_node.gc_managed_runs(managed, {}, True, deadline=8)
     assert visits == ["repo-a"]
     assert ci_node.read_json(cursor) == {"last_repo": "repo-a"}
     assert (repo_a / "bases" / commits_a[0]).is_dir()
@@ -15216,13 +15446,13 @@ def test_gc_type_error_in_one_repo_advances_cursor_and_later_retires_base(
                and row.get("path") == str(repo_a) for row in first_rows)
 
     clock["monotonic"] = 0.0
-    second_rows = ci_node.gc_managed_runs(managed, {}, True, deadline=20)
+    second_rows = ci_node.gc_managed_runs(managed, {}, True, deadline=8)
     assert visits == ["repo-a", "repo-b", "repo-a"]
     assert not (repo_b / "bases" / commits_b[0]).exists()
     assert (repo_a / "bases" / commits_a[0]).is_dir()
     assert any(row.get("class") == "UNKNOWN" and row.get("gc_class") == "repo"
                and row.get("path") == str(repo_a) for row in second_rows)
-    assert "repo=repo-a status=UNKNOWN reason=TypeError" in capsys.readouterr().err
+    assert "repo=repo-a status=ERROR reason=TypeError" in capsys.readouterr().err
 
 
 def test_gc_preserve_root_pruning_stops_at_checkout_deadline(tmp_path, monkeypatch):
@@ -15321,10 +15551,10 @@ def test_gc_checkout_rmdir_deadline_leaves_time_for_base_retirement(
 
     monkeypatch.setattr(ci_node, "_repo_pool_lock", pool_lock)
 
-    ci_node.gc_managed_runs(managed, {}, True, deadline=10)
+    ci_node.gc_managed_runs(managed, {}, True, deadline=8)
 
-    assert len(rmdir_calls) == 1
-    assert clock["monotonic"] == 6.0
+    assert not rmdir_calls
+    assert clock["monotonic"] == 4.0
     assert not (repo_root / "bases" / commits[0]).exists()
 
 
@@ -15364,7 +15594,7 @@ def test_gc_deadline_during_keep_set_preserves_bases_and_cursor(
 
     assert all((bases / commit).is_dir() for commit in commits)
     assert (old_trash / "payload").is_file()
-    assert any(row.get("class") == "UNKNOWN" and row.get("gc_class") == "repo"
+    assert any(row.get("class") == "SKIPPED" and row.get("gc_class") == "repo"
                for row in rows)
     state = ci_node.read_json(cursor)
     assert state == {"last_repo": "goal-flight"}
@@ -15399,6 +15629,133 @@ def _patch_fake_gc_repositories(managed, monkeypatch, visits, clock):
     monkeypatch.setattr(ci_node.time, "monotonic", lambda: clock[0])
 
 
+def test_gc_repo_uses_own_budget_after_inherited_deadline_expires(
+    tmp_path, monkeypatch, capsys,
+):
+    managed = tmp_path / "managed"
+    repos_root = managed / "repos"
+    repo_roots = {}
+    for repo in ("repo-a", "repo-b"):
+        repo_root = repos_root / repo
+        (repo_root / "mirror.git").mkdir(parents=True)
+        (repo_root / "pool.lock").touch()
+        repo_roots[repo] = repo_root
+
+    clock = [0.0]
+    repo_deadlines = []
+
+    @contextmanager
+    def checked_pool_lock(_managed, repo, *, deadline):
+        ci_node._check_setup_deadline(None, deadline)
+        yield repo_roots[repo], None
+
+    def consume_admit_budget(_managed, _repo, _budget, _deadline, **_kwargs):
+        clock[0] = 0.1
+        return []
+
+    def repo_gc(_managed, repo, _repo_root, _mirror, _lock_fd, *, deadline,
+                **_kwargs):
+        repo_deadlines.append((repo, deadline))
+        ci_node._check_setup_deadline(None, deadline)
+        return {"status": "complete", "rows": []}
+
+    monkeypatch.setattr(ci_node, "time", SimpleNamespace(
+        time=time.time, monotonic=lambda: clock[0],
+    ))
+    monkeypatch.setattr(ci_node, "_CwdSnapshotGuard", lambda **_kwargs: object())
+    monkeypatch.setattr(ci_node, "_gc_released_checkouts", consume_admit_budget)
+    monkeypatch.setattr(ci_node, "_repo_pool_lock", checked_pool_lock)
+    monkeypatch.setattr(ci_node, "_repo_gc_locked", repo_gc)
+    monkeypatch.setattr(ci_node, "_gc_released_run_payloads", lambda *_a, **_k: [])
+    monkeypatch.setattr(ci_node, "gc_run_bodies", lambda *_a, **_k: [])
+
+    rows = ci_node.gc_managed_runs(managed, {}, True, deadline=0.1)
+
+    assert repo_deadlines == []
+    assert not any(row.get("class") == "UNKNOWN" and row.get("gc_class") == "repo"
+                   for row in rows)
+    assert {row.get("path") for row in rows if row.get("class") == "SKIPPED"} == {
+        str(repos_root / "repo-a"), str(repos_root / "repo-b"),
+    }
+    log = capsys.readouterr().err
+    assert "repo=repo-a status=SKIPPED" in log
+    assert "repo=repo-b status=SKIPPED" in log
+    assert "SetupDeadlineExceeded" not in log
+
+
+def test_gc_stops_when_both_byte_budgets_are_exhausted(tmp_path, monkeypatch, capsys):
+    managed = tmp_path / "managed"
+    repos_root = managed / "repos"
+    for repo in ("repo-a", "repo-b"):
+        repo_root = repos_root / repo
+        (repo_root / "mirror.git").mkdir(parents=True)
+        (repo_root / "pool.lock").touch()
+
+    entered = []
+
+    @contextmanager
+    def pool_lock(_managed, repo, *, deadline):
+        yield repos_root / repo, None
+
+    def collect(_managed, repo, _root, _mirror, _fd, *, budget, **_kwargs):
+        entered.append(repo)
+        budget[0] = 0
+        return {"status": "complete", "rows": []}
+
+    def exhaust_checkout_budget(_managed, _repo, budget, _deadline, **_kwargs):
+        budget[0] = 0
+        return []
+
+    monkeypatch.setattr(ci_node, "_CwdSnapshotGuard", lambda **_kwargs: object())
+    monkeypatch.setattr(ci_node, "_gc_released_checkouts", exhaust_checkout_budget)
+    monkeypatch.setattr(ci_node, "_repo_pool_lock", pool_lock)
+    monkeypatch.setattr(ci_node, "_repo_gc_locked", collect)
+    monkeypatch.setattr(ci_node, "_gc_released_run_payloads", lambda *_a, **_k: [])
+    monkeypatch.setattr(ci_node, "gc_run_bodies", lambda *_a, **_k: [])
+
+    rows = ci_node.gc_managed_runs(
+        managed, {}, True, deadline=time.monotonic() + 10, byte_budget=1,
+    )
+
+    assert entered == ["repo-a"]
+    assert any(row.get("path", "").endswith("repo-b")
+               and row.get("class") == "SKIPPED"
+               and row.get("reason") == "byte-budget-exhausted-before-repo"
+               for row in rows)
+    assert "repo=repo-b status=SKIPPED" in capsys.readouterr().err
+
+
+def test_gc_recovery_is_not_reported_as_success(tmp_path, monkeypatch, capsys):
+    managed = tmp_path / "managed"
+    repo_root = managed / "repos" / "repo-a"
+    (repo_root / "mirror.git").mkdir(parents=True)
+    (repo_root / "pool.lock").touch()
+
+    @contextmanager
+    def pool_lock(_managed, _repo, *, deadline):
+        yield repo_root, None
+
+    monkeypatch.setattr(ci_node, "_CwdSnapshotGuard", lambda **_kwargs: object())
+    monkeypatch.setattr(ci_node, "_gc_released_checkouts", lambda *_a, **_k: [])
+    monkeypatch.setattr(ci_node, "_repo_pool_lock", pool_lock)
+    monkeypatch.setattr(ci_node, "_repo_gc_locked", lambda *_a, **_k: {
+        "status": "recovered", "rows": [],
+    })
+    monkeypatch.setattr(ci_node, "_gc_released_run_payloads", lambda *_a, **_k: [])
+    monkeypatch.setattr(ci_node, "gc_run_bodies", lambda *_a, **_k: [])
+
+    rows = ci_node.gc_managed_runs(
+        managed, {}, True, deadline=time.monotonic() + 10,
+    )
+
+    assert any(row.get("class") == "UNKNOWN" and row.get("path") == str(repo_root)
+               for row in rows)
+    log = capsys.readouterr().err
+    assert "repo=repo-a status=ERROR" in log
+    assert "ref retirement not run" in log
+    assert "repo=repo-a status=OK" not in log
+
+
 def test_gc_repo_cursor_rotates_after_slow_repo_and_persists(tmp_path, monkeypatch):
     managed = tmp_path / "managed"
     managed.mkdir()
@@ -15407,17 +15764,18 @@ def test_gc_repo_cursor_rotates_after_slow_repo_and_persists(tmp_path, monkeypat
     _patch_fake_gc_repositories(managed, monkeypatch, visits, clock)
     cursor = managed / ".remote-ci-run-gc-cursor"
 
-    ci_node.gc_managed_runs(managed, {}, False, deadline=10)
+    ci_node.gc_managed_runs(managed, {}, False, deadline=8)
     assert not cursor.exists()
     visits.clear()
     clock[0] = 0.0
 
-    ci_node.gc_managed_runs(managed, {}, True, deadline=10)
+    ci_node.gc_managed_runs(managed, {}, True, deadline=8)
     assert visits == ["repo-a"]
     assert ci_node.read_json(cursor) == {"last_repo": "repo-a"}
 
     # A new pass has no in-memory state; it resumes from the persisted cursor.
-    ci_node.gc_managed_runs(managed, {}, True, deadline=20)
+    clock[0] = 0.0
+    ci_node.gc_managed_runs(managed, {}, True, deadline=8)
     assert visits == ["repo-a", "repo-b", "repo-c", "repo-a"]
 
 
@@ -15434,7 +15792,7 @@ def test_gc_repo_cursor_missing_or_corrupt_starts_at_first_repo(
     if cursor_contents is not None:
         cursor.write_text(cursor_contents, encoding="utf-8")
 
-    ci_node.gc_managed_runs(managed, {}, True, deadline=10)
+    ci_node.gc_managed_runs(managed, {}, True, deadline=8)
 
     assert visits == ["repo-a"]
     assert ci_node.read_json(cursor) == {"last_repo": "repo-a"}
@@ -15464,7 +15822,7 @@ def test_gc_repo_cursor_advances_after_repeated_ordinary_failures(
     for pass_number in range(1, 4):
         clock[0] = 0.0
         rows = ci_node.gc_managed_runs(
-            managed, {}, True, deadline=pass_number * 10,
+            managed, {}, True, deadline=8,
         )
         assert any(row.get("class") == "UNKNOWN" and row.get("gc_class") == "repo"
                    for row in rows)
@@ -15506,13 +15864,16 @@ def test_gc_repo_cursor_advances_after_repack_failure(tmp_path, monkeypatch):
     for pass_number in range(1, 4):
         clock[0] = 0.0
         rows = ci_node.gc_managed_runs(
-            managed, {}, True, deadline=pass_number * 10,
+            managed, {}, True, deadline=ci_node.MIRROR_GC_TIMEOUT_SECONDS,
         )
-        assert any(row.get("class") == "UNKNOWN" and row.get("gc_class") == "repo"
-                   and row.get("path", "").endswith("repo-a") for row in rows)
+        repo_unknown = any(
+            row.get("class") == "UNKNOWN" and row.get("gc_class") == "repo"
+            and row.get("path", "").endswith("repo-a") for row in rows
+        )
+        assert repo_unknown is (pass_number == 1)
         assert ci_node.read_json(cursor) == {"last_repo": "repo-a"}
 
-    assert repack_attempts == ["repo-a", "repo-a", "repo-a"]
+    assert repack_attempts == ["repo-a"]
     assert repo_visits == ["repo-a", "repo-b", "repo-c", "repo-a",
                            "repo-b", "repo-c", "repo-a"]
 
@@ -15552,10 +15913,45 @@ def test_gc_checkout_time_slice_leaves_time_for_repo_gc(tmp_path, monkeypatch):
 
     rows = ci_node.gc_managed_runs(managed, {}, True, deadline=10)
 
-    assert checkout_deadlines == [5]
-    assert repo_deadlines == [10]
+    assert checkout_deadlines == [4]
+    assert repo_deadlines == [8]
     assert any(row.get("class") == "UNKNOWN" and row.get("gc_class") == "checkout"
                and row.get("reason") == "checkout deadline expired" for row in rows)
+
+
+def test_gc_reserves_mirror_repack_budget_after_checkout_cleanup(tmp_path, monkeypatch):
+    managed = tmp_path / "managed"
+    repo_root = managed / "repos" / "repo-a"
+    pack_dir = repo_root / "mirror.git" / "objects" / "pack"
+    pack_dir.mkdir(parents=True)
+    (repo_root / "pool.lock").touch()
+    for index in range(5):
+        (pack_dir / f"pack-{index:040x}.pack").write_bytes(b"pack\n")
+    repo_deadlines = []
+
+    @contextmanager
+    def fake_pool_lock(_managed, _repo, *, deadline):
+        yield repo_root, None
+
+    def complete_repo_gc(_managed, _repo, _repo_root, _mirror, _lock_fd, *,
+                         deadline, collect_mirror, **_kwargs):
+        repo_deadlines.append((deadline, collect_mirror))
+        return {"status": "complete", "rows": []}
+
+    monkeypatch.setattr(ci_node, "_CwdSnapshotGuard", lambda **_kwargs: object())
+    monkeypatch.setattr(ci_node, "_result_index_summary", lambda *_a, **_k: (set(), {}))
+    monkeypatch.setattr(ci_node, "_repo_pool_lock", fake_pool_lock)
+    monkeypatch.setattr(ci_node, "_gc_released_checkouts", lambda *_a, **_k: [])
+    monkeypatch.setattr(ci_node, "_repo_gc_locked", complete_repo_gc)
+    monkeypatch.setattr(ci_node, "_gc_released_run_payloads", lambda *_a, **_k: [])
+    monkeypatch.setattr(ci_node, "gc_run_bodies", lambda *_a, **_k: [])
+
+    ci_node.gc_managed_runs(managed, {}, True)
+
+    assert len(repo_deadlines) == 1
+    deadline, collect_mirror = repo_deadlines[0]
+    assert collect_mirror is True
+    assert deadline - time.monotonic() >= ci_node.MIRROR_GC_TIMEOUT_SECONDS
 
 
 def test_checkout_cwd_guard_does_not_start_queries_after_deadline(
@@ -15869,7 +16265,8 @@ def test_holder_triggers_gc_after_cleanup_without_command(tmp_path, monkeypatch,
 
 def _launch_finalization_holder(tmp_path, monkeypatch, *, finalization_max_s,
                                 release_holder=True, hold_zombies=False,
-                                workload_argv=None, wall_timeout=None,
+                                workload_argv=None, no_progress_timeout=None,
+                                cpu_sample=None,
                                 memory_sample=None, real_memory_sampler=False,
                                 real_clear_tree=False, slow_artifact=False,
                                 cancel_on_memory_sample=None,
@@ -15898,8 +16295,8 @@ def _launch_finalization_holder(tmp_path, monkeypatch, *, finalization_max_s,
                                    "time.sleep(0.2); sys.exit(17)"],
         "cwd": str(slot), "env": {}, "timeout": 30,
     }
-    if wall_timeout is not None:
-        command["wall_timeout"] = wall_timeout
+    if no_progress_timeout is not None:
+        command["env"][ci_node.NO_PROGRESS_TIMEOUT_ENV] = str(no_progress_timeout)
     ci_node.write_json(run / "command.json", command)
     ticket_lock = ci_node.try_lock(ticket)
     holder_lock = ci_node.try_lock(run / "holder.lock")
@@ -15953,7 +16350,7 @@ def _launch_finalization_holder(tmp_path, monkeypatch, *, finalization_max_s,
     sample_log = run / "memory-samples"
     memory_sample_calls = [0]
 
-    def sample_workload_cpu(_run, _state, _samples, *, footprint_sample=None,
+    def sample_workload_cpu(_run, _state, samples, *, footprint_sample=None,
                             marker_cache=None):
         del marker_cache
         if footprint_sample is not None:
@@ -15965,7 +16362,7 @@ def _launch_finalization_holder(tmp_path, monkeypatch, *, finalization_max_s,
                 ci_node.write_json(run / "cancel.json", lease["remote_run"])
             if memory_sample is not None:
                 footprint_sample.update(memory_sample, members={})
-        return 0.0
+        return cpu_sample(samples) if cpu_sample is not None else 0.0
 
     if not real_memory_sampler:
         monkeypatch.setattr(ci_node, "_sample_workload_cpu", sample_workload_cpu)
@@ -16059,6 +16456,36 @@ def _finalization_process_state(pid):
         ["ps", "-o", "stat=", "-p", str(pid)],
         capture_output=True, text=True, check=False,
     ).stdout.strip()
+
+
+@pytest.mark.parametrize("trusted_accounting", [True, False], ids=["trusted", "fallback"])
+def test_holder_bounds_silent_cpu_activity(tmp_path, monkeypatch, trusted_accounting):
+    def sample_cpu(samples):
+        # Model increasing CPU from a readable member, even on partial scans.
+        samples["total"] = samples.get("total", 0) + 4
+        return samples["total"] if trusted_accounting else None
+
+    run, _clear_gate, error_path, holder_pid, _calls = _launch_finalization_holder(
+        tmp_path, monkeypatch, finalization_max_s=5, real_clear_tree=True,
+        no_progress_timeout=2, cpu_sample=sample_cpu,
+        workload_argv=[sys.executable, "-c", "import time; time.sleep(6)"],
+    )
+    _wait_finalization_holder(holder_pid, timeout=10)
+
+    result = ci_node.read_json(run / "result.json")
+    assert result["status"] == "killed-by-deadline"
+    assert result["returncode"] == 124
+    assert result["cpu_accounting_fallback"] is not trusted_accounting
+    if trusted_accounting:
+        assert result["deadline_kind"] == "cpu"
+        assert result["cpu_seconds"] == 32
+        assert result["wall_seconds"] >= 2
+        assert result["error"] == "INCOMPLETE: CPU budget exhausted"
+    else:
+        assert result["deadline_kind"] == "no-progress"
+        assert result["cpu_seconds"] is None
+        assert "INCOMPLETE: no-progress window=2s last-progress age=" in result["error"]
+    assert not error_path.exists()
 
 
 def test_box_pressure_memory_limit_terminates_only_its_run_via_clear_tree(
@@ -16345,7 +16772,7 @@ def test_live_wrapper_without_exit_file_does_not_publish_after_bound(
     run, _clear_gate, _error_path, holder_pid, _calls = _launch_finalization_holder(
         tmp_path, monkeypatch, finalization_max_s=0.1,
         workload_argv=[sys.executable, "-c", "import time; time.sleep(30)"],
-        wall_timeout=0.1,
+        no_progress_timeout=0.1,
     )
     workload_pid = None
     try:
@@ -16489,10 +16916,12 @@ def test_operator_gc_preview_continues_past_unknown_repos(tmp_path, monkeypatch)
         "p_cores": 4, "token_pool_size": 4,
     })
 
-    assert {row["path"]: row["reason"] for row in rows if row["class"] == "UNKNOWN"} == {
-        str(slow): "remote setup deadline expired",
+    assert {row["path"]: row["reason"] for row in rows
+            if row["class"] in {"SKIPPED", "UNKNOWN"} and row.get("gc_class") == "repo"} == {
+        str(slow): "repo-gc-budget-expired",
         str(unknown): "invalid-current-base",
     }
+    assert next(row for row in rows if row.get("path") == str(unknown))["class"] == "UNKNOWN"
     assert {(row["gc_class"], row["path"]) for row in rows if row["class"] == "ELIGIBLE"} == {
         ("base_generation", str(unpinned)),
         ("run_body", str(released)),
@@ -16605,11 +17034,11 @@ def test_inline_requirements_recipe_is_cached_and_passed_as_argv(tmp_path, monke
 
     monkeypatch.setattr(ci_node, "_run_setup", setup)
     first, first_hash = ci_node.prepare_venv(
-        tmp_path / "managed", "pm2", tmp_path / "checkout",
+        tmp_path / "managed", "ex2", tmp_path / "checkout",
         ["numpy==2.4.6", "pytest==9.1.1"], sys.executable,
     )
     reused, reused_hash = ci_node.prepare_venv(
-        tmp_path / "managed", "pm2", tmp_path / "checkout",
+        tmp_path / "managed", "ex2", tmp_path / "checkout",
         ["numpy==2.4.6", "pytest==9.1.1"], sys.executable,
     )
 
@@ -16634,7 +17063,7 @@ def test_profile_setup_and_pins_apply_to_every_route_on_fake_node(
         "version_probe": [sys.executable, "--version"],
     }
     raw["never_route"] = ["tests/private"]
-    raw["checkout_basename"] = "pm2"
+    raw["checkout_basename"] = "ex2"
     raw["boxes"]["box-a"]["env"]["PYTHONPATH"] = "profile-only-path"
     external = tmp_path / "external-input"
     external.mkdir()
@@ -16778,7 +17207,7 @@ def test_profile_setup_and_pins_apply_to_every_route_on_fake_node(
         assert isinstance(bundle_bytes, int) and bundle_bytes > 0
         checkout = Path(lease["checkout_dir"])
         start_command = seen
-        assert Path(start_command["cwd"]).name == "pm2"
+        assert Path(start_command["cwd"]).name == "ex2"
         assert start_command["env"]["GOALFLIGHT_REMOTE_CI_PROFILE_ENABLED"] == "1"
         assert start_command["env"]["GOALFLIGHT_REMOTE_CI_EMIT_RECEIPT"] == "1"
         assert "never_route" not in start_command
@@ -16822,7 +17251,7 @@ def test_declared_base_overlays_and_probes_run_before_workload(
     raw = _profile_raw_config(tmp_path, token_pool_size=1)
     managed_base = non_tmp_managed_base
     raw["boxes"]["box-a"]["managed_run_directory"] = str(managed_base)
-    raw["repo"] = "example-sim"
+    raw["repo"] = "sample-sim"
     raw["fallback"] = "queue"
     raw["runner"]["command"] = ["python3", "-m", "pytest", "-n", "4"]
     raw["environment"] = {
@@ -16837,42 +17266,42 @@ def test_declared_base_overlays_and_probes_run_before_workload(
     venv = box_inputs / ".venv"
     (venv / "bin").mkdir(parents=True)
     (venv / "bin" / "python").symlink_to(sys.executable)
-    example_dep = box_inputs / "example_dep"
-    (example_dep / "src" / "example_dep").mkdir(parents=True)
-    (example_dep / "src" / "example_dep" / "__init__.py").write_text(
+    samplelib = box_inputs / "samplelib"
+    (samplelib / "src" / "samplelib").mkdir(parents=True)
+    (samplelib / "src" / "samplelib" / "__init__.py").write_text(
         "fixture = True\n", encoding="utf-8",
     )
-    _git(example_dep, "init", "--quiet")
-    _git(example_dep, "add", "-A")
-    _git(example_dep, "commit", "--quiet", "-m", "example_dep fixture")
-    example_dep_commit = _git(example_dep, "rev-parse", "--short=7", "HEAD").stdout.strip()
-    source_config = box_inputs / "config.toml"
-    config_bytes = b"[dependency]\nfixture = true\n"
+    _git(samplelib, "init", "--quiet")
+    _git(samplelib, "add", "-A")
+    _git(samplelib, "commit", "--quiet", "-m", "samplelib fixture")
+    samplelib_commit = _git(samplelib, "rev-parse", "--short=7", "HEAD").stdout.strip()
+    source_config = box_inputs / "engines.local.toml"
+    config_bytes = b"[engines]\nfixture = true\n"
     source_config.write_bytes(config_bytes)
     expected_hash = hashlib.sha256(config_bytes).hexdigest()
     raw["boxes"]["box-a"]["env"].update({
-        "EXAMPLE_DEP_CONFIG": str(source_config),
-        "EXAMPLE_SIM_DOCS_PRIVATE": str(docs_private),
-        "EXAMPLE_SIM_VENV": str(venv),
-        "EXAMPLE_DEP_ROOT": str(example_dep),
-        "PYTHONPATH": str(example_dep / "src"),
+        "SAMPLE_SIM_ENGINES_LOCAL_TOML": str(source_config),
+        "SAMPLE_SIM_DOCS_PRIVATE": str(docs_private),
+        "SAMPLE_SIM_VENV": str(venv),
+        "SAMPLELIB_ROOT": str(samplelib),
+        "PYTHONPATH": str(samplelib / "src"),
     })
     raw["boxes"]["box-a"]["required_paths"] = [
-        "${EXAMPLE_DEP_CONFIG}", "${EXAMPLE_SIM_DOCS_PRIVATE}",
-        "${EXAMPLE_SIM_VENV}/bin/python", "${EXAMPLE_DEP_ROOT}/src",
+        "${SAMPLE_SIM_ENGINES_LOCAL_TOML}", "${SAMPLE_SIM_DOCS_PRIVATE}",
+        "${SAMPLE_SIM_VENV}/bin/python", "${SAMPLELIB_ROOT}/src",
     ]
     raw["checkout_basename"] = "checkout"
     raw["base_overlays"] = [
         {
-            "kind": "copy", "source": "${EXAMPLE_SIM_DOCS_PRIVATE}",
+            "kind": "copy", "source": "${SAMPLE_SIM_DOCS_PRIVATE}",
             "destination": "docs-private",
         },
         {
-            "kind": "copy", "source": "${EXAMPLE_DEP_CONFIG}",
-            "destination": "example-data/config.toml",
+            "kind": "copy", "source": "${SAMPLE_SIM_ENGINES_LOCAL_TOML}",
+            "destination": "engines/engines.local.toml",
         },
         {
-            "kind": "symlink", "source": "${EXAMPLE_SIM_VENV}",
+            "kind": "symlink", "source": "${SAMPLE_SIM_VENV}",
             "destination": ".venv",
         },
     ]
@@ -16884,24 +17313,24 @@ def test_declared_base_overlays_and_probes_run_before_workload(
             ],
             "expected": expected_hash,
         },
-        "example_dep_module_file": {
+        "samplelib_module_file": {
             "command": (
-                ["goalflight-missing-example_dep-probe"] if probe_mode == "missing"
+                ["goalflight-missing-sample-lib-probe"] if probe_mode == "missing"
                 else [
                     sys.executable, "-c",
                     "import sys; sys.path.insert(0, sys.argv[1]); "
-                    "import example_dep; print(example_dep.__file__)",
-                    "${EXAMPLE_DEP_ROOT}/src",
+                    "import samplelib; print(samplelib.__file__)",
+                    "${SAMPLELIB_ROOT}/src",
                 ]
             ),
             "expected": str(
-                example_dep / "src" / "example_dep" / "__init__.py"
+                samplelib / "src" / "samplelib" / "__init__.py"
                 if probe_mode == "pass" else box_inputs / "wrong.py"
             ),
         },
-        "example_dep_tree_commit": {
-            "command": ["git", "-C", "${EXAMPLE_DEP_ROOT}", "rev-parse", "--short=7", "HEAD"],
-            "expected": example_dep_commit,
+        "samplelib_tree_commit": {
+            "command": ["git", "-C", "${SAMPLELIB_ROOT}", "rev-parse", "--short=7", "HEAD"],
+            "expected": samplelib_commit,
         },
     }
     launch_bin = tmp_path / "bin"
@@ -16934,7 +17363,7 @@ def test_declared_base_overlays_and_probes_run_before_workload(
     _git(source, "commit", "--quiet", "-m", "source")
     head = _git(source, "rev-parse", "HEAD").stdout.strip()
     snapshot = ci._snapshot_worktree(
-        source, "example-sim-profile", config.queue_dir,
+        source, "sample-sim-profile", config.queue_dir,
         cwd_relative="", caller_env={},
     )
     ci._create_snapshot_bundle(
@@ -16944,7 +17373,7 @@ def test_declared_base_overlays_and_probes_run_before_workload(
     try:
         runner = RemoteRunner(config, executor=executor)
         outcome = runner.run_arm(replace(
-            spec("example-sim-profile"),
+            spec("sample-sim-profile"),
             sha=snapshot["snapshot_sha"],
             tip_sha=head,
             candidate_sha=snapshot["snapshot_sha"],
@@ -16956,14 +17385,14 @@ def test_declared_base_overlays_and_probes_run_before_workload(
         ))
 
         checkout = Path(outcome.lease["checkout_dir"])
-        config_overlay = checkout / "example-data" / "config.toml"
-        assert config_overlay.is_file(), (
+        dependency_overlay = checkout / "example-data" / "config.toml"
+        assert dependency_overlay.is_file(), (
             f"initial overlay missing: {outcome.lease.get('result', {}).get('error')}"
         )
-        assert config_overlay.read_bytes() == config_bytes
+        assert dependency_overlay.read_bytes() == config_bytes
         assert (checkout / "docs-private" / "fixture.md").read_text() == "private test input\n"
-        assert ci_node._clone_id(config_overlay)
-        assert ci_node._clone_id(config_overlay) == ci_node._clone_id(source_config)
+        assert ci_node._clone_id(dependency_overlay)
+        assert ci_node._clone_id(dependency_overlay) == ci_node._clone_id(source_config)
         docs_overlay = checkout / "docs-private" / "fixture.md"
         assert ci_node._clone_id(docs_overlay)
         assert ci_node._clone_id(docs_overlay) == ci_node._clone_id(
@@ -16974,7 +17403,7 @@ def test_declared_base_overlays_and_probes_run_before_workload(
         command = json.loads(
             (Path(outcome.lease["run_directory"]) / "command.json").read_text()
         )
-        assert str(example_dep / "src") in command["env"]["PYTHONPATH"]
+        assert str(samplelib / "src") in command["env"]["PYTHONPATH"]
         if probe_mode == "pass":
             # The workload exit is known, but an unparseable receipt cannot be GREEN.
             assert outcome.status == "red"
@@ -16986,14 +17415,14 @@ def test_declared_base_overlays_and_probes_run_before_workload(
                 (Path(outcome.lease["run_directory"])
                  / "workload-spec.json").read_text(encoding="utf-8")
             )
-            assert str(example_dep / "src") in workload_spec["env"]["PYTHONPATH"]
+            assert str(samplelib / "src") in workload_spec["env"]["PYTHONPATH"]
         else:
             assert outcome.status == "setup-failed"
             assert outcome.setup_failure_type == "profile-probe-failed"
             assert outcome.lease["result"]["setup_failure_type"] == "profile-probe-failed"
             expected_error = "could not run" if probe_mode == "missing" else "expected"
             assert (
-                f"receipt probe 'example_dep_module_file' {expected_error}"
+                f"receipt probe 'samplelib_module_file' {expected_error}"
                 in outcome.lease["result"]["error"]
             )
 
@@ -17004,10 +17433,10 @@ def test_declared_base_overlays_and_probes_run_before_workload(
         stale_sibling.write_text("remove between runs\n", encoding="utf-8")
         overlays = [
             {**overlay, "source": overlay["source"].replace(
-                "${EXAMPLE_SIM_DOCS_PRIVATE}", str(docs_private),
+                "${SAMPLE_SIM_DOCS_PRIVATE}", str(docs_private),
             ).replace(
-                "${EXAMPLE_DEP_CONFIG}", str(source_config),
-            ).replace("${EXAMPLE_SIM_VENV}", str(venv))}
+                "${SAMPLE_SIM_ENGINES_LOCAL_TOML}", str(source_config),
+            ).replace("${SAMPLE_SIM_VENV}", str(venv))}
             for overlay in raw["base_overlays"]
         ]
         if probe_mode == "pass":
@@ -17045,7 +17474,7 @@ def test_declared_base_overlays_and_probes_run_before_workload(
     ("root", "retained-output-paths"),
     ("runner", "outputRetention"),
 ])
-def test_config_rejects_output_retention_keys(
+def test_config_rejects_output_retention_keys_with_hand_run_guidance(
     tmp_path, location, key,
 ):
     raw = _profile_raw_config(tmp_path)
@@ -17058,24 +17487,24 @@ def test_config_rejects_output_retention_keys(
         _load_fake_node_config(config_path)
 
     assert str(caught.value) == (
-        "output retention is unsupported"
+        "output retention is unsupported; use the hand-run store regen and score_store lanes"
     )
     assert "\n" not in str(caught.value)
 
 
-def test_example_sim_config_has_bounded_remote_policy():
+def test_sample_sim_example_config_has_bounded_remote_policy():
     config_path = (
         Path(__file__).resolve().parents[2]
-        / "configs" / "remote-ci-example-sim.example.json"
+        / "configs" / "remote-ci-multi-project.example.json"
     )
 
     config = _load_fake_node_config(config_path)
 
-    assert config.repo == "example-project"
+    assert config.repo == "sample-sim"
     assert config.fallback == "queue"
     assert config.admission.max_wait_seconds == 30
-    assert config.boxes["example-box"].max_concurrent_seats == 1
-    assert config.boxes["example-box-2"].max_concurrent_seats == 0
+    assert config.boxes["example-box-2"].max_concurrent_seats == 1
+    assert config.boxes["example-box-3"].max_concurrent_seats == 0
     assert config.runner.pytest_workers_cap == 4
     raw = json.loads(config_path.read_text(encoding="utf-8"))
     assert "retained_outputs" not in raw
@@ -17770,8 +18199,8 @@ def test_git_source_request_does_not_create_a_local_bundle(tmp_path):
     assert len(started) == 1
     assert "GOALFLIGHT_REMOTE_CI_JOB_CHECKOUT" not in started[0]["env"]
     assert started[0]["env"]["GOALFLIGHT_REMOTE_CI_CHECKOUT_DIR"] == checkout
-    lease_record = json.loads(started[0]["env"]["GOALFLIGHT_REMOTE_CI_LEASE_RECORD_JSON"])
-    assert lease_record["checkout_dir"] == checkout
+    assert "GOALFLIGHT_REMOTE_CI_LEASE_RECORD_JSON" not in started[0]["env"]
+    assert "GOALFLIGHT_REMOTE_CI_LEASE_TOKEN" not in started[0]["env"]
     assert "GOALFLIGHT_REMOTE_CI_SOURCE_BUNDLE" not in started[0]["env"]
     assert set(spool.iterdir()) == entries_before
     assert not bundle_path.exists()
@@ -19245,6 +19674,147 @@ def _safe_git_process_snapshot():
     return [(os.getpid(), ("python",), os.getuid(), time.time())]
 
 
+@pytest.mark.parametrize("operation", ["repack", "gc"])
+def test_repo_git_maintenance_cleans_temp_packs_after_failure(
+    tmp_path, monkeypatch, operation,
+):
+    managed = tmp_path / "managed"
+    _repo_root, mirror = _mirror_recovery_fixture(tmp_path)
+    pack_dir = mirror / "objects" / "pack"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    if operation == "repack":
+        for index in range(5):
+            (pack_dir / f"pack-{index:040x}.pack").write_bytes(b"pack\n")
+
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    git = fake_bin / "git"
+    git.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$3\" = \"reflog\" ]; then exit 0; fi\n"
+        "mkdir -p \"$2/objects/pack\"\n"
+        "printf partial > \"$2/objects/pack/tmp_pack_ABC123\"\n"
+        "printf partial > \"$2/objects/pack/tmp_idx_ABC123\"\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    git.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+    monkeypatch.setattr(ci_node, "_git_process_snapshot", _safe_git_process_snapshot)
+    deadline = time.monotonic() + ci_node.MIRROR_GC_TIMEOUT_SECONDS + 5
+
+    with ci_node._repo_pool_lock(managed, "goal-flight", deadline=deadline) as (
+            _locked_root, lock_fd):
+        result = ci_node._repo_git_maintenance(
+            mirror, lock_fd, env=env, run=None, deadline=deadline,
+        )
+
+    assert result[0] == "failed"
+    assert not (pack_dir / "tmp_pack_ABC123").exists()
+    assert not (pack_dir / "tmp_idx_ABC123").exists()
+
+
+def test_repo_git_maintenance_cleans_temp_packs_after_killed_repack(
+    tmp_path, monkeypatch,
+):
+    managed = tmp_path / "managed"
+    _repo_root, mirror = _mirror_recovery_fixture(tmp_path)
+    pack_dir = mirror / "objects" / "pack"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    for index in range(5):
+        (pack_dir / f"pack-{index:040x}.pack").write_bytes(b"pack\n")
+
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    git = fake_bin / "git"
+    git.write_text(
+        "#!/bin/sh\n"
+        "mkdir -p \"$2/objects/pack\"\n"
+        "printf partial > \"$2/objects/pack/tmp_pack_ABC123\"\n"
+        "printf partial > \"$2/objects/pack/tmp_idx_ABC123\"\n"
+        "sleep 10\n",
+        encoding="utf-8",
+    )
+    git.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+    monkeypatch.setattr(ci_node, "MIRROR_GC_TIMEOUT_SECONDS", 0.2)
+    deadline = time.monotonic() + 2
+
+    with ci_node._repo_pool_lock(managed, "goal-flight", deadline=deadline) as (
+            _locked_root, lock_fd):
+        result = ci_node._repo_git_maintenance(
+            mirror, lock_fd, env=env, run=None, deadline=deadline,
+        )
+
+    assert result == ("skipped", "gc-time-budget-exhausted")
+    assert not (pack_dir / "tmp_pack_ABC123").exists()
+    assert not (pack_dir / "tmp_idx_ABC123").exists()
+    record = ci_node.read_json(_repo_root / ".mirror-maintenance.json")
+    assert record["attempts"] == 1
+    assert isinstance(record["last_failure_at"], (int, float))
+
+
+def test_repo_git_maintenance_skips_repack_when_full_budget_is_unavailable(
+    tmp_path, monkeypatch,
+):
+    managed = tmp_path / "managed"
+    _repo_root, mirror = _mirror_recovery_fixture(tmp_path)
+    pack_dir = mirror / "objects" / "pack"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    for index in range(5):
+        (pack_dir / f"pack-{index:040x}.pack").write_bytes(b"pack\n")
+    monkeypatch.setattr(
+        ci_node, "_pool_git",
+        lambda *_args, **_kwargs: pytest.fail("repack started without its full budget"),
+    )
+    deadline = time.monotonic() + ci_node.MIRROR_GC_TIMEOUT_SECONDS - 1
+
+    with ci_node._repo_pool_lock(
+            managed, "goal-flight", deadline=time.monotonic() + 5) as (
+                _locked_root, lock_fd):
+        result = ci_node._repo_git_maintenance(
+            mirror, lock_fd, env=None, run=None, deadline=deadline,
+        )
+
+    assert result == "mirror-repack skipped reason=insufficient-time-budget"
+    assert not (_repo_root / ".mirror-maintenance.json").exists()
+
+
+def test_repo_git_maintenance_backs_off_after_failed_repack(tmp_path, monkeypatch):
+    managed = tmp_path / "managed"
+    repo_root, mirror = _mirror_recovery_fixture(tmp_path)
+    pack_dir = mirror / "objects" / "pack"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    for index in range(5):
+        (pack_dir / f"pack-{index:040x}.pack").write_bytes(b"pack\n")
+    calls = []
+
+    def failed_repack(*args, **kwargs):
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(args, 1, "", "injected repack failure")
+
+    monkeypatch.setattr(ci_node, "_pool_git", failed_repack)
+    deadline = time.monotonic() + ci_node.MIRROR_GC_TIMEOUT_SECONDS + 5
+
+    with ci_node._repo_pool_lock(managed, "goal-flight", deadline=deadline) as (
+            _locked_root, lock_fd):
+        first = ci_node._repo_git_maintenance(
+            mirror, lock_fd, env=None, run=None, deadline=deadline,
+        )
+        second = ci_node._repo_git_maintenance(
+            mirror, lock_fd, env=None, run=None, deadline=deadline,
+        )
+
+    assert first == ("failed", "injected repack failure")
+    assert second == "mirror-repack skipped reason=failure-backoff"
+    assert len(calls) == 1
+    record = ci_node.read_json(repo_root / ".mirror-maintenance.json")
+    assert record["attempts"] == 1
+    assert isinstance(record["last_failure_at"], (int, float))
+
+
 @pytest.mark.parametrize("failure", ["eperm", "other", "short"])
 def test_darwin_git_process_snapshot_skips_only_permission_denied_pid(
     monkeypatch, failure,
@@ -19689,7 +20259,8 @@ def test_gc_continues_to_a_healthy_mirror_when_another_mirror_is_broken(
     assert bad_mirror.is_symlink()
     assert not artifact.exists()
     assert any(row.get("path") == str(bad_root) and row["class"] == "UNKNOWN"
-               for row in rows)
+               and row.get("gc_class") == "repo"
+               and row.get("reason") == "mirror-recovery-unknown" for row in rows)
     _git(good_mirror, "gc", "--quiet")
 
 
@@ -20611,15 +21182,15 @@ def test_base_capacity_refusal_does_not_run_candidate(tmp_path):
         requested if requested and requested not in excluding
         else next(name for name in ("studio-one", "studio-two") if name not in excluding)
     )
-    with pytest.raises(
-        ci.NoCapacityAvailable, match="timed out waiting for Studio capacity",
-    ):
-        ci.run_matched_pair({
-            "request_id": "base-busy", "kind": "gate", "box": None,
-            "tip_sha": "a" * 40, "candidate_sha": "b" * 40,
-            "test_files": ["tests/test_one.py"], "selection": ["tests/test_one.py"],
-        }, runner)
+    result = ci.run_matched_pair({
+        "request_id": "base-busy", "kind": "gate", "box": None,
+        "tip_sha": "a" * 40, "candidate_sha": "b" * 40,
+        "test_files": ["tests/test_one.py"], "selection": ["tests/test_one.py"],
+    }, runner)
 
+    assert result["status"] == "ERROR"
+    assert result["fallback_reason"] == "pair-not-placed"
+    assert result["error"].startswith("pair not placed: no box could admit both arms")
     assert runner.calls
     assert all(arm.arm == "base" for arm in runner.calls)
 
@@ -21151,20 +21722,20 @@ def test_sibling_link_config_requires_checkout_and_absolute_targets(tmp_path):
     raw = _profile_raw_config(tmp_path)
     raw["checkout_basename"] = "goal-flight"
     raw["boxes"]["box-a"]["seat_sibling_links"] = {
-        "Sample-App": "/opt/example-sim/Sample-App",
+        "Sample-App": "/opt/sample-sim/Sample-App",
     }
     path = tmp_path / "sibling-link-config.json"
     path.write_text(json.dumps(raw), encoding="utf-8")
     config = _load_fake_node_config(path)
     assert config.boxes["box-a"].seat_sibling_links == {
-        "Sample-App": "/opt/example-sim/Sample-App",
+        "Sample-App": "/opt/sample-sim/Sample-App",
     }
 
     for checkout, links in (
-        ("", {"Sample-App": "/opt/example-sim/Sample-App"}),
-        ("goal-flight", {"goal-flight": "/opt/example-sim/Sample-App"}),
+        ("", {"Sample-App": "/opt/sample-sim/Sample-App"}),
+        ("goal-flight", {"goal-flight": "/opt/sample-sim/Sample-App"}),
         ("goal-flight", {"Sample-App": "relative/path"}),
-        ("goal-flight", {"retained": "/opt/example-sim/Sample-App"}),
+        ("goal-flight", {"retained": "/opt/sample-sim/Sample-App"}),
     ):
         invalid = _profile_raw_config(tmp_path)
         invalid["checkout_basename"] = checkout
@@ -23091,6 +23662,59 @@ def _wait_for_daemon_status(config, status, *, timeout=2, **fields):
             return value
         time.sleep(0.005)
     return None
+
+
+def test_daemon_refreshes_metadata_timestamps_and_survives_missing_pid(
+    tmp_path, monkeypatch, capsys,
+):
+    config = replace(_config(tmp_path), poll_seconds=60)
+    daemon = ci.GateDaemon(config)
+    daemon._reap_orphaned = lambda: None
+    now = [0.0]
+    monkeypatch.setattr(ci, "time", SimpleNamespace(
+        monotonic=lambda: now[0],
+        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+    ))
+
+    pid_path = config.pid_file
+    assert pid_path is not None
+    lock_path = config.lock_file
+    status_path = config.state_dir / "daemon.status.json"
+    metadata_paths = (pid_path, lock_path, status_path)
+    old_ns = 1_000_000_000
+    original_write = ci._atomic_write_json
+    original_utime = os.utime
+
+    def age_metadata_after_startup(path, value):
+        original_write(path, value)
+        if path == status_path and value.get("status") == "running":
+            for metadata_path in metadata_paths:
+                original_utime(metadata_path, ns=(old_ns, old_ns))
+
+    monkeypatch.setattr(ci, "_atomic_write_json", age_metadata_after_startup)
+    refreshed = {}
+    pid_removed = False
+
+    def pending_paths():
+        nonlocal pid_removed
+        if now[0] >= 600 + config.poll_seconds and not refreshed:
+            refreshed.update({path: path.stat() for path in metadata_paths})
+            pid_path.unlink()
+            pid_removed = True
+        if now[0] >= 1200 + config.poll_seconds:
+            raise _StopDaemonForTest
+        return []
+
+    daemon.pending_paths = pending_paths
+    with pytest.raises(_StopDaemonForTest):
+        daemon.run()
+
+    assert pid_removed
+    assert set(refreshed) == set(metadata_paths)
+    for path in metadata_paths:
+        assert refreshed[path].st_atime_ns > old_ns
+        assert refreshed[path].st_mtime_ns > old_ns
+    assert "cannot refresh daemon metadata timestamp" in capsys.readouterr().err
 
 
 def _test_result(request_id):
@@ -26859,3 +27483,1007 @@ def test_queue_progress_probe_cannot_outlive_admission_budget(tmp_path, monkeypa
     request = next((spool / "requests").glob("*.json"))
     assert not request.with_name(f".{request.stem}.abandon").exists()
     assert not request.with_name(f"{request.stem}.cancel.json").exists()
+
+@pytest.fixture
+def rsync_source_fixture(tmp_path, monkeypatch):
+    if shutil.which("rsync") is None:
+        pytest.skip("rsync is unavailable")
+    root = tmp_path / "seat"
+    root.mkdir()
+    _git(root, "init", "-q")
+    for name in ("unchanged", "modified", "deleted", "rename me"):
+        (root / name).write_text(f"original {name}\n")
+    _git(root, "add", ".")
+    _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "commit", "-qm", "basis")
+    sha = _git(root, "rev-parse", "HEAD").stdout.strip()
+
+    managed = tmp_path / "managed"
+    repo_root = managed / "repos" / "default"
+    repo_root.mkdir(parents=True)
+    _git(root, "clone", "--bare", str(root), str(repo_root / "mirror.git"))
+    _git(repo_root / "mirror.git", "update-ref", "refs/goalflight/remote-ci/basis", sha)
+    # Keep execution hermetic while passing the SSH-style server argv through
+    # openrsync's actual remote-shell protocol, including --rsync-path.
+    ssh = tmp_path / "ssh"
+    ssh.write_text(
+        "#!/bin/sh\n"
+        'while [ "${1#-o}" != "$1" ]; do shift; done\n'
+        'shift\nexec /bin/sh -c "$*"\n'
+    )
+    ssh.chmod(0o700)
+
+    # The unit tests can run on filesystems without clonefile support. macOS
+    # exercises the actual provisioner's APFS clone path.
+    if sys.platform != "darwin":
+        monkeypatch.setattr(ci_node, "_run_clonefile_process",
+                            lambda source, target, **_: shutil.copytree(source, target, symlinks=True))
+    config = replace(_config(tmp_path), repo="default", rsync_source=True)
+    runner = RemoteRunner(config)
+    node = runner.nodes["box-a"]
+    node.box = replace(
+        node.box, remote_exec=(str(ssh), "{host}", "{script}"),
+        python_interpreter=sys.executable, managed_run_directory=managed,
+    )
+
+    node.pinned_host = "192.0.2.10"
+    node.pinned_host_key_alias = node.box.host
+
+    def call(operation, **options):
+        options.pop("_transport_timeout", None)
+        if operation == "rsync-basis":
+            return {"commit": sha, "rsync_source": True}
+        if operation == "bundle-basis":
+            return {"commit": sha}
+        try:
+            return ci_node._rsync_source(managed, dict(options, operation=operation))
+        except (ValueError, OSError) as exc:
+            raise ci.RemoteCIError(str(exc)) from exc
+
+    monkeypatch.setattr(node, "call", call)
+    return runner, node, root, managed, sha
+
+
+def _rsync_arm(root, head, snapshot, arm="candidate"):
+    return ci.ArmSpec(
+        arm=arm, sha=snapshot, tip_sha=head, candidate_sha=snapshot,
+        test_files=(), selection=(), request_id="rsync-test", box="box-a",
+        overlay=False, snapshot_root=root, snapshot_sha=snapshot, head_sha=head,
+        dirty=snapshot != head,
+    )
+
+
+@pytest.mark.parametrize("new_client", [False, True], ids=["old-client", "new-client"])
+@pytest.mark.parametrize("new_node", [False, True], ids=["old-node", "new-node"])
+def test_rsync_source_format_rollout(rsync_source_fixture, monkeypatch, new_client, new_node):
+    runner, node, root, managed, head = rsync_source_fixture
+    (root / "deleted").unlink()
+    (root / "modified").write_text("updated\n")
+    (root / "nested").mkdir()
+    (root / "nested/-literal").write_text("added\n")
+    snapshot = ci._snapshot_worktree(root, "rollout", root.parent, cwd_relative="", caller_env={})
+    call = node.call
+    use_manifest = new_client and new_node
+
+    def negotiate(operation, **options):
+        if operation == "rsync-basis":
+            capability = call(operation, **options)
+            if new_node:
+                capability["rsync_manifest"] = "delta-v1"
+            # The old sender understands only the original two response fields.
+            if not new_client:
+                return {key: capability[key] for key in ("rsync_source", "commit")}
+            return capability
+        if operation == "rsync-mint":
+            upload = managed / "uploads" / options["source_id"]
+            assert (upload / "delta-v1").exists() == use_manifest
+            assert (upload / "deletions").exists() != use_manifest
+            if use_manifest:
+                assert (upload / "delta-v1").read_bytes() == (
+                    b"Ddeleted\0Mmodified\0Mnested/-literal\0"
+                )
+            else:
+                assert (upload / "deletions").read_bytes() == b"deleted\0"
+        return call(operation, **options)
+
+    monkeypatch.setattr(node, "call", negotiate)
+    monkeypatch.setattr(node, "transfer_bundle", lambda *_: pytest.fail("unexpected bundle"))
+    source_id, metrics = runner._try_rsync_source(
+        node, _rsync_arm(root, head, snapshot["snapshot_sha"]),
+    )
+    assert source_id, metrics
+    checkout = managed / "uploads" / source_id / "checkout"
+    assert _git(checkout, "write-tree").stdout.strip() == snapshot["tree_sha"]
+    assert (checkout / "nested/-literal").read_text() == "added\n"
+    assert not (checkout / "deleted").exists()
+
+
+@pytest.mark.parametrize("manifest", [False, True])
+def test_rsync_source_env_check_uses_sealed_checkout(rsync_source_fixture, monkeypatch, manifest):
+    runner, node, root, managed, head = rsync_source_fixture
+    (root / "test_collect.py").write_text("def test_collect(): pass\n")
+    snapshot = ci._snapshot_worktree(root, "probe", root.parent, cwd_relative="", caller_env={})
+    call = node.call
+
+    def negotiate(operation, **options):
+        result = call(operation, **options)
+        if operation == "rsync-basis":
+            result["rsync_env_check"] = True
+            if manifest:
+                result["rsync_manifest"] = "delta-v1"
+        return result
+
+    monkeypatch.setattr(node, "call", negotiate)
+    arm = _rsync_arm(root, head, snapshot["snapshot_sha"], "env-check")
+    source_id, metrics = runner._try_rsync_source(node, arm)
+    assert source_id, metrics
+    response = ci_node._env_check(managed, {
+        "repo": "default", "rsync_source_id": source_id, "request_id": arm.request_id,
+        "arm": arm.arm, "candidate_sha": arm.sha, "test_file": "test_collect.py",
+        "environment_recipe": {"interpreter": sys.executable,
+                               "version_probe": [sys.executable, "--version"]},
+    })
+    assert response["status"] == "ok"
+    assert not (managed / "uploads" / source_id).exists()
+
+
+@pytest.mark.parametrize("fetch", [True, False])
+def test_rsync_source_prepares_overlay_before_mint(rsync_source_fixture, monkeypatch, fetch):
+    runner, node, root, managed, basis = rsync_source_fixture
+    (root / "test_overlay.py").write_text("def test_candidate(): pass\n")
+    _git(root, "add", "test_overlay.py")
+    _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "commit", "-qm", "candidate only")
+    candidate = _git(root, "rev-parse", "HEAD").stdout.strip()
+    runner.config = replace(runner.config, repo_url=str(root) if fetch else None)
+    call = node.call
+    transfer = node.transfer_bundle
+    bundles = []
+    mirror = managed / "repos/default/mirror.git"
+
+    def record_bundle(path, destination):
+        heads = _git(root, "bundle", "list-heads", str(path)).stdout.splitlines()
+        assert [line.split()[0] for line in heads] == [candidate]
+        assert b"-" + basis.encode() in path.read_bytes()
+        bundles.append(path)
+        return transfer(path, destination)
+
+    def negotiate(operation, **options):
+        if operation == "rsync-basis":
+            return {"rsync_source": True, "commit": basis, "rsync_prerequisites": True,
+                    "rsync_manifest": "delta-v1"}
+        if operation == "rsync-mint":
+            _git(mirror, "cat-file", "-e", candidate)
+        return call(operation, **options)
+
+    monkeypatch.setattr(node, "call", negotiate)
+    monkeypatch.setattr(node, "transfer_bundle", record_bundle)
+    spec = replace(_rsync_arm(root, candidate, basis, "base"), candidate_sha=candidate,
+                   dirty=False, overlay=True)
+    source_id, metrics = runner._try_rsync_source(node, spec)
+    assert source_id, metrics
+    assert len(bundles) == (0 if fetch else 1)
+    checkout = managed / "uploads" / source_id / "checkout"
+    assert ci_node.overlay_candidate_tests(checkout, candidate, ["test_overlay.py"])
+    assert (checkout / "test_overlay.py").read_bytes() == (root / "test_overlay.py").read_bytes()
+
+
+def test_rsync_source_alternates_deployed_and_current_helpers(rsync_source_fixture, monkeypatch):
+    runner, node, root, managed, basis = rsync_source_fixture
+    repo = Path(__file__).resolve().parents[2]
+    legacy = {"__name__": "_legacy_remote_ci_node", "__file__": "legacy-node.py"}
+    source = _git(repo, "show", "ae286860d:scripts/goalflight_remote_ci_node.py").stdout
+    exec(compile(source, "legacy-node.py", "exec"), legacy)
+    legacy["_run_clonefile_process"] = ci_node._run_clonefile_process
+    mirror = managed / "repos/default/mirror.git"
+    stamp = mirror.parent / "rsync/current"
+    monkeypatch.setattr(node, "transfer_bundle", lambda *_: pytest.fail("unexpected bundle"))
+
+    def submit(helper, sha):
+        def call(operation, **options):
+            if operation == "rsync-basis":
+                return {"rsync_source": True, "commit": ci_node.confirmed_bundle_basis(managed, "default")}
+            return helper(managed, dict(options, operation=operation))
+
+        monkeypatch.setattr(node, "call", call)
+        source_id, metrics = runner._try_rsync_source(node, _rsync_arm(root, sha, sha))
+        assert source_id, metrics
+        checkout = managed / "uploads" / source_id / "checkout"
+        assert (checkout / "modified").read_bytes() == (root / "modified").read_bytes()
+
+    submit(legacy["_rsync_source"], basis)
+    (root / "modified").write_text("second basis\n")
+    _git(root, "commit", "-qam", "second basis")
+    head = _git(root, "rev-parse", "HEAD").stdout.strip()
+    _git(mirror, "fetch", str(root), f"{head}:refs/goalflight/remote-ci/basis")
+    submit(ci_node._rsync_source, head)
+    assert stamp.read_text().strip() == basis
+    _git(mirror, "update-ref", "refs/goalflight/remote-ci/basis", head)
+    submit(legacy["_rsync_source"], head)
+    assert stamp.read_text().strip() == head
+
+
+def test_rsync_source_retries_new_basis_and_refreshes_attributes(rsync_source_fixture, monkeypatch):
+    runner, node, root, managed, basis = rsync_source_fixture
+    first, metrics = runner._try_rsync_source(node, _rsync_arm(root, basis, basis))
+    assert first, metrics
+    (root / ".gitattributes").write_text("unchanged text eol=crlf\n")
+    _git(root, "add", ".gitattributes")
+    _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "commit", "-qm", "change checkout conversion only")
+    head = _git(root, "rev-parse", "HEAD").stdout.strip()
+    mirror = managed / "repos/default/mirror.git"
+    _git(mirror, "fetch", str(root), f"{head}:refs/goalflight/remote-ci/basis")
+    call = node.call
+    negotiated = []
+
+    def negotiate(operation, **options):
+        if operation == "rsync-basis":
+            negotiated.append(head if negotiated else basis)
+            return {"rsync_source": True, "commit": negotiated[-1], "rsync_manifest": "delta-v1"}
+        return call(operation, **options)
+
+    monkeypatch.setattr(node, "call", negotiate)
+    source_id, metrics = runner._try_rsync_source(
+        node, _rsync_arm(root, head, head), deadline=time.monotonic() + 60,
+    )
+    assert source_id, metrics
+    assert negotiated == [basis, head]
+    assert {path.name for path in (managed / "uploads").iterdir()} == {first, source_id}
+    checkout = managed / "uploads" / source_id / "checkout"
+    assert (checkout / "unchanged").read_bytes() == b"original unchanged\r\n"
+    assert _git(checkout, "rev-parse", "HEAD").stdout.strip() == head
+
+
+def test_rsync_source_clean_and_pair_clones_are_independent(rsync_source_fixture):
+    runner, node, root, managed, sha = rsync_source_fixture
+    runner.config = replace(runner.config, rsync_source=False)
+    sources = [
+        runner._try_rsync_source(node, replace(_rsync_arm(root, sha, sha, arm), rsync_source=True))
+        for arm in ("base", "candidate")
+    ]
+    assert [metrics["source_transport"] for _, metrics in sources] == ["rsync", "rsync"], sources
+    assert all(metrics["source_rsync_bytes_sent"] > 0 for _, metrics in sources)
+    base, candidate = [managed / "uploads" / source / "checkout" for source, _ in sources]
+    assert _git(base, "rev-parse", "HEAD").stdout.strip() == sha
+    assert _git(candidate, "rev-parse", "HEAD").stdout.strip() == sha
+    (base / "modified").write_text("changed by the base job")
+    assert (candidate / "modified").read_text() == "original modified\n"
+    assert (managed / "repos/default/rsync-templates" / sha / "modified").read_text() == "original modified\n"
+
+
+def test_rsync_source_imports_local_only_parent_history(
+    rsync_source_fixture, monkeypatch, capsys,
+):
+    runner, node, root, managed, basis = rsync_source_fixture
+    for index in range(5):
+        local_data = b"".join(
+            hashlib.sha256(f"local-{index}-{chunk}".encode()).digest()
+            for chunk in range(512)
+        )
+        (root / f"local-{index}.dat").write_bytes(local_data)
+        _git(root, "add", f"local-{index}.dat")
+        _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+             "commit", "-qm", f"local commit {index}")
+    missing_parent = _git(root, "rev-parse", "HEAD").stdout.strip()
+    candidate_data = b"".join(
+        hashlib.sha256(f"candidate-{chunk}".encode()).digest()
+        for chunk in range(4096)
+    )
+    (root / "candidate.dat").write_bytes(candidate_data)
+    _git(root, "add", "candidate.dat")
+    _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "commit", "-qm", "candidate")
+    candidate = _git(root, "rev-parse", "HEAD").stdout.strip()
+    full_bundle = root.parent / "full-candidate.bundle"
+    _git(root, "bundle", "create", str(full_bundle), "HEAD")
+
+    transfer = node.transfer_bundle
+    transfer_measurement = {}
+
+    def measure_transfer(bundle_path, run_dir):
+        transfer_measurement["bytes"] = bundle_path.stat().st_size
+        transfer_measurement["heads"] = {
+            line.split(maxsplit=1)[0]
+            for line in _git(root, "bundle", "list-heads", str(bundle_path)).stdout.splitlines()
+        }
+        return transfer(bundle_path, run_dir)
+
+    monkeypatch.setattr(node, "transfer_bundle", measure_transfer)
+    source, metrics = runner._try_rsync_source(
+        node, _rsync_arm(root, candidate, candidate),
+    )
+
+    assert metrics["source_transport"] == "rsync", metrics
+    assert metrics["source_history_shallow"] is False
+    assert transfer_measurement["heads"] == {missing_parent}
+    assert transfer_measurement["bytes"] < full_bundle.stat().st_size
+    output = capsys.readouterr().err
+    measured = re.search(
+        r"remote-ci rsync ancestry bundle request=rsync-test arm=candidate "
+        r"bytes=(\d+) elapsed_seconds=([0-9.]+)", output,
+    )
+    assert measured, output
+    assert int(measured[1]) == transfer_measurement["bytes"]
+    assert float(measured[2]) > 0
+    checkout = managed / "uploads" / source / "checkout"
+    assert _git(checkout, "rev-parse", "HEAD^{}").stdout.strip() == candidate
+    assert _git(checkout, "rev-parse", "HEAD^").stdout.strip() == missing_parent
+    assert _git(checkout, "rev-parse", "--is-shallow-repository").stdout.strip() == "false"
+    mirror = managed / "repos" / "default" / "mirror.git"
+    assert _git(
+        mirror, "show-ref", "--verify",
+        f"refs/goalflight/remote-ci/leases/{source}/rsync-ancestry/0",
+    ).stdout.split()[0] == missing_parent
+    assert _git(
+        mirror, "rev-parse", "refs/goalflight/remote-ci/basis",
+    ).stdout.strip() == missing_parent
+    print(
+        "rsync ancestry measurement: "
+        f"bytes={transfer_measurement['bytes']} "
+        f"seconds={float(measured[2]):.3f} "
+        f"full_bundle_bytes={full_bundle.stat().st_size} "
+        f"missing_parent={missing_parent} basis={basis}"
+    )
+    run = managed / "runs" / ("e" * 32)
+    run.mkdir(parents=True)
+    lease_id = "d" * 32
+    ci_node._take_rsync_source(
+        managed, source, run,
+        {"repo": "default", "request_id": "rsync-test", "arm": "candidate",
+         "lease_id": lease_id},
+        candidate,
+    )
+    assert _git(
+        run / "rsync-checkout", "rev-parse", "HEAD^",
+    ).stdout.strip() == missing_parent
+    assert _git(
+        mirror, "show-ref", "--verify",
+        f"refs/goalflight/remote-ci/leases/{lease_id}/rsync-ancestry/0",
+    ).stdout.split()[0] == missing_parent
+
+
+def test_rsync_source_parent_already_in_mirror_needs_no_ancestry_transfer(
+    rsync_source_fixture, monkeypatch,
+):
+    runner, node, root, managed, basis = rsync_source_fixture
+    (root / "candidate.dat").write_text("child of the mirror basis\n")
+    _git(root, "add", "candidate.dat")
+    _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "commit", "-qm", "candidate")
+    candidate = _git(root, "rev-parse", "HEAD").stdout.strip()
+    monkeypatch.setattr(
+        node, "transfer_bundle",
+        lambda *_args, **_kwargs: pytest.fail("unexpected ancestry bundle transfer"),
+    )
+
+    source, metrics = runner._try_rsync_source(
+        node, _rsync_arm(root, candidate, candidate),
+    )
+
+    assert metrics["source_transport"] == "rsync", metrics
+    assert metrics["source_history_shallow"] is False
+    assert _git(
+        managed / "uploads" / source / "checkout", "rev-parse", "HEAD^",
+    ).stdout.strip() == basis
+
+
+def test_resident_submit_adopts_full_history_rsync_source_with_generated_lease_id(
+    rsync_source_fixture, monkeypatch,
+):
+    runner, node, root, managed, basis = rsync_source_fixture
+    (root / "candidate.dat").write_text("resident candidate\n")
+    _git(root, "add", "candidate.dat")
+    _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "commit", "-qm", "candidate")
+    candidate = _git(root, "rev-parse", "HEAD").stdout.strip()
+    source_id, metrics = runner._try_rsync_source(
+        node, _rsync_arm(root, candidate, candidate),
+    )
+    assert metrics["source_history_shallow"] is False
+
+    admission = managed / "admission"
+    admission.mkdir()
+    (admission / "tickets").mkdir()
+    monkeypatch.setattr(ci_node, "_rsync_admitter_marker", lambda _root: {"pid": 123})
+    captured = {}
+
+    def capture_holder_request(
+        _root, _run, _ticket, stored_request, ticket_lock, holder_lock,
+        queue_guard=None, close_handles=(),
+    ):
+        captured["request"] = dict(stored_request)
+        ticket_lock.close()
+        holder_lock.close()
+        for handle in close_handles:
+            if handle is not None:
+                handle.close()
+
+    monkeypatch.setattr(ci_node, "_fork_run_holder", capture_holder_request)
+    submission = ci_node._submit_ticket(
+        managed, admission, {
+            "request_id": "rsync-test",
+            "arm": "candidate",
+            "box": "box-a",
+            "repo": "default",
+            "owner": {"owner_identity": "resident-test"},
+            "command": {
+                "argv": [sys.executable, "-c", "pass"],
+                "env": {"GOALFLIGHT_REMOTE_CI_SHA": candidate},
+                "timeout": 10,
+            },
+            "rsync_source_id": source_id,
+            "controller_poll_seconds": 1,
+            "poll_seconds": 1,
+            "queue_wait_seconds": 30,
+        },
+        1,
+        "",
+    )
+
+    lease_id = submission["lease_id"]
+    assert captured["request"]["lease_id"] == lease_id
+    stored_request = ci_node.read_json(
+        Path(submission["run_directory"]) / "request.json",
+    )
+    assert stored_request["lease_id"] == lease_id
+    checkout = Path(submission["run_directory"]) / "rsync-checkout"
+    assert _git(checkout, "rev-parse", "HEAD^").stdout.strip() == basis
+    assert _git(
+        managed / "repos/default/mirror.git", "show-ref", "--verify",
+        f"refs/goalflight/remote-ci/leases/{lease_id}/rsync-ancestry/0",
+    ).stdout.split()[0] == basis
+
+
+def test_rsync_source_withdrawn_mirror_basis_is_loudly_shallow(
+    rsync_source_fixture, capsys,
+):
+    _runner, node, root, managed, basis = rsync_source_fixture
+    (root / "local-parent.dat").write_text("local-only parent\n")
+    _git(root, "add", "local-parent.dat")
+    _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "commit", "-qm", "local parent")
+    (root / "candidate.dat").write_text("candidate\n")
+    _git(root, "add", "candidate.dat")
+    _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "commit", "-qm", "candidate")
+    sha = _git(root, "rev-parse", "HEAD").stdout.strip()
+    tree = _git(root, "rev-parse", "HEAD^{tree}").stdout.strip()
+    opened = node.call("rsync-open", repo="default")
+    source_id = opened["source_id"]
+    upload = Path(opened["directory"])
+    (upload / "deletions").write_bytes(b"")
+    (upload / "commit").write_bytes(
+        _git(root, "cat-file", "commit", sha).stdout.encode("ascii"),
+    )
+    node.call("rsync-mint", source_id=source_id, repo="default", basis_commit=basis)
+    for name in ("local-parent.dat", "candidate.dat"):
+        shutil.copyfile(root / name, upload / "checkout" / name)
+    _git(managed / "repos/default/mirror.git",
+         "update-ref", "-d", "refs/goalflight/remote-ci/basis", basis)
+
+    sealed = node.call(
+        "rsync-seal", source_id=source_id, sha=sha, tree=tree,
+        repo="default", request_id="no-basis", arm="candidate",
+    )
+
+    assert sealed == {"source_id": source_id, "shallow": True}
+    assert ci_node.read_json(upload / "source.json")["shallow"] is True
+    assert (upload / "checkout/.git/shallow").read_text().strip() == sha
+    assert "WARNING: remote-ci rsync snapshot history is shallow" in capsys.readouterr().err
+
+
+def test_rsync_source_rejects_uploaded_git_metadata(rsync_source_fixture):
+    _runner, node, root, _managed, basis = rsync_source_fixture
+    sha = _git(root, "rev-parse", "HEAD").stdout.strip()
+    tree = _git(root, "rev-parse", "HEAD^{tree}").stdout.strip()
+    opened = node.call("rsync-open", repo="default")
+    source_id = opened["source_id"]
+    upload = Path(opened["directory"])
+    (upload / "deletions").write_bytes(b"")
+    node.call(
+        "rsync-mint", source_id=source_id, repo="default",
+        basis_commit=basis, overlay_sha=None,
+    )
+    checkout = upload / "checkout"
+    assert not (checkout / ".git").exists()
+    (checkout / ".git").mkdir()
+    (checkout / ".git" / "config").write_text("[malicious]\n", encoding="utf-8")
+    (upload / "commit").write_bytes(
+        _git(root, "cat-file", "commit", sha).stdout.encode("ascii"),
+    )
+
+    with pytest.raises(ci.RemoteCIError, match="uploaded Git metadata"):
+        node.call(
+            "rsync-seal", source_id=source_id, sha=sha, tree=tree,
+            repo="default", request_id="uploaded-git", arm="candidate",
+        )
+
+
+def test_rsync_source_dirty_add_modify_delete_and_rename(rsync_source_fixture, monkeypatch):
+    runner, node, root, managed, head = rsync_source_fixture
+    transfer = node.rsync_source
+    lists = {}
+
+    def capture(upload, paths, *, manifest=None, **kwargs):
+        path = manifest if manifest is not None else paths[0]
+        lists[path.name] = set(path.read_bytes().split(b"\0")[:-1])
+        return transfer(upload, paths, manifest=manifest, **kwargs)
+
+    monkeypatch.setattr(node, "rsync_source", capture)
+    (root / "modified").write_text("updated content\n")
+    (root / "deleted").unlink()
+    (root / "rename me").rename(root / "renamed file")
+    (root / "added").write_text("new content\n")
+    snapshot = ci._snapshot_worktree(
+        root, "rsync-test", root.parent, cwd_relative="", caller_env={},
+    )
+    (root / "untracked after snapshot").write_text("must never be sent")
+    source, metrics = runner._try_rsync_source(
+        node, _rsync_arm(root, head, snapshot["snapshot_sha"]),
+    )
+
+    assert metrics["source_transport"] == "rsync", metrics
+    assert metrics["source_history_shallow"] is False
+    assert lists == {
+        "changed": {b"added", b"modified", b"renamed file"},
+        "deletions": {b"deleted", b"rename me"},
+    }
+    checkout = managed / "uploads" / source / "checkout"
+    assert _git(checkout, "rev-parse", "HEAD").stdout.strip() == snapshot["snapshot_sha"]
+    assert _git(checkout, "write-tree").stdout.strip() == snapshot["tree_sha"]
+    assert {file.name for file in checkout.iterdir()} == {
+        ".git", "unchanged", "modified", "added", "renamed file",
+    }
+
+
+def test_rsync_source_updates_file_directory_transitions(rsync_source_fixture, monkeypatch):
+    runner, node, root, managed, head = rsync_source_fixture
+    (root / "modified").unlink()
+    (root / "modified").mkdir()
+    (root / "modified/child").write_text("nested file\n")
+    snapshot = ci._snapshot_worktree(
+        root, "rsync-test", root.parent, cwd_relative="", caller_env={},
+    )
+    source_id, metrics = runner._try_rsync_source(
+        node, _rsync_arm(root, head, snapshot["snapshot_sha"]),
+    )
+    assert metrics["source_transport"] == "rsync", metrics
+    checkout = managed / "uploads" / source_id / "checkout"
+    assert (checkout / "modified/child").read_text() == "nested file\n"
+
+    _git(root, "add", "-A")
+    _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "commit", "-qm", "nested file")
+    new_basis = _git(root, "rev-parse", "HEAD").stdout.strip()
+    mirror = managed / "repos/default/mirror.git"
+    _git(mirror, "fetch", str(root), f"{new_basis}:refs/goalflight/remote-ci/basis")
+    real_call = node.call
+    (root / "modified/child").unlink()
+    (root / "modified").rmdir()
+    (root / "modified").write_text("regular file\n")
+    _git(root, "add", "-A")
+    _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "commit", "-qm", "regular file")
+    candidate = _git(root, "rev-parse", "HEAD").stdout.strip()
+    monkeypatch.setattr(node, "call", lambda operation, **options: (
+        {"commit": new_basis, "rsync_source": True} if operation == "rsync-basis"
+        else real_call(operation, **options)
+    ))
+    source_id, metrics = runner._try_rsync_source(
+        node, _rsync_arm(root, candidate, candidate),
+    )
+    assert metrics["source_transport"] == "rsync", metrics
+    assert (managed / "uploads" / source_id / "checkout/modified").read_text() == "regular file\n"
+
+
+def test_rsync_source_tree_mismatch_stops_before_submit(rsync_source_fixture, monkeypatch):
+    runner, node, root, managed, sha = rsync_source_fixture
+    runner.config = replace(runner.config, admission_mode="box")
+    monkeypatch.setattr(runner, "choose_box", lambda **_:
+                        ci.BoxPlacement("box-a", "measured-node", "192.0.2.10"))
+    monkeypatch.setattr(node, "with_pinned_host", lambda _: node)
+    real_call = node.call
+
+    def require_rsync(operation, **kwargs):
+        assert operation not in {"bundle-basis", "submit"}
+        return real_call(operation, **kwargs)
+
+    monkeypatch.setattr(node, "call", require_rsync)
+    (root / "modified").write_text("snapshot contents")
+    snapshot = ci._snapshot_worktree(root, "rsync-test", root.parent, cwd_relative="", caller_env={})
+    (root / "modified").write_text("seat changed after snapshot")
+    spool = runner.config.queue_dir / "rsync-test.json"
+    ci._atomic_write_json(spool, {"request_id": spool.stem})
+    arm = replace(_rsync_arm(root, sha, snapshot["snapshot_sha"]), spool_path=spool,
+                  snapshot_ref=snapshot["ref"], bundle_path=spool.with_suffix(".bundle"))
+    outcome = runner._run_resident_arm(arm)
+    assert outcome.status == "setup-failed"
+    assert "rsync tree mismatch" in outcome.error
+    assert not arm.bundle_path.exists()
+    assert list((managed / "uploads").iterdir()) == []
+
+
+def test_rsync_source_negotiates_past_private_studio_basis(rsync_source_fixture, monkeypatch):
+    runner, node, root, managed, basis = rsync_source_fixture
+    mirror = managed / "repos/default/mirror.git"
+    private = _git(mirror, "commit-tree", f"{basis}^{{tree}}", "-p", basis,
+                   "-m", "other submitter").stdout.strip()
+    _git(mirror, "update-ref", "refs/goalflight/remote-ci/basis", private)
+    assert _git(root, "cat-file", "-e", private, check=False).returncode
+    (root / "modified").write_text("client only\n")
+    _git(root, "commit", "-qam", "client only")
+    head = _git(root, "rev-parse", "HEAD").stdout.strip()
+    monkeypatch.setattr(ci_node, "pin_managed_root", lambda path: path)
+    monkeypatch.setattr(ci_node, "_rsync_admitter_marker", lambda _: {"rsync_manifest": "delta-v1"})
+    monkeypatch.setattr(ci_node.sys, "platform", "darwin")
+    monkeypatch.setattr(node, "transfer_bundle", lambda *_: pytest.fail("unexpected bundle"))
+    call = node.call
+
+    def negotiate(operation, **options):
+        if operation == "rsync-basis":
+            assert options["basis_candidates"] == [head, basis]
+            options["basis_candidates"] = [head.upper(), basis.upper()]
+            return ci_node._dispatch(dict(options, operation=operation, managed_root=str(managed),
+                                          p_cores=1, token_pool_size=1))
+        if operation == "rsync-mint":
+            assert options["basis_commit"] == basis
+        return call(operation, **options)
+
+    monkeypatch.setattr(node, "call", negotiate)
+    source_id, metrics = runner._try_rsync_source(node, _rsync_arm(root, head, head))
+    assert source_id, metrics
+    assert metrics["source_transport"] == "rsync"
+
+
+def test_env_check_without_feature_uses_legacy_stream(rsync_source_fixture, monkeypatch):
+    runner, node, root, managed, head = rsync_source_fixture
+    (root / "test_collect.py").write_text("def test_collect(): pass\n")
+    monkeypatch.setattr(ci, "_profile_root", lambda _: root)
+    monkeypatch.setattr(ci, "RemoteRunner", lambda *args, **kwargs: runner)
+    monkeypatch.setattr(ci, "_verified_control_node", lambda target: target)
+    calls = []
+
+    def call(operation, **options):
+        calls.append(operation)
+        if operation == "rsync-basis":
+            return {"rsync_source": True, "commit": head}
+        assert operation == "env-check"
+        assert "rsync_source_id" not in options
+        assert Path(options["candidate_bundle_path"]).is_file()
+        return {"status": "ok"}
+
+    monkeypatch.setattr(node, "call", call)
+    rows = ci.env_check(runner.config, collect="test_collect.py", boxes=["box-a"])
+    assert rows == [{"box": "box-a", "ok": True, "error": None}]
+    assert calls == ["rsync-basis", "env-check"]
+
+
+def test_rsync_source_old_node_falls_back(rsync_source_fixture, monkeypatch):
+    runner, node, root, managed, sha = rsync_source_fixture
+    monkeypatch.setattr(node, "call", lambda operation, **_: {"rsync-basis": {"commit": sha}}[operation])
+    source, metrics = runner._try_rsync_source(node, _rsync_arm(root, sha, sha))
+    assert source is None
+    assert metrics["source_transport"] == "bundle"
+    assert metrics["source_fallback_reason"] == "node does not advertise rsync source"
+    assert not (managed / "uploads").exists()
+
+
+def test_node_advertises_rsync_source_capability(tmp_path, monkeypatch):
+    monkeypatch.setattr(ci_node, "pin_managed_root", lambda path: path)
+    monkeypatch.setattr(ci_node, "confirmed_bundle_basis", lambda *args: None)
+    monkeypatch.setattr(ci_node.sys, "platform", "darwin")
+    monkeypatch.setattr(ci_node.shutil, "which", lambda name: f"/usr/bin/{name}")
+    request = {
+        "operation": "rsync-basis", "managed_root": str(tmp_path), "repo": "default",
+        "p_cores": 1, "token_pool_size": 1,
+    }
+    marker = tmp_path / "admission" / "admit-loop-rsync.json"
+    monkeypatch.setattr(ci_node, "_same_process", lambda pid, start: (pid, start) == (123, (1, 2)))
+    assert ci_node._dispatch(request).get("rsync_source", False) is False
+    ci_node.write_json(marker, {"pid": 123, "start": [1, 1]})
+    assert ci_node._dispatch(request).get("rsync_source", False) is False
+    ci_node.write_json(marker, {"pid": 123, "start": [1, 2]})
+    legacy = ci_node._dispatch(request)
+    assert legacy["rsync_source"] is True
+    assert "rsync_manifest" not in legacy
+    ci_node.write_json(marker, {"pid": 123, "start": [1, 2], "rsync_manifest": "delta-v1"})
+    current = ci_node._dispatch(request)
+    assert current["rsync_manifest"] == "delta-v1"
+    assert current["rsync_env_check"] is True
+
+
+def test_rsync_source_skips_checkout_index_without_checkout_attributes(
+    rsync_source_fixture, monkeypatch,
+):
+    runner, node, root, _managed, head = rsync_source_fixture
+    checkout_index_calls = []
+    run_setup = ci_node._run_setup
+
+    def capture_checkout_index(argv, **kwargs):
+        if "checkout-index" in argv and "-C" in argv:
+            checkout_index_calls.append(argv)
+        return run_setup(argv, **kwargs)
+
+    monkeypatch.setattr(ci_node, "_run_setup", capture_checkout_index)
+    source, metrics = runner._try_rsync_source(node, _rsync_arm(root, head, head))
+
+    assert metrics["source_transport"] == "rsync", metrics
+    assert source
+    assert checkout_index_calls == []
+
+
+def test_rsync_source_checks_out_filtered_bytes_and_symlinks(
+    rsync_source_fixture, monkeypatch,
+):
+    runner, node, root, managed, head = rsync_source_fixture
+    (root / ".gitattributes").write_text("*.sh text eol=lf\n")
+    (root / "program.sh").write_bytes(b"#!/bin/sh\r\nexit 0\r\n")
+    (root / "program-link").symlink_to("program.sh")
+    (root / "modified").chmod(0o755)
+    snapshot = ci._snapshot_worktree(root, "rsync-test", root.parent, cwd_relative="", caller_env={})
+    checkout_index_calls = []
+    run_setup = ci_node._run_setup
+
+    def capture_checkout_index(argv, **kwargs):
+        if "checkout-index" in argv and "-C" in argv:
+            manifest = kwargs["stdin"]
+            checkout_index_calls.append(manifest.read())
+            manifest.seek(0)
+        return run_setup(argv, **kwargs)
+
+    monkeypatch.setattr(ci_node, "_run_setup", capture_checkout_index)
+    source, metrics = runner._try_rsync_source(
+        node, _rsync_arm(root, head, snapshot["snapshot_sha"]),
+    )
+    assert metrics["source_transport"] == "rsync", metrics
+    checkout = managed / "uploads" / source / "checkout"
+    assert (checkout / "program.sh").read_bytes() == b"#!/bin/sh\nexit 0\n"
+    assert (checkout / "program-link").readlink() == Path("program.sh")
+    assert (checkout / "modified").stat().st_mode & stat.S_IXUSR
+    assert checkout_index_calls == [b"program.sh\0"]
+
+    def materialized_bytes():
+        paths = _git(checkout, "ls-files", "-z").stdout.split("\0")
+        return {
+            path: (
+                ("symlink", os.fsencode(os.readlink(checkout / path)))
+                if (checkout / path).is_symlink()
+                else ("file", (checkout / path).read_bytes())
+            )
+            for path in paths if path
+        }
+
+    targeted_bytes = materialized_bytes()
+    git_config = ("-c", "core.filemode=true", "-c", "core.autocrlf=false",
+                  "-c", "core.symlinks=true", "-c", "core.precomposeunicode=true")
+    _git(checkout, *git_config, "read-tree", "--empty")
+    _git(checkout, *git_config, "read-tree", snapshot["tree_sha"])
+    _git(checkout, *git_config, "checkout-index", "--all", "--force")
+    assert materialized_bytes() == targeted_bytes
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_rsync_source_materializes_dirty_pair_base(rsync_source_fixture, historical):
+    runner, node, root, managed, _basis = rsync_source_fixture
+    (root / "modified").write_text("base contents\n")
+    _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+         "commit", "-qam", "base changes")
+    base = _git(root, "rev-parse", "HEAD").stdout.strip()
+    if historical:
+        (root / "modified").write_text("new HEAD contents\n")
+        _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+             "commit", "-qam", "advance HEAD")
+    head = _git(root, "rev-parse", "HEAD").stdout.strip()
+    (root / "modified").write_text("uncommitted contents\n")
+    spec = replace(_rsync_arm(root, head, base, "base"), dirty=True)
+    source, metrics = runner._try_rsync_source(node, spec)
+    assert metrics["source_transport"] == "rsync", metrics
+    checkout = managed / "uploads" / source / "checkout"
+    assert (checkout / "modified").read_text() == "base contents\n"
+    assert _git(checkout, "rev-parse", "HEAD").stdout.strip() == base
+
+
+def test_rsync_source_uppercase_basis_survives_gc(rsync_source_fixture):
+    _, node, _, managed, head = rsync_source_fixture
+    source = node.call("rsync-open", repo="default")["source_id"]
+    minted = node.call("rsync-mint", source_id=source, repo="default",
+                       basis_commit=head.upper(), basis_negotiated=True)
+    assert minted["basis_commit"] == head
+    node.call("rsync-discard", source_id=source)
+    templates = managed / "repos/default/rsync-templates"
+    stamp = templates / "current"
+    assert stamp.read_text().strip() == head
+    names = {head, f".{head}.format", f".{head}.index"}
+    assert {entry.name for entry in templates.iterdir()} == names | {"current"}
+    # Simulate a pre-upgrade pointer with different casing on APFS.
+    if (templates / head.upper()).exists():
+        stamp.write_text(head.upper() + "\n")
+    with ci_node._repo_pool_lock(managed, "default") as (repo, lock_fd):
+        result = ci_node._repo_gc_locked(managed, "default", repo, repo / "mirror.git",
+                                         lock_fd, collect_mirror=False)
+    assert result["status"] == "complete", result
+    assert {entry.name for entry in templates.iterdir()} == names | {"current"}
+
+
+def test_rsync_source_repository_gc_reclaims_retired_templates(rsync_source_fixture, monkeypatch):
+    runner, node, root, managed, head = rsync_source_fixture
+    repo = managed / "repos/default"
+    mirror = repo / "mirror.git"
+    templates = repo / "rsync-templates"
+    first = head
+    call = node.call
+
+    def negotiate(operation, **options):
+        if operation == "rsync-basis":
+            return {"rsync_source": True, "commit": head}
+        return call(operation, **options)
+
+    monkeypatch.setattr(node, "call", negotiate)
+    for revision in range(3):
+        if revision:
+            (root / "modified").write_text(f"revision {revision}\n")
+            _git(root, "commit", "-qam", f"revision {revision}")
+            head = _git(root, "rev-parse", "HEAD").stdout.strip()
+            _git(mirror, "fetch", str(root), f"{head}:refs/goalflight/remote-ci/basis")
+        if revision == 1:
+            # The new generation is published, but the deadline expires before
+            # the pointer switches away from the first generation.
+            write_current = ci_node._write_current_base
+
+            def expire(bases, sha, **kwargs):
+                assert (bases / sha).is_dir()
+                write_current(bases, sha, deadline=0)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(ci_node, "_write_current_base", expire)
+                with pytest.raises(ci_node.SetupDeadlineExceeded):
+                    runner._try_rsync_source(node, _rsync_arm(root, head, head))
+            assert (templates / "current").read_text().strip() == first
+            stranded = head
+            continue
+        source, metrics = runner._try_rsync_source(node, _rsync_arm(root, head, head))
+        assert source, metrics
+        node.call("rsync-discard", source_id=source)
+
+    assert (templates / stranded).is_dir()
+    assert (templates / "current").read_text().strip() == head
+    with ci_node._repo_pool_lock(managed, "default") as (_, lock_fd):
+        result = ci_node._repo_gc_locked(managed, "default", repo, mirror, lock_fd,
+                                         collect_mirror=False)
+    assert {entry.name for entry in templates.iterdir()} == {
+        "current", head, f".{head}.index", f".{head}.format",
+    }, result
+
+
+def test_rsync_source_abandoned_upload_does_not_block_repo_gc(rsync_source_fixture, monkeypatch):
+    _runner, node, _root, managed, _head = rsync_source_fixture
+    opened = node.call("rsync-open", repo="default")
+    assert ci_node.read_json(Path(opened["directory"]) / "upload-start.json")["repo"] == "default"
+    with ci_node._repo_pool_lock(managed, "default") as (repo, lock_fd):
+        result = ci_node._repo_gc_locked(managed, "default", repo, repo / "mirror.git",
+                                         lock_fd, collect_mirror=False)
+    assert result.get("reason") != "unreadable-or-unknown-lease", result
+    session = ci_node._boot_session_id()
+    upload = Path(opened["directory"])
+    metadata = ci_node.read_json(upload / "upload-start.json")
+    metadata["ticket_boot_session"] = session
+    monkeypatch.setattr(ci_node, "awake_monotonic", lambda: ci_node.UPLOAD_TTL_SECONDS + 1)
+    metadata["ticket_awake_started"] = 0.0
+    ci_node.write_json(upload / "upload-start.json", metadata)
+    assert (None, "upload-expired") in ci_node._gc_uploads(managed, boot_session=session)
+    assert not upload.exists()
+
+
+def test_rsync_source_blocking_start_rejection_releases_without_bundle(rsync_source_fixture, monkeypatch):
+    runner, node, root, managed, sha = rsync_source_fixture
+    runner.config = replace(
+        runner.config, runner=replace(runner.config.runner, command=("run", "{checkout_dir}")),
+    )
+    run = managed / "runs" / ("a" * 32)
+    run.mkdir(parents=True)
+    slot = managed / "repos/default/seats/s-01"
+    lease = {
+        "run_directory": str(run), "lease_id": run.name, "lease_token": "lease-token",
+        "slot": str(slot), "state": "admitted", "owner_identity": "owner",
+        "holder_alive": True, "token_index": 0, "sample": {}, **LEASE_ROUTE,
+    }
+    monkeypatch.setattr(runner, "choose_box", lambda **_:
+                        ci.BoxPlacement("box-a", "measured-node", "192.0.2.10"))
+    monkeypatch.setattr(node, "with_pinned_host", lambda _: node)
+    monkeypatch.setattr(runner, "_watch", lambda *_: ci.ArmOutcome("candidate", "green", 0, None))
+    monkeypatch.setattr(node, "transfer_bundle", lambda *_: str(run / "source.bundle"))
+    monkeypatch.setattr(runner, "_fresh_pinned_node", lambda *_: node)
+    monkeypatch.setattr(ci_node, "pin_managed_root", lambda path: path)
+    monkeypatch.setattr(ci_node, "record", lambda _: dict(lease))
+    monkeypatch.setattr(ci_node, "locked", lambda _: True)
+
+    def reject_take(*_):
+        raise OSError("checkout take failed")
+
+    monkeypatch.setattr(ci_node, "_take_rsync_source", reject_take)
+    real_call = node.call
+    starts = []
+    admission_confirmed = False
+
+    def call(operation, **kwargs):
+        nonlocal admission_confirmed
+        if operation == "enqueue":
+            return dict(lease, state="queued", token_index=None)
+        if operation == "status":
+            assert not (managed / "uploads").exists()
+            admission_confirmed = True
+            return dict(lease)
+        if operation == "rsync-seal":
+            assert admission_confirmed, "rsync sealed before the lease was admitted"
+        if operation == "release":
+            return {}
+        if operation == "start":
+            starts.append(kwargs)
+            if "rsync_source_id" in kwargs:
+                assert (managed / "uploads" / kwargs["rsync_source_id"] / "source.json").is_file()
+                checkout = str(managed / "tmp" / run.name / "source" / "checkout")
+            else:
+                checkout = str(slot)
+                assert kwargs["command"]["env"]["GOALFLIGHT_REMOTE_CI_SOURCE_BUNDLE"]
+            assert kwargs["command"]["cwd"] == checkout
+            assert kwargs["command"]["argv"] == ["run", checkout]
+            return ci_node._dispatch(dict(
+                kwargs, operation="start", managed_root=str(managed), p_cores=1, token_pool_size=1,
+            ))
+        return real_call(operation, **kwargs)
+
+    monkeypatch.setattr(node, "call", call)
+    alias = root.parent / "fallback.bundle"
+    spec = replace(_rsync_arm(root, sha, sha), snapshot_ref="HEAD", bundle_path=alias)
+    outcome = runner.run_arm(spec)
+    assert outcome.status == "setup-failed"
+    assert len(starts) == 1
+    assert outcome.error == "checkout take failed"
+    assert not alias.exists()
+    assert outcome.source_metrics["source_rsync_bytes_sent"] > 0
+    assert list((managed / "uploads").iterdir()) == []
+
+
+@pytest.mark.parametrize("capability", [
+    None, {}, {"rsync_source": True, "commit": None},
+    pytest.param({"rsync_source": True, "commit": "f" * 40}, id="legacy-helper-private-basis"),
+])
+def test_rsync_source_legacy_submit_when_disabled_or_unavailable(
+    rsync_source_fixture, monkeypatch, capability,
+):
+    runner, node, root, managed, sha = rsync_source_fixture
+    config = _config(root.parent)
+    assert config.rsync_source is False
+    runner.config = replace(config, repo="default", admission_mode="box", rsync_source=capability is not None)
+    monkeypatch.setattr(runner, "choose_box", lambda **_:
+                        ci.BoxPlacement("box-a", "measured-node", "192.0.2.10"))
+    monkeypatch.setattr(node, "with_pinned_host", lambda _: node)
+    calls = []
+
+    def call(operation, **options):
+        calls.append(operation)
+        if operation == "rsync-basis":
+            return capability
+        if operation == "bundle-basis":
+            return {"commit": (capability or {}).get("commit")}
+        assert operation == "submit"
+        assert Path(options["candidate_bundle_path"]).is_file()
+        assert "rsync_source_id" not in options
+        return {"run_directory": str(managed / "bundle-run"), "lease_token": "accepted"}
+
+    monkeypatch.setattr(node, "call", call)
+    monkeypatch.setattr(node, "rsync_source", lambda *_a, **_kw: pytest.fail("rsync called"))
+    spool = runner.config.queue_dir / "rsync-test.json"
+    ci._atomic_write_json(spool, {"request_id": spool.stem})
+    arm = replace(_rsync_arm(root, sha, sha), spool_path=spool,
+                  snapshot_ref="HEAD", bundle_path=spool.with_suffix(".bundle"))
+    outcome = runner._run_resident_arm(arm)
+    assert outcome.remote_ticket_accepted is True, outcome.error
+    expected = ["bundle-basis", "submit"]
+    if capability is not None:
+        expected.insert(0, "rsync-basis")
+        assert outcome.source_metrics["source_transport"] == "bundle"
+    else:
+        assert outcome.source_metrics is None
+    assert calls == expected

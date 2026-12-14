@@ -459,11 +459,11 @@ def test_cursor_version_still_required_without_acked() -> None:
 
 STREAM = "engine-fleet-laptop-load"
 FANOUT = (
-    "battery-main",
-    "battery-bugs",
-    "battery-perf",
-    "battery-webui",
-    "battery-webui",
+    "sample-tool-main",
+    "sample-tool-bugs",
+    "sample-tool-perf",
+    "sample-tool-webui",
+    "sample-tool-webui",
 )
 
 
@@ -724,30 +724,30 @@ def test_acked_uses_last_display_and_leaves_later_event_pending(
     _set_state_env(monkeypatch, tmp_path)
     project = _git_project(tmp_path)
     authority = journal.open_or_create_journal(project)
-    lease = _claim(authority, "battery-webui")
+    lease = _claim(authority, "sample-tool-webui")
     messages_dir = Path(os.environ["GOALFLIGHT_MESSAGES_DIR"])
-    _post(project, messages_dir, "battery-webui", "shown A", dispatch_id="events")
+    _post(project, messages_dir, "sample-tool-webui", "shown A", dispatch_id="events")
 
-    rc, relay_stdout, relay_stderr = _relay(project, "battery-webui", "--json")
+    rc, relay_stdout, relay_stderr = _relay(project, "sample-tool-webui", "--json")
     assert rc == 0, relay_stderr or relay_stdout
     assert '"positions": {"events": 1}' in relay_stdout
 
     _post(
         project,
         messages_dir,
-        "battery-webui",
+        "sample-tool-webui",
         "arrived later B",
         dispatch_id="events",
         allow_duplicate=True,
     )
     rc, stdout, stderr = _advance(
-        project, "battery-webui", "--acked", "--json", nonce=lease.nonce
+        project, "sample-tool-webui", "--acked", "--json", nonce=lease.nonce
     )
     assert rc == 0, stderr or stdout
     payload = json.loads(stdout)
     assert payload["acknowledged_events"] == 1
     assert payload["pending_events"] == 1
-    assert _pending(authority, "battery-webui") == [("events", 2)]
+    assert _pending(authority, "sample-tool-webui") == [("events", 2)]
 
 
 def test_acked_without_relay_refuses_without_fresh_peek(
@@ -756,11 +756,11 @@ def test_acked_without_relay_refuses_without_fresh_peek(
     _set_state_env(monkeypatch, tmp_path)
     project = _git_project(tmp_path)
     authority = journal.open_or_create_journal(project)
-    lease = _claim(authority, "battery-webui")
+    lease = _claim(authority, "sample-tool-webui")
     _post(
         project,
         Path(os.environ["GOALFLIGHT_MESSAGES_DIR"]),
-        "battery-webui",
+        "sample-tool-webui",
         "not displayed",
     )
     monkeypatch.setattr(
@@ -769,7 +769,7 @@ def test_acked_without_relay_refuses_without_fresh_peek(
         lambda *args, **kwargs: pytest.fail("--acked must not fresh-peek"),
     )
     rc, _, stderr = _advance(
-        project, "battery-webui", "--acked", "--json", nonce=lease.nonce
+        project, "sample-tool-webui", "--acked", "--json", nonce=lease.nonce
     )
     assert rc != 0
     assert "no relay display recorded" in stderr
@@ -777,7 +777,7 @@ def test_acked_without_relay_refuses_without_fresh_peek(
     assert "advance_command" in stderr
     assert "--stream-snapshot" not in stderr
     assert "--position" not in stderr
-    assert _pending(authority, "battery-webui") == [(STREAM, 1)]
+    assert _pending(authority, "sample-tool-webui") == [(STREAM, 1)]
 
 
 @pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
@@ -793,16 +793,16 @@ def test_relay_output_failure_does_not_save_or_replace_receipt(
     _set_state_env(monkeypatch, tmp_path)
     project = _git_project(tmp_path)
     authority = journal.open_or_create_journal(project)
-    _claim(authority, "battery-webui")
+    _claim(authority, "sample-tool-webui")
     messages_dir = Path(os.environ["GOALFLIGHT_MESSAGES_DIR"])
-    _post(project, messages_dir, "battery-webui", "first", dispatch_id="events")
+    _post(project, messages_dir, "sample-tool-webui", "first", dispatch_id="events")
     if prior_receipt:
-        rc, _, stderr = _relay(project, "battery-webui", "--json")
+        rc, _, stderr = _relay(project, "sample-tool-webui", "--json")
         assert rc == 0, stderr
         _post(
             project,
             messages_dir,
-            "battery-webui",
+            "sample-tool-webui",
             "second",
             dispatch_id="events",
             allow_duplicate=True,
@@ -810,7 +810,7 @@ def test_relay_output_failure_does_not_save_or_replace_receipt(
 
     shown_path = gm._relay_shown_record_path(
         project_root=project,
-        controller_label="battery-webui",
+        controller_label="sample-tool-webui",
         session_id="pytest-session",
     )
     earlier_receipt = shown_path.read_bytes() if prior_receipt else None
@@ -830,7 +830,7 @@ def test_relay_output_failure_does_not_save_or_replace_receipt(
         "--project-root",
         str(project),
         "--controller-label",
-        "battery-webui",
+        "sample-tool-webui",
     ]
     if json_output:
         argv.append("--json")
@@ -850,17 +850,17 @@ def test_relay_snapshot_prepare_refusal_does_not_print_or_save_receipt(
     _set_state_env(monkeypatch, tmp_path)
     project = _git_project(tmp_path)
     authority = journal.open_or_create_journal(project)
-    _claim(authority, "battery-webui")
+    _claim(authority, "sample-tool-webui")
     _post(
         project,
         Path(os.environ["GOALFLIGHT_MESSAGES_DIR"]),
-        "battery-webui",
+        "sample-tool-webui",
         "shown only if snapshot preparation succeeds",
         dispatch_id="events",
     )
     shown_path = gm._relay_shown_record_path(
         project_root=project,
-        controller_label="battery-webui",
+        controller_label="sample-tool-webui",
         session_id="pytest-session",
     )
 
@@ -868,7 +868,7 @@ def test_relay_snapshot_prepare_refusal_does_not_print_or_save_receipt(
         raise PermissionError("read-only state directory")
 
     monkeypatch.setattr(gm, "_prepare_relay_shown_snapshot", refuse_snapshot)
-    rc, stdout, stderr = _relay(project, "battery-webui", "--json")
+    rc, stdout, stderr = _relay(project, "sample-tool-webui", "--json")
 
     assert rc == 2
     assert stdout == ""
@@ -882,11 +882,11 @@ def test_relay_commits_receipt_after_output_flush(
     _set_state_env(monkeypatch, tmp_path)
     project = _git_project(tmp_path)
     authority = journal.open_or_create_journal(project)
-    _claim(authority, "battery-webui")
+    _claim(authority, "sample-tool-webui")
     _post(
         project,
         Path(os.environ["GOALFLIGHT_MESSAGES_DIR"]),
-        "battery-webui",
+        "sample-tool-webui",
         "relay output",
         dispatch_id="events",
     )
@@ -925,7 +925,7 @@ def test_relay_commits_receipt_after_output_flush(
                 "--project-root",
                 str(project),
                 "--controller-label",
-                "battery-webui",
+                "sample-tool-webui",
                 "--json",
             ]
         )
@@ -941,32 +941,32 @@ def test_concurrent_sessions_keep_separate_relay_snapshots(
     _set_state_env(monkeypatch, tmp_path)
     project = _git_project(tmp_path)
     authority = journal.open_or_create_journal(project)
-    lease = _claim(authority, "battery-webui")
+    lease = _claim(authority, "sample-tool-webui")
     messages_dir = Path(os.environ["GOALFLIGHT_MESSAGES_DIR"])
-    _post(project, messages_dir, "battery-webui", "shown by first", dispatch_id="events")
+    _post(project, messages_dir, "sample-tool-webui", "shown by first", dispatch_id="events")
 
     monkeypatch.setenv("GOALFLIGHT_CONTROLLER_SESSION_ID", "session-one")
-    rc, _, stderr = _relay(project, "battery-webui", "--json")
+    rc, _, stderr = _relay(project, "sample-tool-webui", "--json")
     assert rc == 0, stderr
     _post(
         project,
         messages_dir,
-        "battery-webui",
+        "sample-tool-webui",
         "later event",
         dispatch_id="events",
         allow_duplicate=True,
     )
     monkeypatch.setenv("GOALFLIGHT_CONTROLLER_SESSION_ID", "session-two")
-    rc, _, stderr = _relay(project, "battery-webui", "--json")
+    rc, _, stderr = _relay(project, "sample-tool-webui", "--json")
     assert rc == 0, stderr
 
     monkeypatch.setenv("GOALFLIGHT_CONTROLLER_SESSION_ID", "session-one")
     rc, stdout, stderr = _advance(
-        project, "battery-webui", "--acked", "--json", nonce=lease.nonce
+        project, "sample-tool-webui", "--acked", "--json", nonce=lease.nonce
     )
     assert rc == 0, stderr or stdout
     assert json.loads(stdout)["acknowledged_events"] == 1
-    assert _pending(authority, "battery-webui") == [("events", 2)]
+    assert _pending(authority, "sample-tool-webui") == [("events", 2)]
 
 
 def test_idless_callers_cannot_use_each_others_relay_display(
@@ -976,31 +976,31 @@ def test_idless_callers_cannot_use_each_others_relay_display(
     monkeypatch.delenv("GOALFLIGHT_CONTROLLER_SESSION_ID")
     project = _git_project(tmp_path)
     authority = journal.open_or_create_journal(project)
-    lease = _claim(authority, "battery-webui")
+    lease = _claim(authority, "sample-tool-webui")
     messages_dir = Path(os.environ["GOALFLIGHT_MESSAGES_DIR"])
-    _post(project, messages_dir, "battery-webui", "first caller saw A", dispatch_id="events")
-    rc, _, stderr = _relay(project, "battery-webui", "--json")
+    _post(project, messages_dir, "sample-tool-webui", "first caller saw A", dispatch_id="events")
+    rc, _, stderr = _relay(project, "sample-tool-webui", "--json")
     assert rc == 0, stderr
     _post(
         project,
         messages_dir,
-        "battery-webui",
+        "sample-tool-webui",
         "B arrived",
         dispatch_id="events",
         allow_duplicate=True,
     )
-    rc, _, stderr = _relay(project, "battery-webui", "--json")
+    rc, _, stderr = _relay(project, "sample-tool-webui", "--json")
     assert rc == 0, stderr
 
     rc, _, stderr = _advance(
-        project, "battery-webui", "--acked", "--json", nonce=lease.nonce
+        project, "sample-tool-webui", "--acked", "--json", nonce=lease.nonce
     )
     assert rc != 0
     assert "GOALFLIGHT_CONTROLLER_SESSION_ID" in stderr
     assert "relay" in stderr and "--new" in stderr and "--json" in stderr
     assert "advance_command" in stderr
     assert "--stream-snapshot" not in stderr and "--position" not in stderr
-    assert _pending(authority, "battery-webui") == [("events", 1), ("events", 2)]
+    assert _pending(authority, "sample-tool-webui") == [("events", 1), ("events", 2)]
 
 
 def test_relay_snapshot_replaces_session_record_and_drops_old_lease(
@@ -1009,42 +1009,42 @@ def test_relay_snapshot_replaces_session_record_and_drops_old_lease(
     _set_state_env(monkeypatch, tmp_path)
     project = _git_project(tmp_path)
     authority = journal.open_or_create_journal(project)
-    first = _claim(authority, "battery-webui")
+    first = _claim(authority, "sample-tool-webui")
     _post(
         project,
         Path(os.environ["GOALFLIGHT_MESSAGES_DIR"]),
-        "battery-webui",
+        "sample-tool-webui",
         "mail",
     )
     shown_dir = Path(os.environ["GOALFLIGHT_STATE_DIR"]) / "relay-shown"
     shown_dir.mkdir(parents=True, exist_ok=True)
     legacy_identity = json.dumps(
-        [str(project.resolve()), "battery-webui", first.nonce, "pytest-session"],
+        [str(project.resolve()), "sample-tool-webui", first.nonce, "pytest-session"],
         separators=(",", ":"),
     )
     legacy_path = shown_dir / (
         hashlib.sha256(legacy_identity.encode("utf-8")).hexdigest() + ".json"
     )
     legacy_path.write_text(json.dumps({
-        "controller_label": "battery-webui",
+        "controller_label": "sample-tool-webui",
         "lease_nonce": first.nonce,
         "session_id": "pytest-session",
     }))
-    rc, _, stderr = _relay(project, "battery-webui", "--json")
+    rc, _, stderr = _relay(project, "sample-tool-webui", "--json")
     assert rc == 0, stderr
-    rc, _, stderr = _relay(project, "battery-webui", "--json")
+    rc, _, stderr = _relay(project, "sample-tool-webui", "--json")
     assert rc == 0, stderr
     assert len(list(shown_dir.glob("*.json"))) == 1
 
     successor = authority.claim_or_renew_lease(
-        "battery-webui",
-        principal={"principal_id": "battery-webui-successor"},
+        "sample-tool-webui",
+        principal={"principal_id": "sample-tool-webui-successor"},
         takeover=True,
     )
     assert successor.committed and successor.value is not None
     assert successor.value.nonce != first.nonce
     monkeypatch.setenv("GOALFLIGHT_CONTROLLER_SESSION_ID", "next-session")
-    rc, _, stderr = _relay(project, "battery-webui", "--json")
+    rc, _, stderr = _relay(project, "sample-tool-webui", "--json")
     assert rc == 0, stderr
     records = list(shown_dir.glob("*.json"))
     assert len(records) == 1
@@ -1096,22 +1096,22 @@ def test_acked_advances_past_duplicate_envelopes_to_one_addressee(
     monkeypatch.setattr(gm, "_ACKED_PEEK_LIMIT", 1)
     project = _git_project(tmp_path)
     authority = journal.open_or_create_journal(project)
-    lease = _claim(authority, "battery-webui")
+    lease = _claim(authority, "sample-tool-webui")
     messages_dir = Path(os.environ["GOALFLIGHT_MESSAGES_DIR"])
-    first = _post(project, messages_dir, "battery-webui", "one message")
+    first = _post(project, messages_dir, "sample-tool-webui", "one message")
     second = _post(
         project,
         messages_dir,
-        "battery-webui",
+        "sample-tool-webui",
         "one message",
         allow_duplicate=True,
     )
     assert first["envelope"]["seq"] == 1
     assert second["envelope"]["seq"] == 2
-    assert _pending(authority, "battery-webui") == [(STREAM, 1), (STREAM, 2)]
-    _advance_acked(project, "battery-webui", lease.nonce)
-    assert _pending(authority, "battery-webui") == []
-    cursor = authority.cursor_status("battery-webui")
+    assert _pending(authority, "sample-tool-webui") == [(STREAM, 1), (STREAM, 2)]
+    _advance_acked(project, "sample-tool-webui", lease.nonce)
+    assert _pending(authority, "sample-tool-webui") == []
+    cursor = authority.cursor_status("sample-tool-webui")
     assert cursor is not None
     assert cursor["positions"] == {STREAM: 2}
 
@@ -1122,29 +1122,29 @@ def test_acked_does_not_skip_unshown_mail_on_another_stream(
     _set_state_env(monkeypatch, tmp_path)
     project = _git_project(tmp_path)
     authority = journal.open_or_create_journal(project)
-    lease = _claim(authority, "battery-webui")
+    lease = _claim(authority, "sample-tool-webui")
     messages_dir = Path(os.environ["GOALFLIGHT_MESSAGES_DIR"])
-    _post(project, messages_dir, "battery-webui", "shown", dispatch_id="aaa-shown")
+    _post(project, messages_dir, "sample-tool-webui", "shown", dispatch_id="aaa-shown")
     _post(
         project,
         messages_dir,
-        "battery-webui",
+        "sample-tool-webui",
         "never shown",
         dispatch_id="zzz-unshown",
     )
     # A filtered diagnostic relay does not create an acknowledgeable snapshot.
     rc, _, _ = _relay(
-        project, "battery-webui", "--since", "2026-01-01T00:00:00Z"
+        project, "sample-tool-webui", "--since", "2026-01-01T00:00:00Z"
     )
     assert rc == 0
     rc, _, stderr = _advance(
-        project, "battery-webui", "--acked", "--json", nonce=lease.nonce
+        project, "sample-tool-webui", "--acked", "--json", nonce=lease.nonce
     )
     assert rc != 0
     assert "no relay display recorded" in stderr
     assert "advance_command" in stderr
     assert "--stream-snapshot" not in stderr and "--position" not in stderr
-    assert _pending(authority, "battery-webui") == [("aaa-shown", 1), ("zzz-unshown", 1)]
+    assert _pending(authority, "sample-tool-webui") == [("aaa-shown", 1), ("zzz-unshown", 1)]
 
 
 def test_acked_single_envelope_still_drains(
@@ -1203,10 +1203,10 @@ def test_identical_addressee_payload_is_still_delivered(
     _set_state_env(monkeypatch, tmp_path)
     project = _git_project(tmp_path)
     authority = journal.open_or_create_journal(project)
-    _claim(authority, "battery-webui")
+    _claim(authority, "sample-tool-webui")
     messages_dir = Path(os.environ["GOALFLIGHT_MESSAGES_DIR"])
-    first = _post(project, messages_dir, "battery-webui", "one message")
-    second = _post(project, messages_dir, "battery-webui", "one message")
+    first = _post(project, messages_dir, "sample-tool-webui", "one message")
+    second = _post(project, messages_dir, "sample-tool-webui", "one message")
     assert first["recorded"] is True
     assert second["recorded"] is True, "a legitimate repeat must not be suppressed"
     assert second["envelope"]["seq"] != first["envelope"]["seq"]
@@ -1217,15 +1217,15 @@ def test_relay_summary_only_since_is_headline_and_count_without_bodies(
 ) -> None:
     env = _set_state_env(monkeypatch, tmp_path)
     project = _git_project(tmp_path)
-    monkeypatch.setenv("GOALFLIGHT_CONTROLLER_LABEL", "battery-webui")
+    monkeypatch.setenv("GOALFLIGHT_CONTROLLER_LABEL", "sample-tool-webui")
     monkeypatch.setattr(gm, "_current_project_root", lambda: project)
     authority = journal.open_or_create_journal(project)
-    _claim(authority, "battery-webui")
+    _claim(authority, "sample-tool-webui")
     messages_dir = Path(env["GOALFLIGHT_MESSAGES_DIR"])
     _post(
         project,
         messages_dir,
-        "battery-webui",
+        "sample-tool-webui",
         "old body that must not print",
         dispatch_id="old-stream",
         event_ts="2026-01-01T00:00:00+00:00",
@@ -1233,7 +1233,7 @@ def test_relay_summary_only_since_is_headline_and_count_without_bodies(
     _post(
         project,
         messages_dir,
-        "battery-webui",
+        "sample-tool-webui",
         "new headline",
         dispatch_id="new-stream",
         event_ts="2026-08-01T00:00:00+00:00",
@@ -1270,10 +1270,10 @@ def test_same_addressed_payload_requires_matching_label_and_body() -> None:
             },
         }
 
-    incoming = addressed("battery-webui")
+    incoming = addressed("sample-tool-webui")
     assert gm._same_addressed_payload(incoming, incoming)
-    assert not gm._same_addressed_payload(addressed("battery-main"), incoming)
-    different_text = addressed("battery-webui")
+    assert not gm._same_addressed_payload(addressed("sample-tool-main"), incoming)
+    different_text = addressed("sample-tool-webui")
     different_text["payload"] = {"text": "other"}
     assert not gm._same_addressed_payload(different_text, incoming)
 
@@ -1285,20 +1285,20 @@ def test_acked_advances_with_label_only(
     _set_state_env(monkeypatch, tmp_path)
     project = _git_project(tmp_path)
     authority = journal.open_or_create_journal(project)
-    lease = _claim(authority, "battery-webui")
+    lease = _claim(authority, "sample-tool-webui")
     assert os.environ["GOALFLIGHT_CONTROLLER_SESSION_ID"] != lease.nonce
     messages_dir = Path(os.environ["GOALFLIGHT_MESSAGES_DIR"])
-    _post(project, messages_dir, "battery-webui", "label-only mail")
+    _post(project, messages_dir, "sample-tool-webui", "label-only mail")
     assert os.environ.get("GOALFLIGHT_CONTROLLER_LEASE_NONCE") in (None, "")
-    rc_relay, relay_stdout, relay_stderr = _relay(project, "battery-webui")
+    rc_relay, relay_stdout, relay_stderr = _relay(project, "sample-tool-webui")
     assert rc_relay == 0, relay_stderr or relay_stdout
     rc, stdout, stderr = _advance(
-        project, "battery-webui", "--acked", "--json"
+        project, "sample-tool-webui", "--acked", "--json"
     )
     assert rc == 0, stderr or stdout
     assert "--lease-nonce" not in (stderr + stdout)
-    assert _pending(authority, "battery-webui") == []
-    cursor = authority.cursor_status("battery-webui")
+    assert _pending(authority, "sample-tool-webui") == []
+    cursor = authority.cursor_status("sample-tool-webui")
     assert cursor is not None
     assert cursor["positions"] == {STREAM: 1}
 
@@ -1310,26 +1310,26 @@ def test_explicit_nonce_still_pins_the_live_generation(
     _set_state_env(monkeypatch, tmp_path)
     project = _git_project(tmp_path)
     authority = journal.open_or_create_journal(project)
-    lease = _claim(authority, "battery-webui")
+    lease = _claim(authority, "sample-tool-webui")
     messages_dir = Path(os.environ["GOALFLIGHT_MESSAGES_DIR"])
-    _post(project, messages_dir, "battery-webui", "pinned generation")
+    _post(project, messages_dir, "sample-tool-webui", "pinned generation")
     rc_wrong, _, err_wrong = _advance(
         project,
-        "battery-webui",
+        "sample-tool-webui",
         "--acked",
         "--json",
         nonce="not-the-active-nonce",
     )
     assert rc_wrong != 0
     assert "no longer active" in err_wrong or "lease generation changed" in err_wrong
-    assert _pending(authority, "battery-webui") == [(STREAM, 1)]
-    rc_relay, relay_stdout, relay_stderr = _relay(project, "battery-webui")
+    assert _pending(authority, "sample-tool-webui") == [(STREAM, 1)]
+    rc_relay, relay_stdout, relay_stderr = _relay(project, "sample-tool-webui")
     assert rc_relay == 0, relay_stderr or relay_stdout
     rc, stdout, stderr = _advance(
-        project, "battery-webui", "--acked", "--json", nonce=lease.nonce
+        project, "sample-tool-webui", "--acked", "--json", nonce=lease.nonce
     )
     assert rc == 0, stderr or stdout
-    assert _pending(authority, "battery-webui") == []
+    assert _pending(authority, "sample-tool-webui") == []
 
 
 def test_stale_generation_nonce_is_rejected(
@@ -1339,30 +1339,30 @@ def test_stale_generation_nonce_is_rejected(
     _set_state_env(monkeypatch, tmp_path)
     project = _git_project(tmp_path)
     authority = journal.open_or_create_journal(project)
-    first = _claim(authority, "battery-webui")
+    first = _claim(authority, "sample-tool-webui")
     messages_dir = Path(os.environ["GOALFLIGHT_MESSAGES_DIR"])
-    _post(project, messages_dir, "battery-webui", "survives stale child")
+    _post(project, messages_dir, "sample-tool-webui", "survives stale child")
     successor = authority.claim_or_renew_lease(
-        "battery-webui",
-        principal={"principal_id": "battery-webui-successor"},
+        "sample-tool-webui",
+        principal={"principal_id": "sample-tool-webui-successor"},
         takeover=True,
     )
     assert successor.committed and successor.value is not None
     assert successor.value.generation == first.generation + 1
     assert successor.value.nonce != first.nonce
     rc_acked, _, err_acked = _advance(
-        project, "battery-webui", "--acked", "--json", nonce=first.nonce
+        project, "sample-tool-webui", "--acked", "--json", nonce=first.nonce
     )
     assert rc_acked != 0
     assert "no longer active" in err_acked or "lease generation changed" in err_acked
-    peek = authority.cursor_peek("battery-webui", nonce=successor.value.nonce)
+    peek = authority.cursor_peek("sample-tool-webui", nonce=successor.value.nonce)
     assert peek.items
     stream = str(peek.items[0]["stream_id"])
     seq = int(peek.items[0]["stream_seq"])
     token = peek.stream_snapshots[stream]
     rc_write, _, err_write = _advance(
         project,
-        "battery-webui",
+        "sample-tool-webui",
         "--cursor-version",
         str(peek.cursor_version),
         "--stream-snapshot",
@@ -1373,14 +1373,14 @@ def test_stale_generation_nonce_is_rejected(
     )
     assert rc_write != 0
     assert "lease generation changed" in err_write
-    assert _pending(authority, "battery-webui") == [(STREAM, 1)]
-    rc_relay, relay_stdout, relay_stderr = _relay(project, "battery-webui")
+    assert _pending(authority, "sample-tool-webui") == [(STREAM, 1)]
+    rc_relay, relay_stdout, relay_stderr = _relay(project, "sample-tool-webui")
     assert rc_relay == 0, relay_stderr or relay_stdout
     rc_live, stdout_live, err_live = _advance(
-        project, "battery-webui", "--acked", "--json"
+        project, "sample-tool-webui", "--acked", "--json"
     )
     assert rc_live == 0, err_live or stdout_live
-    assert _pending(authority, "battery-webui") == []
+    assert _pending(authority, "sample-tool-webui") == []
 
 
 def test_no_active_lease_reconnects_by_slug(

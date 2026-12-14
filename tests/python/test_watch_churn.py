@@ -189,7 +189,7 @@ def test_native_descendant_sample_does_not_spawn_ps(monkeypatch: pytest.MonkeyPa
     )
     rows = watch._native_process_rows()
     assert rows is not None
-    assert os.getpid() in {pid for pid, _ppid, _state in rows}
+    assert os.getpid() in {pid for pid, _ppid, _state, _pgid in rows}
 
 
 def test_production_trace_resolution_has_no_quiet_subprocess_spawns(

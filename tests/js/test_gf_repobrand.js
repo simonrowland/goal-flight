@@ -86,8 +86,8 @@ assert("idempotent: title prepended once",
   r.doc.title === "sample-tool-v2 · goal-flight · board");
 
 // --- legacy docs-private path still yields the repo root ---
-const r2 = brand("/srv/sample-repo/docs-private/index.html", "goal-flight");
-assert("docs-private path -> repo name", r2.doc.title === "sample-repo · goal-flight");
+const r2 = brand("/srv/sample-loop/docs-private/index.html", "goal-flight");
+assert("docs-private path -> repo name", r2.doc.title === "sample-loop · goal-flight");
 
 // --- unrecognizable path -> no-op (title unchanged, no banner) ---
 const r3 = brand("/somewhere/else/page.html", "goal-flight");

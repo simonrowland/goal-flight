@@ -389,7 +389,7 @@ def test_machine_id_is_informational_but_worker_liveness_still_gates_reclaim(
         for (lease_id, machine_id), pid in zip(machine_ids.items(), liveness)
     }
     state = {
-        "machine_id": "sample-workstation.local:arm64",
+        "machine_id": "example-host.local:arm64",
         "leases": leases,
         "cooldowns": {},
     }

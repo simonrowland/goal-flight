@@ -2,7 +2,7 @@
 """Manual ACP prompt matrix — short/long/sentinel across workers and fleet.
 
 Not part of ./tests/run.sh. Set GOALFLIGHT_LIVE_ACP=1 for live worker runs.
-Set GOALFLIGHT_LIVE_FLEET=1 for mac-studio fleet dispatch (also needs GOALFLIGHT_LIVE_SSH=1).
+Set GOALFLIGHT_LIVE_FLEET=1 for studio-1 fleet dispatch (also needs GOALFLIGHT_LIVE_SSH=1).
 """
 
 from __future__ import annotations
@@ -279,8 +279,8 @@ def main() -> int:
         print("SKIP live ACP (GOALFLIGHT_LIVE_ACP!=1)")
 
     if live_fleet and os.environ.get("GOALFLIGHT_LIVE_SSH") == "1":
-        print("== fleet live (mac-studio) ==")
-        node = os.environ.get("GOALFLIGHT_FLEET_NODE", "studio-1.example")
+        print("== fleet live (studio-1) ==")
+        node = os.environ.get("GOALFLIGHT_FLEET_NODE", "studio-1")
         run_fleet_exec(node, SHORT_PROMPT, label=f"fleet/{node}/short", results=results)
         run_fleet_exec(node, LONG_PROMPT[:1500], label=f"fleet/{node}/long", results=results)
         run_fleet_exec(node, SENTINEL_PROMPT, label=f"fleet/{node}/sentinel", results=results)

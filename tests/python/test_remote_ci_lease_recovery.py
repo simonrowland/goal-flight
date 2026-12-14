@@ -73,7 +73,7 @@ def _census(monkeypatch, tmp_path: Path, managed: Path, run: Path, *,
     runs = runs or [run]
 
     class RemoteNode:
-        box = SimpleNamespace(expected_hostname="studio-3.example")
+        box = SimpleNamespace(expected_hostname="studio-3")
         calls: list[str] = []
 
         def with_pinned_host(self, address):
@@ -84,7 +84,7 @@ def _census(monkeypatch, tmp_path: Path, managed: Path, run: Path, *,
             self.calls.append(operation)
             if operation == "health":
                 return {
-                    "load": {"hostname": "studio-3.example"},
+                    "load": {"hostname": "studio-3"},
                     "peer_address": "192.0.2.44",
                 }
             if operation == "list":

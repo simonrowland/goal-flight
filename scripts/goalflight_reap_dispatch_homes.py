@@ -35,6 +35,7 @@ try:
 except ImportError:  # pragma: no cover - Windows cannot run the scheduled sweep
     fcntl = None
 import goalflight_compat
+import goalflight_cleanup_progress as cleanup_progress
 import goalflight_dispatch_states
 import goalflight_dispatch_paths
 import goalflight_ledger
@@ -52,14 +53,16 @@ _RETENTION_CANDIDATE_BUDGET_FRACTION = 0.10
 _RETENTION_ARTIFACT_DELETE_BUDGET_FRACTION = 0.15
 _RETENTION_HOME_INVENTORY_BUDGET_FRACTION = 0.05
 _RETENTION_GROK_ARCHIVE_BUDGET_FRACTION = 0.05
-# Fixed scheduled-sweep slices total 885 s, leaving 15 s under the 900 s cap.
+# Fixed scheduled-sweep reservations total 885 s, leaving a nominal 15 s under
+# the 900 s sweep budget. The homes pass may run past its reservation.
 # The manual dedupe pass measured 77 s wall; a 13 s (17%) margin gives it 90 s.
 # Of the last 50 sweeps, 10 had positive GC timings from 113.2 to 286.0 s;
 # 0.0 s means no GC work that sweep, not zero demand. The 120 s GC/remint
 # slice gives 6.8 s beyond the shortest positive run while keeping GC bounded.
-# Codex homes get 300 s first:
-# they hold the measured 17.2 GiB reclaim. Scratch census gets 15 s. A complete
-# artifact scan of the real roots (including the 74k-entry dispatch directory)
+# Codex homes reserve 300 s first and continue past that reservation until the
+# pass completes; they hold the measured 17.2 GiB reclaim. Scratch census gets
+# 15 s. A complete artifact scan of the real roots (including the 74k-entry
+# dispatch directory)
 # measured 34.3 s wall / 15.8 s CPU; 50 s leaves 15.7 s above that run. The
 # earlier loaded scan measured 35.8 s, leaving 14.2 s at the same slice.
 # Scratch eligibility gets 70 s (measured pass: 61.6 s); candidate selection
@@ -89,9 +92,10 @@ _SWEEP_GC_REMINT_SLICE_SECONDS = 120.0
 DISPATCH_ARTIFACT_MINIMUM_AGE = dt.timedelta(hours=24)
 # Scratch is temp output; a resume after 6 h keeps its session but must recreate any scratch clone.
 DISPATCH_SCRATCH_MINIMUM_AGE = dt.timedelta(hours=6)
-# Idle scratch older than one day is reclaimed: a resume within the day keeps it, a later one recreates it.
-DISPATCH_GC_SCRATCH_DAYS = 1
-DISPATCH_GC_TAIL_DAYS = 7
+# The default scratch age is governed by the idle floor below; low-space cleanup
+# keeps its existing shorter floor.
+DISPATCH_GC_SCRATCH_DAYS = 0
+DISPATCH_GC_TAIL_DAYS = 1
 DISPATCH_GC_PIN_FILE = ".dispatch-gc-pins"
 DISPATCH_SCRATCH_LOW_SPACE_MINIMUM_AGE = dt.timedelta(hours=1)
 # Owner decision (2026-11-14): retention starts reclaiming below 50 GB; the
@@ -114,6 +118,8 @@ _LSOF_NON_FILE_TYPES = {
 _DISPATCH_SCRATCH_DELETE_BATCH_SIZE = 32
 _CODEX_HOME_CENSUS_BATCH_SIZE = 8
 _CODEX_HOME_CHECK_TIMEOUT_SECONDS = 30.0
+_HOME_RETENTION_SLOW_SECONDS = 60.0
+_HOME_RETENTION_STALL_SECONDS = 120.0
 _CODEX_HOME_EPERM_REPROBE_ATTEMPTS = 3
 _CODEX_HOME_EPERM_REPROBE_DELAY_SECONDS = 0.25
 _DISPATCH_SCRATCH_LSOF_MAX_AGE_SECONDS = 20.0
@@ -121,8 +127,8 @@ TRACE_RETENTION_DAYS = 30
 SWEEP_INTERVAL_S = 60 * 60
 _SWEEP_TIMEOUT_SECONDS = 15 * 60
 _SWEEP_CWD_SNAPSHOT_MAX_AGE_SECONDS = 30.0
-# Owner 2026-12-02: one awake day (was 48 h). Ages are awake time (goalflight_awake), so sleep does not count.
-CODEX_HOME_RETENTION_WINDOW = dt.timedelta(hours=24)
+# Owner 2026-12-11: six awake hours. Ages are awake time (goalflight_awake), so sleep does not count.
+CODEX_HOME_RETENTION_WINDOW = dt.timedelta(hours=6)
 # Premise: a forward wall-clock step after boot moves the reported boot epoch
 # later; the margin (seconds) must exceed a plausible step's size. Choose 3600
 # seconds, keeping near-boot activity while Dec 1 orphans many hours older pass.
@@ -134,9 +140,6 @@ _SCRATCH_FINISHED_STATES = frozenset({
     "prelaunch_failed", "error", "withdrawn", "inconclusive_no_final",
 })
 GROK_SESSION_MINIMUM_IDLE = dt.timedelta(days=7)
-_GROK_ARCHIVE_TIMEOUT_FLOOR_SECONDS = 30.0
-_GROK_ARCHIVE_TIMEOUT_CAP_SECONDS = 300.0
-_GROK_ARCHIVE_BYTES_PER_SECOND = 8 * 1024 * 1024
 IdentityProbe = Callable[[dict[str, Any]], tuple[bool, str]]
 _DEAD_REASONS = {"dead", "pid_reused", "pid_reused_start_token"}
 _KNOWN_NONTERMINAL_STATES = (
@@ -312,6 +315,7 @@ def _records_from_directory(
                 names.update(f"{goalflight_compat.safe_dispatch_filename(item)}.json" for item in dispatch_ids)
             paths = (ledger_dir / name for name in names)
         for path in paths:
+            cleanup_progress.advance()
             if deadline is not None and time.monotonic() >= deadline:
                 break
             try:
@@ -1868,6 +1872,7 @@ def _scratch_gc_age_ready(
     ids: set[str], by_id: dict[str, dict[str, Any]], *,
     now: dt.datetime, minimum_age: dt.timedelta,
     fallback_mtime: float | None = None,
+    strictly_older_than: bool = False,
 ) -> bool:
     if fallback_mtime is None:
         return False
@@ -1883,7 +1888,8 @@ def _scratch_gc_age_ready(
             ended_at = _parse_ended_at(record)
             if ended_at is None:
                 return False
-        if now - ended_at < minimum_age:
+        age = now - ended_at
+        if age < minimum_age or (strictly_older_than and age == minimum_age):
             return False
     return True
 
@@ -1892,6 +1898,7 @@ def _cheap_scratch_candidate(
     nonterminal_refs: set[str],
     now: dt.datetime, scratch_days: int,
     children: dict[str, set[str]] | None = None,
+    strictly_older_than: bool = False,
 ) -> tuple[set[str] | None, dt.datetime | None, str | None]:
     """Reject scratch using ledger metadata and root stat only."""
     path = item["path"]
@@ -1932,6 +1939,7 @@ def _cheap_scratch_candidate(
     if not _scratch_gc_age_ready(
         lineage, by_id, now=now,
         minimum_age=dt.timedelta(days=scratch_days), fallback_mtime=root_mtime,
+        strictly_older_than=strictly_older_than,
     ):
         return None, None, "inside_minimum_age"
     ended_at = max(
@@ -2052,13 +2060,65 @@ def _add_artifact(
         item = artifacts[key] = {
             "path": path, "kind": kind, "refs": set(), "bytes": size,
             "deletable": deletable,
-            "budgeted": kind not in {"legacy_scratch", "scratch"},
+            "budgeted": kind not in {"legacy_scratch", "scratch", "record_scratch"},
         }
         if newest_mtime is not None and newest_mtime[0] != float("-inf"):
             item["newest_mtime"] = newest_mtime[0]
         if walk_error is not None:
             item["walk_error"] = walk_error
     item["refs"].update(refs)
+
+def _known_dispatch_names(
+    ledger_dir: Path, ledger_snapshot_names: set[str] | None,
+) -> set[str]:
+    names = {
+        goalflight_compat.safe_dispatch_filename(name[:-5])
+        for name in ledger_snapshot_names or ()
+        if name.endswith(".json")
+    }
+    archive_dir = ledger_dir.parent / "runs.d.archive"
+    try:
+        months = list(archive_dir.iterdir())
+    except FileNotFoundError:
+        months = []
+    for month in months:
+        if month.is_symlink() or not month.is_dir():
+            continue
+        for path in month.iterdir():
+            if path.name.endswith(".json"):
+                names.add(path.name[:-5])
+
+    import goalflight_journal
+
+    for journal_path in goalflight_journal.iter_journal_files():
+        connection = goalflight_journal._open_readonly_connection(journal_path)
+        try:
+            rows = connection.execute(
+                "SELECT dispatch_id FROM dispatch_attempts"
+            ).fetchall()
+        finally:
+            connection.close()
+        names.update(
+            goalflight_compat.safe_dispatch_filename(str(row[0]))
+            for row in rows
+            if row[0]
+        )
+    return names
+
+def _is_real_dispatch_scratch(path: Path, dispatch_dir: Path) -> bool:
+    if path.parent != dispatch_dir:
+        return False
+    try:
+        root_info = dispatch_dir.lstat()
+        info = path.lstat()
+    except OSError:
+        return False
+    return (
+        stat_module.S_ISDIR(root_info.st_mode)
+        and not stat_module.S_ISLNK(root_info.st_mode)
+        and stat_module.S_ISDIR(info.st_mode)
+        and not stat_module.S_ISLNK(info.st_mode)
+    )
 
 def _dispatch_path(raw: object, dispatch_dir: Path) -> Path | None:
     if not isinstance(raw, str) or not raw:
@@ -2354,6 +2414,7 @@ _PROCESS_SNAPSHOT_UNSET = object()
 def _scratch_process_group_probe(
     record: dict[str, Any], *, identity_probe: IdentityProbe | None = None,
     process_snapshot: list[dict[str, Any]] | None | object = _PROCESS_SNAPSHOT_UNSET,
+    require_producer_tokens: bool = False,
 ) -> tuple[bool | None, bool]:
     """Return group liveness and whether every recorded producer identity is dead.
 
@@ -2410,6 +2471,10 @@ def _scratch_process_group_probe(
 
     for pid, identity in probes:
         if pid in (None, ""):
+            return None, False
+        if require_producer_tokens and (
+            not isinstance(identity, dict) or not identity.get("start_token")
+        ):
             return None, False
         if identity_probe is goalflight_ledger.identity_matches:
             status, _reason = goalflight_dispatch._queue_claim_identity_status(
@@ -2817,6 +2882,7 @@ def _dispatch_gc_pins(
             not isinstance(raw_root, str) or not raw_root.strip()
         ):
             unknown_dispatch_ids.add(dispatch_id)
+            errors.append(f"{dispatch_id}: project root is missing from record")
     refs_by_root: dict[Path, dict[str, set[str]]] = {}
     pinned_heads_by_root: dict[Path, set[str]] = {}
     git_env = os.environ.copy()
@@ -2824,6 +2890,7 @@ def _dispatch_gc_pins(
     roots_sorted = sorted(roots, key=os.fspath)
     for root_index, root in enumerate(roots_sorted):
         if deadline is not None and time.monotonic() >= deadline:
+            errors.append("keep refs unreadable: snapshot deadline reached")
             for remaining_root in roots_sorted[root_index:]:
                 unknown_dispatch_ids.update(records_by_root.get(remaining_root, set()))
             break
@@ -3460,6 +3527,7 @@ def _remove_dispatch_scratch(
     already_tombstoned: bool = False, deadline: float | None = None,
     tombstone_for: Path | None = None,
     on_identity_verified: Callable[[Path], None] | None = None,
+    on_remove_error: Callable[[OSError], None] | None = None,
     before_tombstone: Callable[[], bool] | None = None,
     before_delete: Callable[[], bool] | None = None,
     on_restore_failed: Callable[[Path, Path], None] | None = None,
@@ -3557,7 +3625,9 @@ def _remove_dispatch_scratch(
         identity_verified = True
         if on_identity_verified is not None:
             on_identity_verified(dispatch_dir / tombstone)
-        if not _remove_directory_contents(child_fd, deadline=deadline):
+        if not _remove_directory_contents(
+            child_fd, deadline=deadline, on_remove_error=on_remove_error,
+        ):
             return False
         current = os.stat(tombstone, dir_fd=parent_fd, follow_symlinks=False)
         if stat_module.S_ISLNK(current.st_mode) or (current.st_dev, current.st_ino) != (
@@ -3567,7 +3637,9 @@ def _remove_dispatch_scratch(
         os.rmdir(tombstone, dir_fd=parent_fd)
         os.fsync(parent_fd)
         return True
-    except OSError:
+    except OSError as exc:
+        if on_remove_error is not None:
+            on_remove_error(exc)
         restore_unverified_tombstone()
         return False
     finally:
@@ -3579,12 +3651,15 @@ def _remove_dispatch_scratch(
 
 def _remove_directory_contents(
     directory_fd: int, *, deadline: float | None = None,
+    on_remove_error: Callable[[OSError], None] | None = None,
 ) -> bool:
     if _deadline_reached(deadline):
         return False
     try:
         names = os.listdir(directory_fd)
-    except OSError:
+    except OSError as exc:
+        if on_remove_error is not None:
+            on_remove_error(exc)
         return False
     for name in names:
         if _deadline_reached(deadline):
@@ -3597,7 +3672,10 @@ def _remove_directory_contents(
                     opened = os.fstat(child_fd)
                     if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
                         return False
-                    if not _remove_directory_contents(child_fd, deadline=deadline):
+                    if not _remove_directory_contents(
+                        child_fd, deadline=deadline,
+                        on_remove_error=on_remove_error,
+                    ):
                         return False
                     current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                     if stat_module.S_ISLNK(current.st_mode) or (current.st_dev, current.st_ino) != (
@@ -3609,7 +3687,9 @@ def _remove_directory_contents(
                     os.close(child_fd)
             else:
                 os.unlink(name, dir_fd=directory_fd)
-        except OSError:
+        except OSError as exc:
+            if on_remove_error is not None:
+                on_remove_error(exc)
             return False
     return True
 
@@ -3881,6 +3961,7 @@ def _native_open_file_snapshot(
     previously_unidentified_pids: set[int] | None = None,
     dispatch_workers: dict[int, list[dict[str, str]]] | None = None,
     candidate_home_ids: dict[str, str] | None = None,
+    foreign_uid_paths_must_be_checked: bool = False,
     process_pids: set[int] | None = None,
     process_exemption_cache: dict[tuple[int, int, int, str, int, int], str] | None = None,
     allow_eperm_reprobe: bool = True,
@@ -4175,6 +4256,16 @@ def _native_open_file_snapshot(
             executable_path = process_executable_path(pid)
             return cwd_keys | (matched_keys(executable_path) if executable_path else set()), True, executable_path
 
+        def foreign_path_status(
+            pid: int,
+        ) -> tuple[set[str], bool, str | None, bool]:
+            path_keys, paths_readable, executable_path = process_paths(pid)
+            open_keys.update(path_keys)
+            paths_ruled_out = (
+                paths_readable and bool(executable_path) and not path_keys
+            )
+            return path_keys, paths_readable, executable_path, paths_ruled_out
+
         def process_bsd_info(pid: int) -> ProcBsdInfo | None:
             nonlocal process_identity_read_count
             process_identity_read_count += 1
@@ -4399,6 +4490,35 @@ def _native_open_file_snapshot(
             nonlocal apple_platform_exemption_count
             metadata = process_owner_and_name(pid, bsd_info)
             uid = metadata.get("uid")
+            if label == "short_read":
+                process_parent_pid = (
+                    parent_pid if parent_pid is not None else metadata.get("ppid")
+                )
+                worker, ancestry_resolved = dispatch_worker_ancestry(
+                    pid, bsd_info, parent_pid=process_parent_pid,
+                    ps_metadata=metadata,
+                )
+                if worker is not None or not ancestry_resolved:
+                    note_worker_ancestry(
+                        pid, worker=worker, executable_path=executable_path,
+                        error=error, parent_pid=process_parent_pid,
+                        uid=uid, process_name=metadata.get("process_name"),
+                    )
+                    return
+                ancestry_keys = (
+                    worker_ancestry_home_keys(pid, process_parent_pid)
+                    if candidate_home_ids is not None and process_parent_pid is not None
+                    else None
+                )
+                affected = ancestry_keys if ancestry_keys else set(keyed_paths)
+                note_failure(
+                    label, pid, executable_path=executable_path, error=error,
+                    returned_bytes=returned_bytes, expected_bytes=expected_bytes,
+                    fd=fd, parent_pid=process_parent_pid, uid=uid,
+                    process_name=metadata.get("process_name"),
+                    affected_keys=affected, attribution="incomplete_fd_read",
+                )
+                return
             if (
                 candidate_home_ids is not None
                 and label == "EPERM"
@@ -4421,6 +4541,35 @@ def _native_open_file_snapshot(
                         pid, worker=worker, executable_path=executable_path,
                         error=error, parent_pid=process_parent_pid,
                         uid=uid, process_name=metadata.get("process_name"),
+                    )
+                    return
+                if foreign_uid_paths_must_be_checked:
+                    path_keys, _paths_readable, checked_executable, paths_ruled_out = (
+                        foreign_path_status(pid)
+                    )
+                    if pid in exited_during_read:
+                        record_exited(pid)
+                        return
+                    detail = note_failure(
+                        label, pid, executable_path=checked_executable or executable_path,
+                        error=error, returned_bytes=returned_bytes,
+                        expected_bytes=expected_bytes, fd=fd,
+                        parent_pid=process_parent_pid, uid=uid,
+                        process_name=metadata.get("process_name"),
+                        affected_keys=(
+                            set() if paths_ruled_out or path_keys else set(keyed_paths)
+                        ),
+                        attribution=(
+                            "foreign_process_paths_ruled_out"
+                            if paths_ruled_out else
+                            "foreign_process_paths_match" if path_keys else
+                            "foreign_process_paths_unreadable"
+                        ),
+                    )
+                    token = process_start_token(pid, bsd_info, metadata)
+                    detail["start_token"] = token or "unavailable"
+                    detail["start_time"] = (
+                        metadata.get("start_time") or token or "unavailable"
                     )
                     return
                 # Foreign-UID processes outside a worker tree cannot represent
@@ -4759,6 +4908,7 @@ def _native_open_file_snapshot(
                     eligible_for_platform_eperm=eligible_for_platform_eperm,
                     dispatch_workers=dispatch_workers,
                     candidate_home_ids=candidate_home_ids,
+                    foreign_uid_paths_must_be_checked=foreign_uid_paths_must_be_checked,
                     process_pids={pid}, allow_eperm_reprobe=False,
                     process_exemption_cache=exemptions,
                     persistent_eperm_global=True,
@@ -4975,7 +5125,11 @@ def _native_open_file_snapshot(
                     foreign_uid_cache_key = exemption_cache_key(
                         pid, bsd_info, foreign_uid_executable_path,
                     )
-                    if exemptions.get(foreign_uid_cache_key) == f"foreign_uid:{int(bsd_info.uid)}":
+                    if (
+                        not foreign_uid_paths_must_be_checked
+                        and exemptions.get(foreign_uid_cache_key)
+                        == f"foreign_uid:{int(bsd_info.uid)}"
+                    ):
                         foreign_uid_exemption_count += 1
                         continue
             if bsd_info is None:
@@ -5022,7 +5176,8 @@ def _native_open_file_snapshot(
                             uid=int(bsd_info.uid),
                             process_name=metadata.get("process_name"),
                         )
-                    else:
+                        continue
+                    if not foreign_uid_paths_must_be_checked:
                         cache_key = foreign_uid_cache_key or exemption_cache_key(
                             pid, bsd_info,
                             foreign_uid_executable_path or process_executable_path(pid),
@@ -5030,7 +5185,32 @@ def _native_open_file_snapshot(
                         if cache_key is not None:
                             exemptions[cache_key] = f"foreign_uid:{int(bsd_info.uid)}"
                         foreign_uid_exemption_count += 1
-                    continue
+                        continue
+                    (
+                        foreign_path_keys, _foreign_paths_readable,
+                        checked_executable, paths_ruled_out,
+                    ) = foreign_path_status(pid)
+                    if pid in exited_during_read:
+                        exited_before_read.add(pid)
+                        record_exited(pid)
+                        continue
+                    if foreign_path_keys:
+                        continue
+                    if not paths_ruled_out:
+                        path_error = process_path_errors.get(pid)
+                        label = (
+                            "EPERM" if path_error in (errno.EPERM, errno.EACCES)
+                            else "short_read"
+                        )
+                        note_failure(
+                            label, pid, executable_path=checked_executable,
+                            error=path_error, parent_pid=int(bsd_info.ppid),
+                            uid=int(bsd_info.uid),
+                            process_name=metadata.get("process_name"),
+                            affected_keys=set(keyed_paths),
+                            attribution="foreign_process_paths_unreadable",
+                        )
+                        continue
             elif int(bsd_info.uid) not in (os.getuid(), 0):
                 continue
             if previously_seen_processes is not None and identity in previously_seen_processes:
@@ -5271,12 +5451,9 @@ def _native_open_file_snapshot(
                     continue
                 if environment is not None:
                     # A readable environment with no dispatch-home pointer is
-                    # accepted as clear: Codex home state is accessed through
-                    # CODEX_HOME, inherited by children, and candidates are
-                    # finished homes past retention. A scrubbed hardened
-                    # process holding one open is the accepted residual risk;
-                    # every readable fd table is still checked above.
-                    if ancestry_keys == set():
+                    # accepted as clear for EPERM; an incomplete non-EPERM fd
+                    # read below stays unknown even when ancestry is empty.
+                    if ancestry_keys == set() and fd_failure != "short_read":
                         continue
                     affected = ancestry_keys if ancestry_keys else set(keyed_paths)
                     unknown_keys.update(affected)
@@ -5920,7 +6097,7 @@ def _delete_artifact(
                     != (marker_data["device"], marker_data["inode"])
                 ):
                     return False
-                shutil.rmtree(path)
+                cleanup_progress.rmtree(path)
             else:
                 shutil.rmtree(path)
         else:
@@ -5934,40 +6111,51 @@ def _delete_artifact(
         return False
 
 
+@contextlib.contextmanager
+def _retention_alarm(timeout: float, interrupt: Callable[..., None]):
+    """Bound a synchronous operation, preserving any earlier outer alarm."""
+    if timeout <= 0:
+        interrupt(None, None)
+    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "setitimer"):
+        yield
+        return
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    previous_timer = signal.getitimer(signal.ITIMER_REAL)
+    if 0 < previous_timer[0] <= timeout:
+        yield
+        return
+    started = time.monotonic()
+    signal.signal(signal.SIGALRM, interrupt)
+    signal.setitimer(signal.ITIMER_REAL, timeout)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        if previous_timer[0] > 0:
+            signal.setitimer(
+                signal.ITIMER_REAL,
+                max(0.001, previous_timer[0] - (time.monotonic() - started)),
+                previous_timer[1],
+            )
+
+
 def _tree_snapshot(
     root: Path, *, deadline: float | None = None,
     max_entries: int | None = DISPATCH_SCRATCH_WALK_MAX_ENTRIES,
 ) -> dict[str, Any]:
     """Inventory a real directory without following links."""
-    if threading.current_thread() is threading.main_thread() and hasattr(signal, "setitimer"):
-        timeout = DISPATCH_SCRATCH_WALK_TIMEOUT_SECONDS
-        if deadline is not None:
-            timeout = min(timeout, deadline - time.monotonic())
-        if timeout <= 0:
-            raise TimeoutError("tree snapshot deadline reached")
-        previous_handler = signal.getsignal(signal.SIGALRM)
-        previous_timer = signal.getitimer(signal.ITIMER_REAL)
-        started = time.monotonic()
+    timeout = DISPATCH_SCRATCH_WALK_TIMEOUT_SECONDS
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+    if timeout <= 0:
+        raise TimeoutError("tree snapshot deadline reached")
 
-        def interrupt_walk(_signum: int, _frame: Any) -> None:
-            raise _TreeWalkLimitExceeded("walk_timeout")
+    def interrupt_walk(_signum: int, _frame: Any) -> None:
+        raise _TreeWalkLimitExceeded("walk_timeout")
 
-        signal.signal(signal.SIGALRM, interrupt_walk)
-        signal.setitimer(signal.ITIMER_REAL, timeout)
-        try:
-            return _tree_snapshot_impl(
-                root, deadline=deadline, max_entries=max_entries,
-            )
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, previous_handler)
-            if previous_timer[0] > 0:
-                signal.setitimer(
-                    signal.ITIMER_REAL,
-                    max(0.001, previous_timer[0] - (time.monotonic() - started)),
-                    previous_timer[1],
-                )
-    return _tree_snapshot_impl(root, deadline=deadline, max_entries=max_entries)
+    with _retention_alarm(timeout, interrupt_walk):
+        return _tree_snapshot_impl(root, deadline=deadline, max_entries=max_entries)
 
 
 def _tree_snapshot_impl(
@@ -6022,6 +6210,7 @@ def _tree_snapshot_impl(
                 if name in directories:
                     directories.remove(name)
             walked_entries += 1
+            cleanup_progress.advance()
 
     return {
         "root": str(root),
@@ -7109,6 +7298,195 @@ def _read_project_registry_strict() -> list[dict[str, Any]]:
     return projects
 
 
+def _journal_probe_timeout(_signum: int, _frame: Any) -> None:
+    raise TimeoutError("home retention journal probe timed out")
+
+
+def _read_home_journal_attempt(root: Path, dispatch_id: str, *, deadline: float | None):
+    import goalflight_worktree_pool
+
+    with _retention_alarm(2.0, _journal_probe_timeout):
+        return goalflight_worktree_pool._bounded_journal_attempt_evidence(
+            root, dispatch_id, deadline=deadline, include_prepared_at=True,
+        )
+
+
+def _journal_root_for_read(project_root: str) -> tuple[str, Path | None, Path | None]:
+    """Resolve an existing project's journal, preserving missing versus unknown."""
+    import goalflight_journal
+    import goalflight_task
+
+    try:
+        with _retention_alarm(2.0, _journal_probe_timeout):
+            root = Path(project_root).expanduser()
+            if not stat_module.S_ISDIR(root.stat().st_mode):
+                return "unreadable", None, None
+            resolved_root = goalflight_task.resolve_project_root_for_read(str(root))
+            if resolved_root is None:
+                return "unreadable", None, None
+            journal_path = goalflight_journal.resolve_journal_path(resolved_root)
+            if not stat_module.S_ISREG(journal_path.stat().st_mode):
+                return "unreadable", None, None
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing", None, None
+    except Exception:
+        return "unreadable", None, None
+    return "ready", resolved_root, journal_path
+
+
+def _journal_attempt_evidence_from_row(row: Any) -> tuple[object, ...]:
+    """Convert a row from one read-only journal scan to the usual evidence tuple."""
+    import goalflight_journal
+
+    state = row[2]
+    terminal_state = row[3]
+    if state == goalflight_journal.ATTEMPT_TERMINAL and terminal_state == "boot_orphaned":
+        state = "boot_orphaned"
+    if state not in {
+        goalflight_journal.ATTEMPT_PREPARED,
+        goalflight_journal.ATTEMPT_STARTING,
+        goalflight_journal.ATTEMPT_RUNNING,
+        goalflight_journal.ATTEMPT_TERMINAL,
+        goalflight_journal.ATTEMPT_ABANDONED,
+        "boot_orphaned",
+    }:
+        return "unreadable", None, None, None
+    owner = row[4]
+    if owner is not None and (not isinstance(owner, str) or not owner.strip()):
+        return "unreadable", None, None, None
+    prepared_at = row[6] if isinstance(row[6], str) else None
+    worker_live: bool | None | str = False if state == "boot_orphaned" else None
+    worker_json = row[5]
+    if isinstance(worker_json, str):
+        try:
+            worker = json.loads(worker_json)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return "unreadable", None, None, None
+        if isinstance(worker, dict):
+            identity_fields = {
+                key: value
+                for key, value in worker.items()
+                if key not in {"machine_id", "resume_metadata"}
+            }
+            pid = worker.get("pid")
+            token = worker.get("start_token")
+            if (
+                isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+                and isinstance(token, str) and token
+            ):
+                worker_live = goalflight_compat.process_identity_matches(pid, token)
+                if worker_live is None:
+                    worker_live = "probe_unknown"
+            elif (
+                state == "boot_orphaned"
+                and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+            ):
+                worker_live = (
+                    False
+                    if goalflight_journal.Journal._boot_orphan_identity_is_dead(worker)
+                    else "probe_unknown"
+                )
+            elif identity_fields:
+                worker_live = "probe_unknown"
+            elif state == "boot_orphaned":
+                worker_live = "probe_unknown"
+        elif state == "boot_orphaned":
+            worker_live = "probe_unknown"
+    elif state == "boot_orphaned":
+        worker_live = "probe_unknown"
+    return state, owner, worker_live, prepared_at
+
+
+def _registered_journal_attempt_evidence(
+    dispatch_ids: set[str], *, deadline: float | None = None,
+    progress: Callable[[], None] | None = None,
+) -> dict[str, tuple[object, ...]]:
+    """Read each fallback journal once. Keep positive evidence from readable roots."""
+    import goalflight_journal
+
+    if not dispatch_ids:
+        return {}
+    try:
+        roots = _read_project_registry_strict()
+    except Exception:
+        return {}
+
+    evidence: dict[str, tuple[object, ...]] = {}
+    scanned_roots: set[str] = set()
+    query = (
+        "SELECT dispatch_id, project_root, lifecycle_state, terminal_state, "
+        "owner_controller_label, worker_instance_json, prepared_at "
+        "FROM dispatch_attempts"
+    )
+    for root_row in roots:
+        if _deadline_reached(deadline):
+            break
+        if progress is not None:
+            progress()
+        presence, resolved_root, _journal_path = _journal_root_for_read(
+            root_row["project_root"],
+        )
+        if presence != "ready" or resolved_root is None:
+            continue
+        root_key = str(resolved_root)
+        if root_key in scanned_roots:
+            continue
+        scanned_roots.add(root_key)
+        remaining = 0.2 if deadline is None else min(0.2, deadline - time.monotonic())
+        if remaining <= 0:
+            break
+        try:
+            with _retention_alarm(2.0, _journal_probe_timeout):
+                reader = goalflight_journal.Journal.open_reader(
+                    resolved_root, retry_budget_s=remaining,
+                    open_retry_budget_s=remaining, transaction_budget_s=remaining,
+                )
+                rows = reader.read_all(query)
+                for row in rows:
+                    dispatch_id = row[0]
+                    # The single-attempt reader offers no usable evidence
+                    # for a row whose stored project root does not match.
+                    if dispatch_id not in dispatch_ids or row[1] != root_key:
+                        continue
+                    try:
+                        attempt = _journal_attempt_evidence_from_row(row)
+                    except (TypeError, ValueError, IndexError, OSError):
+                        continue
+                    previous = evidence.get(dispatch_id)
+                    if previous is None or (previous[2] is not True and attempt[2] is True):
+                        evidence[dispatch_id] = attempt
+        except Exception:
+            continue
+    return evidence
+
+
+def _codex_home_registry_fallback_ids(
+    home_paths: list[Path], by_id: dict[str, dict[str, Any]],
+    dispatch_dir: Path,
+) -> set[str]:
+    """Identify missing-record homes whose status does not identify an owner project."""
+    fallback_ids: set[str] = set()
+    for home in home_paths:
+        dispatch_id = _canonical_home_id(home.name)
+        if dispatch_id in by_id:
+            continue
+        status_path = dispatch_dir / (
+            f"{goalflight_compat.safe_dispatch_filename(dispatch_id)}.status.json"
+        )
+        try:
+            sidecar = json.loads(status_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            sidecar = None
+        if not (
+            isinstance(sidecar, dict)
+            and sidecar.get("dispatch_id") == dispatch_id
+            and isinstance(sidecar.get("project_root"), str)
+            and sidecar["project_root"].strip()
+        ):
+            fallback_ids.add(dispatch_id)
+    return fallback_ids
+
+
 def _codex_home_eligibility(
     home: Path, *, records: list[dict[str, Any]], by_id: dict[str, dict[str, Any]],
     records_complete: bool, now: dt.datetime, identity_probe: IdentityProbe,
@@ -7137,6 +7515,7 @@ def _codex_home_eligibility(
     dispatch_id_override: str | None = None,
     lock_home: Path | None = None,
     pending_resume_ids: set[str] | None = None,
+    journal_fallback_evidence: dict[str, tuple[object, ...]] | None = None,
 ) -> dict[str, Any]:
     import goalflight_dispatch
     import goalflight_engine_sessions
@@ -7340,7 +7719,7 @@ def _codex_home_eligibility(
             reason = "ledger_unreadable" if record_signatures and own_name in record_signatures else "eligibility_changed"
             return blocked(reason)
         # Codex can update files without changing birth time or the parent mtime;
-        # use the newest file mtime with birth and journal evidence. Existing
+        # use the newest file mtime with directory and birth dates. Existing
         # process, journal, lock, pin, cwd and open-file proofs still follow.
         snapshot = tree_snapshot
         if snapshot is None and scan_tree:
@@ -7380,16 +7759,20 @@ def _codex_home_eligibility(
                 )
         status_path = dispatch_dir / f"{goalflight_compat.safe_dispatch_filename(dispatch_id)}.status.json"
         try:
-            sidecar = json.loads(status_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            sidecar = None
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            return blocked("worker_identity_unknown")
-        if sidecar is not None and (
-            not isinstance(sidecar, dict)
-            or sidecar.get("dispatch_id") != dispatch_id
+            status_mtime = status_path.stat().st_mtime
+        except OSError:
+            status_mtime = None
+        if (
+            status_mtime is not None
+            and now.timestamp() - status_mtime < CODEX_HOME_RETENTION_WINDOW.total_seconds()
         ):
-            return blocked("worker_identity_unknown")
+            return blocked("recent_status")
+        try:
+            sidecar = json.loads(status_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            sidecar = None
+        if not isinstance(sidecar, dict) or sidecar.get("dispatch_id") != dispatch_id:
+            sidecar = None
         worker_identity = (
             sidecar.get("expected_worker_identity") or sidecar.get("worker_identity")
             if sidecar else None
@@ -7400,94 +7783,47 @@ def _codex_home_eligibility(
             )
             if sidecar else None
         )
-        has_identity = worker_pid not in (None, "") or worker_identity not in (None, {})
-        if not has_identity and sidecar and sidecar.get("worker_alive") is True:
-            return blocked("worker_identity_unknown")
-        if has_identity:
-            if (
-                isinstance(worker_pid, bool)
-                or not str(worker_pid).isdigit()
-                or not isinstance(worker_identity, dict)
-                or not worker_identity.get("start_token")
-            ):
-                return blocked("worker_identity_unknown")
-            inactive, identity_reason = _identity_inactive(
-                {
-                    "dispatch_id": dispatch_id,
-                    "worker_pid": int(worker_pid),
-                    "worker_identity": worker_identity,
-                    "_sidecar_identity_direct_probe": True,
-                },
-                identity_probe,
-            )
-            if not inactive:
-                return blocked("worker_identity_unknown", identity_reason=identity_reason)
-        try:
-            import goalflight_journal
-            import goalflight_worktree_pool
-
-            roots = _read_project_registry_strict()
-        except Exception:
-            return blocked("project_registry_unreadable")
-        journal_creation_times: list[float] = []
-        for root_row in roots:
-            if _deadline_reached(deadline):
-                return blocked("sweep_deadline")
-            raw_root = root_row.get("project_root")
-            if not isinstance(raw_root, str) or not raw_root.strip():
-                return blocked("journal_attempt_unknown")
-            try:
-                journal_evidence = (
-                    goalflight_worktree_pool._bounded_journal_attempt_evidence(
-                        Path(raw_root), dispatch_id, deadline=deadline,
-                        include_prepared_at=True,
-                    )
+        if not isinstance(worker_pid, bool) and str(worker_pid).isdigit() and int(worker_pid) > 0:
+            if isinstance(worker_identity, dict) and worker_identity.get("start_token"):
+                _inactive, identity_reason = _identity_inactive(
+                    {
+                        "dispatch_id": dispatch_id,
+                        "worker_pid": int(worker_pid),
+                        "worker_identity": worker_identity,
+                        "_sidecar_identity_direct_probe": True,
+                    },
+                    identity_probe,
                 )
-            except Exception:
-                return blocked(
-                    "sweep_deadline" if _deadline_reached(deadline)
-                    else "journal_attempt_unknown",
-                )
-            if _deadline_reached(deadline):
-                return blocked("sweep_deadline")
-            if (
-                not isinstance(journal_evidence, (tuple, list))
-                or len(journal_evidence) not in {3, 4}
-            ):
-                return blocked("journal_attempt_unknown")
-            journal_state, _owner, worker_live = journal_evidence[:3]
-            prepared_at = journal_evidence[3] if len(journal_evidence) == 4 else None
-            if prepared_at not in (None, ""):
+                if identity_reason == "live_worker":
+                    return blocked("live_worker", identity_reason=identity_reason)
+            elif goalflight_compat.pid_liveness(int(worker_pid)) is True:
+                return blocked("live_worker")
+        owner_project_root = sidecar.get("project_root") if sidecar else None
+        journal_evidence = None
+        if isinstance(owner_project_root, str) and owner_project_root.strip():
+            presence, resolved_root, _journal_path = _journal_root_for_read(owner_project_root)
+            if presence == "ready" and resolved_root is not None:
                 try:
-                    created = goalflight_ledger.parse_utc(prepared_at)
-                except (OverflowError, TypeError, ValueError):
-                    created = None
-                if created is not None:
-                    created = (
-                        created.replace(tzinfo=dt.timezone.utc)
-                        if created.tzinfo is None
-                        else created.astimezone(dt.timezone.utc)
+                    journal_evidence = _read_home_journal_attempt(
+                        resolved_root, dispatch_id, deadline=deadline,
                     )
-                    journal_creation_times.append(created.timestamp())
-            if journal_state == "unreadable":
-                return blocked("journal_attempt_unknown")
-            if journal_state == "missing":
-                continue
-            if worker_live is True:
-                return blocked("journal_worker_live")
-            if worker_live is not False:
-                return blocked("journal_worker_unknown")
-            if journal_state not in {
-                goalflight_journal.ATTEMPT_TERMINAL,
-                goalflight_journal.ATTEMPT_ABANDONED,
-            }:
-                return blocked("journal_attempt_live")
-        age_evidence = journal_creation_times
-        if birth_activity is not None:
-            age_evidence.append(birth_activity)
-        if not age_evidence:
-            return blocked("missing_record_age_unknown")
-        activity = max(age_evidence)
+                except Exception:
+                    pass
+        else:
+            if journal_fallback_evidence is None:
+                journal_fallback_evidence = _registered_journal_attempt_evidence(
+                    {dispatch_id}, deadline=deadline,
+                )
+            journal_evidence = journal_fallback_evidence.get(dispatch_id)
+        if _deadline_reached(deadline):
+            return blocked("sweep_deadline")
+        if (
+            isinstance(journal_evidence, (tuple, list))
+            and len(journal_evidence) >= 3
+            and journal_evidence[2] is True
+        ):
+            return blocked("journal_worker_live")
+        activity = max(home_info.st_mtime, birth_activity or home_info.st_mtime)
         newest_activity = max(activity, newest_mtime) if newest_mtime is not None else activity
         age = now.timestamp() - activity
         age_elapsed, awake_age_floor, defer_for_tree = missing_record_age_elapsed(
@@ -7580,7 +7916,6 @@ def _codex_home_eligibility(
                 "lock_path": None, "lock_required": False,
                 "identity_probe": identity_probe, "missing_record_fallback": True,
                 "missing_record_awake_age_floor": awake_age_floor,
-                "missing_record_has_identity": has_identity,
                 "fallback_lock_index": lock_index,
             }
         if (
@@ -7607,7 +7942,6 @@ def _codex_home_eligibility(
             "home_mtime_ns": home_info.st_mtime_ns,
             "lock_path": None, "lock_required": False,
             "identity_probe": identity_probe, "missing_record_fallback": True,
-            "missing_record_has_identity": has_identity,
             "fallback_lock_index": lock_index,
         }
     engine = goalflight_engine_sessions.resume_engine(record.get("engine") or record.get("agent"))
@@ -7858,6 +8192,7 @@ def _refresh_codex_home_eligibility(
     awake_age_identity_by_home: dict[str, dict[str, int]] | None = None,
     finished_home_key: str | None = None,
     deadline: float | None = None,
+    journal_fallback_evidence: dict[str, tuple[object, ...]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, dict[str, Any]]]:
 
     if open_snapshot is None:
@@ -7969,6 +8304,7 @@ def _refresh_codex_home_eligibility(
             awake_age_by_home=awake_age_by_home,
             awake_age_identity_by_home=awake_age_identity_by_home,
             finished_home_key=finished_home_key,
+            journal_fallback_evidence=journal_fallback_evidence,
         )
         if gate["eligible"]:
             signature_reason = _relevant_record_signatures_unchanged(
@@ -8080,6 +8416,7 @@ def _refresh_codex_home_eligibility(
         awake_age_by_home=awake_age_by_home,
         awake_age_identity_by_home=awake_age_identity_by_home,
         finished_home_key=finished_home_key,
+        journal_fallback_evidence=journal_fallback_evidence,
     )
     if gate["eligible"]:
         signature_reason = _relevant_record_signatures_unchanged(
@@ -8114,6 +8451,8 @@ def _run_codex_home_maintenance(
     awake_age_identity_by_home: dict[str, dict[str, int]] | None = None,
     final_checks: bool = False,
     deadline: float | None = None,
+    cursor_path: Path | None = None,
+    progress: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
 
     import goalflight_dispatch
@@ -8232,6 +8571,22 @@ def _run_codex_home_maintenance(
         ),
     )
     visible_home_ids = {_canonical_home_id(home.name) for home in home_paths}
+    pending = set()
+    if cursor_path is not None:
+        try:
+            saved = json.loads(cursor_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            saved = []
+        saved_names = saved.get("remaining") if isinstance(saved, dict) else None
+        root = os.path.realpath(homes_dir)
+        if (isinstance(saved_names, list) and saved_names and saved.get("root") == root
+                and all(isinstance(name, str) for name in saved_names)):
+            remaining = set(saved_names)
+            home_paths = [home for home in home_paths if home.name in remaining]
+        pending = {home.name for home in home_paths}
+        _replace_codex_home_deletion_record(
+            cursor_path, json.dumps({"root": root, "remaining": sorted(pending)}).encode(),
+        )
     quarantine_home_reasons = {
         dispatch_id: reason
         for dispatch_id, reason in quarantine_home_reasons.items()
@@ -8280,7 +8635,21 @@ def _run_codex_home_maintenance(
     tree_sizes_by_path: dict[str, int] = {}
 
     def set_home_reason(home: Path, reason: str) -> None:
+        if reason == "sweep_deadline" and _deadline_reached(deadline):
+            # Keep the existing report label, but retry this home first.
+            home_reasons[os.path.abspath(home)] = "overall_deadline"
+            return
         home_reasons[os.path.abspath(home)] = reason
+        cleanup_progress.advance()
+        if cursor_path is not None and reason not in {
+            "sweep_deadline", "not_reached", "overall_deadline",
+            "home_timeout", "walk_timeout",
+        }:
+            pending.discard(home.name)
+            _replace_codex_home_deletion_record(
+                cursor_path,
+                json.dumps({"root": root, "remaining": sorted(pending)}).encode(),
+            )
 
     def candidate_deadline() -> float | None:
         if not delete:
@@ -8293,9 +8662,41 @@ def _run_codex_home_maintenance(
             home for home in home_paths
             if os.path.abspath(home) not in home_reasons
         ]
-        report["not_reached_count"] = len(not_reached)
+        timed_out = any(
+            reason in {"sweep_deadline", "walk_timeout", "overall_deadline", "home_timeout"}
+            for reason in home_reasons.values()
+        )
+        report["not_reached_count"] = len(pending) if cursor_path is not None else len(not_reached)
+        if cursor_path is not None:
+            unfinished = [home for home in home_paths if home.name in pending]
+        else:
+            unfinished = [
+                home for home in home_paths
+                if os.path.abspath(home) not in home_reasons
+                or home_reasons.get(os.path.abspath(home)) in {
+                    "sweep_deadline", "not_reached", "overall_deadline",
+                    "home_timeout", "walk_timeout",
+                }
+            ]
+        report["incomplete"] = bool(unfinished) or timed_out
+        if report["incomplete"]:
+            deadline_incomplete = any(
+                reason in {"sweep_deadline", "overall_deadline"}
+                for reason in home_reasons.values()
+            )
+            report["incomplete_reason"] = "sweep_deadline" if deadline_incomplete else "home_timeout"
+            if unfinished:
+                report["resume_from"] = unfinished[0].name
+        if cursor_path is not None:
+            _replace_codex_home_deletion_record(
+                cursor_path,
+                json.dumps({"root": root, "remaining": sorted(pending)}).encode(),
+            )
+        for path, reason in home_reasons.items():
+            if reason == "overall_deadline":
+                home_reasons[path] = "sweep_deadline"
         for home in not_reached:
-            set_home_reason(home, "not_reached")
+            home_reasons[os.path.abspath(home)] = "not_reached"
         census = report["open_file_census"]
         if final_checks:
             classification_wall = report["phase_timings"].get(
@@ -8411,10 +8812,17 @@ def _run_codex_home_maintenance(
             _count_reason(report["kept_reasons"], "resume_queue_unreadable")
             set_home_reason(home, "resume_queue_unreadable")
         return finish_report()
+    fallback_ids = _codex_home_registry_fallback_ids(
+        home_paths, by_id, dispatch_dir,
+    )
+    journal_fallback_evidence = _registered_journal_attempt_evidence(
+        fallback_ids, deadline=deadline, progress=progress,
+    )
     live_home_ids = _nonterminal_codex_home_ids(records)
     home_reference_index = _codex_home_reference_index(records)
     def provisional_candidates():
         for home in home_paths:
+            cleanup_progress.advance()
             if _canonical_home_id(home.name) in quarantined_home_ids:
                 _count_reason(report["kept_reasons"], "quarantine_conflict")
                 set_home_reason(home, "quarantine_conflict")
@@ -8471,6 +8879,7 @@ def _run_codex_home_maintenance(
                 awake_age_by_home=awake_age_by_home,
                 awake_age_identity_by_home=awake_age_identity_by_home,
                 finished_home_key=finished_home_keys.get(_canonical_home_id(home.name)),
+                journal_fallback_evidence=journal_fallback_evidence,
             )
             if not gate["eligible"]:
                 _count_reason(report["kept_reasons"], gate["reason"])
@@ -8625,6 +9034,7 @@ def _run_codex_home_maintenance(
             awake_age_by_home=awake_age_by_home,
             awake_age_identity_by_home=awake_age_identity_by_home,
             finished_home_key=finished_home_keys.get(dispatch_id),
+            journal_fallback_evidence=journal_fallback_evidence,
         )
         if not gate["eligible"]:
             _count_reason(report["kept_reasons"], gate["reason"])
@@ -9102,47 +9512,6 @@ def _is_real_directory(path: Path) -> bool:
     return stat_module.S_ISDIR(info.st_mode) and not stat_module.S_ISLNK(info.st_mode)
 
 
-def _grok_archive_timeout_seconds(allocated_bytes: int) -> float:
-    return min(
-        _GROK_ARCHIVE_TIMEOUT_CAP_SECONDS,
-        max(
-            _GROK_ARCHIVE_TIMEOUT_FLOOR_SECONDS,
-            _GROK_ARCHIVE_TIMEOUT_FLOOR_SECONDS
-            + allocated_bytes / _GROK_ARCHIVE_BYTES_PER_SECOND,
-        ),
-    )
-
-
-def _ensure_real_directory(path: Path) -> bool:
-    if _is_real_directory(path):
-        return True
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        if path.parent == path or not _ensure_real_directory(path.parent):
-            return False
-        try:
-            path.mkdir(mode=0o700)
-        except FileExistsError:
-            pass
-        except OSError:
-            return False
-        return _is_real_directory(path)
-    except OSError:
-        return False
-    return False
-
-
-def _remove_partial_archive(path: Path) -> None:
-    try:
-        info = path.lstat()
-    except OSError:
-        return
-    if stat_module.S_ISREG(info.st_mode):
-        with contextlib.suppress(OSError):
-            path.unlink()
-
-
 def _run_grok_orphan_archive(
     *, ledger_dir: Path, now: dt.datetime, delete: bool,
     accounts_dir: Path, archive_root: Path,
@@ -9229,104 +9598,17 @@ def _run_grok_orphan_archive(
             [session for session, _cwd, _account, _snapshot in candidates],
             deadline=deadline,
         )
-        ready = []
-        for session, cwd_dir, account_home, snapshot in candidates:
+        for session, _cwd_dir, _account_home, snapshot in candidates:
             if deadline is not None and time.monotonic() >= deadline:
                 break
             clear, reason = open_before.get(os.path.abspath(session), (False, "lsof_error"))
             if not clear:
                 _count_reason(report["kept_reasons"], "session_open" if reason == "lsof_hit" else reason)
                 continue
-            source_bytes = snapshot["allocated_bytes"]
-            if not delete:
-                report["would_archive_count"] += 1
-                report["would_archive_bytes"] += source_bytes
-                continue
-
-            dest_dir = archive_root / account_home.name / cwd_dir.name
-            dest = dest_dir / f"{session.name}.tar.zst"
-            part = dest.with_name(dest.name + ".partial")
-            if not _ensure_real_directory(dest_dir):
-                _count_reason(report["kept_reasons"], "archive_directory_unavailable")
-                continue
-            if dest.exists() or dest.is_symlink() or part.exists() or part.is_symlink():
-                _count_reason(report["kept_reasons"], "archive_exists")
-                continue
-            try:
-                if deadline is not None and time.monotonic() >= deadline:
-                    break
-                fd = os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                os.close(fd)
-                goalflight_subprocess.run_with_deadline(
-                    ["tar", "--zstd", "-cf", str(part), "-C", str(cwd_dir), session.name],
-                    check=True, capture_output=True,
-                    timeout=_grok_archive_timeout_seconds(source_bytes),
-                    deadline=deadline,
-                )
-                goalflight_subprocess.run_with_deadline(
-                    ["zstd", "-t", str(part)], check=True, capture_output=True,
-                    timeout=_grok_archive_timeout_seconds(source_bytes),
-                    deadline=deadline,
-                )
-                listing = goalflight_subprocess.run_with_deadline(
-                    ["tar", "--zstd", "-tf", str(part)],
-                    check=True, capture_output=True,
-                    timeout=_grok_archive_timeout_seconds(source_bytes),
-                    deadline=deadline,
-                ).stdout
-                if isinstance(listing, bytes):
-                    listing = listing.decode("utf-8", errors="surrogateescape")
-                members = {name.rstrip("/") for name in str(listing).splitlines() if name}
-                if members != snapshot["entries"]:
-                    raise RuntimeError("archive member list does not match the session folder")
-                archive_size = part.lstat().st_size
-                ready.append((session, dest, part, snapshot, source_bytes, archive_size))
-            except subprocess.TimeoutExpired:
-                _remove_partial_archive(part)
-                _count_reason(report["kept_reasons"], "archive_timeout")
-            except Exception:
-                _remove_partial_archive(part)
-                _count_reason(report["kept_reasons"], "archive_verification_failed")
-
-        if not ready:
-            continue
-        open_after = _legacy_scratch_process_snapshot(
-            [session for session, _dest, _part, _snapshot, _bytes, _archive_bytes in ready],
-            deadline=deadline,
-        )
-        for session, dest, part, snapshot, source_bytes, archive_size in ready:
-            if deadline is not None and time.monotonic() >= deadline:
-                _remove_partial_archive(part)
-                continue
-            clear, reason = open_after.get(os.path.abspath(session), (False, "lsof_error"))
-            if not clear:
-                _remove_partial_archive(part)
-                _count_reason(report["kept_reasons"], "session_open_after_archive" if reason == "lsof_hit" else reason)
-                continue
-            try:
-                current = _tree_snapshot(session)
-            except OSError:
-                current = None
-            if current is None or current["fingerprints"] != snapshot["fingerprints"]:
-                _remove_partial_archive(part)
-                _count_reason(report["kept_reasons"], "session_changed_during_archive")
-                continue
-            try:
-                os.link(part, dest, follow_symlinks=False)
-                part.unlink()
-            except OSError:
-                _remove_partial_archive(part)
-                _count_reason(report["kept_reasons"], "archive_publish_failed")
-                continue
-            try:
-                shutil.rmtree(session)
-            except OSError:
-                _count_reason(report["kept_reasons"], "session_remove_failed")
-            else:
-                report["reclaimed_bytes"] += source_bytes
-            report["archived_count"] += 1
-            report["archived_bytes"] += source_bytes
-            report["archive_file_bytes"] += archive_size
+            report["would_archive_count"] += 1
+            report["would_archive_bytes"] += snapshot["allocated_bytes"]
+            if delete:
+                _count_reason(report["kept_reasons"], "archive_report_only")
     return report
 
 def _run_dispatch_scratch_retention(
@@ -9401,8 +9683,10 @@ def _run_dispatch_scratch_retention(
     now_timestamp = now.timestamp()
     now_ns = int(now.timestamp()) * 1_000_000_000 + now.microsecond * 1_000
 
-    def keep(reason: str) -> None:
+    def keep(reason: str, *, item: dict[str, Any] | None = None) -> None:
         _count_reason(report["scratch_kept_reasons"], reason)
+        if reason == "open_file" and item is not None:
+            item["_scratch_open_file_reported"] = True
 
     def note_size(dispatch_id: str, size: int) -> None:
         if size > DISPATCH_SCRATCH_SIZE_WARNING_BYTES:
@@ -9603,7 +9887,10 @@ def _run_dispatch_scratch_retention(
                         os.path.abspath(census_path), (False, "lsof_error"),
                     )
                     if not clear:
-                        keep("open_file" if reason == "lsof_hit" else reason)
+                        keep(
+                            "open_file" if reason == "lsof_hit" else reason,
+                            item=item,
+                        )
                         break
                 else:
                     should_remove_tombstone = True
@@ -9639,8 +9926,9 @@ def _run_dispatch_scratch_retention(
                 elif _deadline_reached(deadline):
                     keep("sweep_deadline")
             continue
-        if item.get("kind") != "scratch":
+        if item.get("kind") not in {"scratch", "record_scratch"}:
             continue
+        record_scratch = item.get("kind") == "record_scratch"
         if item.get("candidate_unparseable_exception"):
             if not item.get("candidate_unparseable_reported"):
                 keep(
@@ -9653,6 +9941,11 @@ def _run_dispatch_scratch_retention(
         path = item["path"]
         refs = item["refs"]
         dispatch_id = next(iter(refs)) if len(refs) == 1 else path.name[:-len(".scratch")]
+        if item.get("dispatch_gc_reason") in {
+            "known_dispatch_id_collision", "dispatch_id_roster_unavailable",
+        }:
+            keep(str(item["dispatch_gc_reason"]))
+            continue
         if not records_complete:
             keep("ledger_unreadable")
             continue
@@ -9678,7 +9971,10 @@ def _run_dispatch_scratch_retention(
             continue
         lineage, ended_at, reason = _cheap_scratch_candidate(
             item, by_id=by_id, nonterminal_refs=nonterminal_refs,
-            now=now, scratch_days=scratch_days, children=children,
+            now=now,
+            scratch_days=1 if record_scratch else scratch_days,
+            children=children,
+            strictly_older_than=record_scratch,
         )
         if reason is not None:
             if reason == "inside_minimum_age":
@@ -9873,9 +10169,46 @@ def _run_dispatch_scratch_retention(
 
     for batch_start in range(0, len(candidates), _DISPATCH_SCRATCH_DELETE_BATCH_SIZE):
         batch = candidates[batch_start:batch_start + _DISPATCH_SCRATCH_DELETE_BATCH_SIZE]
+        record_scratch_batch = bool(batch) and all(
+            row[0].get("kind") == "record_scratch" for row in batch
+        )
         prepared = []
         outstanding_locks = []
         batch_evidence: dict[str, Any] | None = None
+
+        removal_attempts: set[str] = set()
+
+        def report_staging_restore_failure(
+            item: dict[str, Any], staged: Path, _destination: Path,
+        ) -> None:
+            if item.get("scratch_staging_restore_reported"):
+                return
+            item["scratch_staging_restore_conflict"] = os.fspath(staged)
+            item["scratch_staging_restore_reported"] = True
+            report.setdefault("_scratch_staging_restore_conflicts", []).append(
+                os.fspath(staged)
+            )
+
+        def restore_staged(row: tuple[Any, ...]) -> None:
+            if len(row) <= 11:
+                return
+            item, original, staged = row[0], row[3], row[11]
+            if (
+                os.path.abspath(staged) in removal_attempts
+                or not os.path.lexists(staged)
+                or item.get("scratch_staging_restore_reported")
+            ):
+                return
+            try:
+                if os.path.lexists(original):
+                    raise FileExistsError(os.fspath(original))
+                # The Darwin-only helper fails closed elsewhere; keep and report.
+                import goalflight_worktree_gc
+
+                goalflight_worktree_gc._rename_exclusive(staged, original)
+            except (ImportError, OSError):
+                report_staging_restore_failure(item, staged, original)
+
         try:
             for candidate_index, (
                 item, dispatch_id, ids, initial_root, _ended_at,
@@ -9926,10 +10259,16 @@ def _run_dispatch_scratch_retention(
                             item["dispatch_gc_class"] = "skipped_unsafe"
                             keep(reason)
                             continue
-                        if not newest_mtime or now_timestamp - newest_mtime[0] < minimum_idle.total_seconds():
+                        inside_minimum_age = (
+                            not newest_mtime
+                            or now_timestamp - newest_mtime[0]
+                            < minimum_idle.total_seconds()
+                        )
+                        if inside_minimum_age:
                             item["dispatch_gc_class"] = "skipped_recent"
-                            keep("inside_minimum_age")
-                            continue
+                            if not record_scratch:
+                                keep("inside_minimum_age")
+                                continue
                         size = allocated_bytes[0] if allocated_bytes else 0
                         size_cache[path.name] = {
                             "allocated_bytes": size,
@@ -9991,19 +10330,31 @@ def _run_dispatch_scratch_retention(
                         continue
                     final_gc_age_ready = _scratch_gc_age_ready(
                         ids, final_by_id, now=now,
-                        minimum_age=dt.timedelta(days=scratch_days),
-                        fallback_mtime=(newest_mtime[0] if newest_mtime else None),
+                        minimum_age=dt.timedelta(
+                            days=1 if record_scratch else scratch_days,
+                        ),
+                        fallback_mtime=(
+                            newest_mtime[0] if newest_mtime else None
+                        ),
+                        strictly_older_than=record_scratch,
                     )
                     item["dispatch_gc_class"] = (
                         "would_remove" if final_gc_age_ready else "skipped_recent"
                     )
-                    if final_gc_age_ready:
+                    if final_gc_age_ready and not record_scratch:
                         report["scratch_would_delete_count"] += 1
                         report["scratch_would_delete_bytes"] += size
-                    if not (delete and perform_delete and artifact_deletion_allowed and final_gc_age_ready):
+                    if not (
+                        delete and artifact_deletion_allowed
+                        and (perform_delete or record_scratch)
+                        and final_gc_age_ready
+                    ):
                         continue
                     if final_root.st_uid != os.getuid() or final_root.st_mode & 0o077:
                         keep("scratch_permissions_unverifiable")
+                        continue
+                    if record_scratch and not final_root.st_mode & stat_module.S_IWUSR:
+                        keep("scratch_delete_failed")
                         continue
                     lock_snapshot, lock_snapshot_started = _resume_lock_path_snapshot(
                         final_by_id, ids, deadline=deadline,
@@ -10031,41 +10382,11 @@ def _run_dispatch_scratch_retention(
                     if lock_fds is not None:
                         _release_locks(lock_fds)
 
-            removal_attempts: set[str] = set()
-
-            def report_staging_restore_failure(
-                item: dict[str, Any], staged: Path, _destination: Path,
-            ) -> None:
-                if item.get("scratch_staging_restore_reported"):
-                    return
-                item["scratch_staging_restore_conflict"] = os.fspath(staged)
-                item["scratch_staging_restore_reported"] = True
-                report.setdefault("_scratch_staging_restore_conflicts", []).append(
-                    os.fspath(staged)
-                )
-
-            def restore_staged(row: tuple[Any, ...]) -> None:
-                if len(row) <= 11:
-                    return
-                item, original, staged = row[0], row[3], row[11]
-                if (
-                    os.path.abspath(staged) in removal_attempts
-                    or not os.path.lexists(staged)
-                    or item.get("scratch_staging_restore_reported")
-                ):
-                    return
-                try:
-                    if os.path.lexists(original):
-                        raise FileExistsError(os.fspath(original))
-                    # The Darwin-only helper fails closed elsewhere; keep and report.
-                    import goalflight_worktree_gc
-
-                    goalflight_worktree_gc._rename_exclusive(staged, original)
-                except (ImportError, OSError):
-                    report_staging_restore_failure(item, staged, original)
-
             batch_census_failed = False
-            if prepared and delete and perform_delete and artifact_deletion_allowed:
+            if (
+                prepared and delete and artifact_deletion_allowed
+                and (perform_delete or record_scratch_batch)
+            ):
                 staged_prepared = []
                 for row in prepared:
                     item, ids, path, final_root = row[0], row[2], row[3], row[4]
@@ -10148,7 +10469,10 @@ def _run_dispatch_scratch_retention(
                             os.close(parent_fd)
                 prepared = staged_prepared
 
-            if prepared and delete and perform_delete and artifact_deletion_allowed:
+            if (
+                prepared and delete and artifact_deletion_allowed
+                and (perform_delete or record_scratch_batch)
+            ):
                 # One uid-wide census follows the batch's eligibility checks.
                 # Match both spellings because open-file providers can retain
                 # the original path after the stage rename.
@@ -10185,12 +10509,13 @@ def _run_dispatch_scratch_retention(
                 relevant_signatures, snapshot_mtime_ns, final_by_id,
                 validated_generation, lock_fds, quarantine,
             ) in enumerate(prepared):
+                record_scratch = item.get("kind") == "record_scratch"
                 try:
                     if deadline is not None and time.monotonic() >= deadline:
                         keep("sweep_deadline")
                         stopped = True
                         break
-                    if delete and perform_delete and artifact_deletion_allowed:
+                    if delete and (perform_delete or record_scratch) and artifact_deletion_allowed:
                         if (
                             not batch_census_failed
                             and time.monotonic() - census_started
@@ -10236,7 +10561,10 @@ def _run_dispatch_scratch_retention(
                             continue
                         clear, reason = census_clear_for(path, quarantine)
                         if not clear:
-                            keep("open_file" if reason == "lsof_hit" else reason)
+                            keep(
+                                "open_file" if reason == "lsof_hit" else reason,
+                                item=item,
+                            )
                             continue
                     try:
                         current_ledger_mtime_ns = ledger_dir.stat().st_mtime_ns
@@ -10382,6 +10710,11 @@ def _run_dispatch_scratch_retention(
                         item["interrupted_tombstone_path"] = tombstone
 
                     census_gate_reason: str | None = None
+                    remove_error: OSError | None = None
+
+                    def capture_record_scratch_remove_error(exc: OSError) -> None:
+                        nonlocal remove_error
+                        remove_error = exc
 
                     def census_fresh_at_promote() -> bool:
                         nonlocal census_gate_reason
@@ -10407,10 +10740,17 @@ def _run_dispatch_scratch_retention(
                         return census_fresh_at_promote() and scratch_hold_clear()
 
                     def remove_staged() -> bool:
+                        nonlocal census_gate_reason
                         return _remove_dispatch_scratch(
                             quarantine, dispatch_dir, final_root,
                             deadline=deadline, tombstone_for=path,
-                            on_identity_verified=mark_identity_verified,
+                            on_identity_verified=(
+                                None if record_scratch else mark_identity_verified
+                            ),
+                            on_remove_error=(
+                                capture_record_scratch_remove_error
+                                if record_scratch else None
+                            ),
                             before_tombstone=before_scratch_tombstone,
                             before_delete=scratch_hold_clear,
                             on_restore_failed=lambda source, destination: (
@@ -10424,11 +10764,15 @@ def _run_dispatch_scratch_retention(
                         report["scratch_step_timings"], "removal",
                         remove_staged,
                     ):
-                        report["scratch_deleted_count"] += 1
-                        report["scratch_deleted_bytes"] += size
+                        if not record_scratch:
+                            report["scratch_deleted_count"] += 1
+                            report["scratch_deleted_bytes"] += size
                         report["deleted_count"] += 1
                         report["deleted_allocated_bytes"] += size
                     else:
+                        if record_scratch and remove_error is not None:
+                            keep("scratch_delete_failed")
+                            continue
                         if census_gate_reason is not None:
                             keep(census_gate_reason)
                             if census_gate_reason == "sweep_deadline":
@@ -10623,6 +10967,7 @@ def _run_dispatch_retention(
     phase_slices: dict[str, float] | None = None,
     deadline: float | None = None,
     sweep_deadline: float | None = None,
+    home_progress: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     if scratch_days < 0 or tail_days < 0:
         raise ValueError("retention days must be nonnegative")
@@ -10634,21 +10979,13 @@ def _run_dispatch_retention(
     sweep_budget = max(0.0, deadline - started) if deadline is not None else None
     if phase_slices is not None and deadline is not None:
         inventory_deadline = deadline
-        codex_home_deadline = None
         candidate_deadline = deadline
         artifact_delete_deadline = deadline
-        home_inventory_deadline = deadline
         home_deadline = deadline
     else:
         inventory_deadline = (
             started + sweep_budget * _RETENTION_INVENTORY_BUDGET_FRACTION
             if sweep_budget is not None else None
-        )
-        codex_home_deadline = (
-            started + sweep_budget * (
-                _RETENTION_INVENTORY_BUDGET_FRACTION
-                + _RETENTION_CODEX_HOME_BUDGET_FRACTION
-            ) if sweep_budget is not None else None
         )
         candidate_deadline = (
             started + sweep_budget * (
@@ -10663,15 +11000,6 @@ def _run_dispatch_retention(
                 + _RETENTION_CODEX_HOME_BUDGET_FRACTION
                 + _RETENTION_CANDIDATE_BUDGET_FRACTION
                 + _RETENTION_ARTIFACT_DELETE_BUDGET_FRACTION
-            ) if sweep_budget is not None else None
-        )
-        home_inventory_deadline = (
-            started + sweep_budget * (
-                _RETENTION_INVENTORY_BUDGET_FRACTION
-                + _RETENTION_CODEX_HOME_BUDGET_FRACTION
-                + _RETENTION_CANDIDATE_BUDGET_FRACTION
-                + _RETENTION_ARTIFACT_DELETE_BUDGET_FRACTION
-                + _RETENTION_HOME_INVENTORY_BUDGET_FRACTION
             ) if sweep_budget is not None else None
         )
         home_deadline = (
@@ -10719,6 +11047,7 @@ def _run_dispatch_retention(
     initial_record_names = {name for name in ledger_snapshot_names or () if name.endswith(".json")}
     initial_record_signatures: dict[str, tuple[int, int, int, int, int]] = {}
     for name in initial_record_names:
+        cleanup_progress.advance()
         try:
             if (
                 maintenance_prep_deadline is not None
@@ -10802,14 +11131,13 @@ def _run_dispatch_retention(
                 records_complete and ledger_snapshot_names is not None
                 and ledger_mtime_before is not None
             )
+        if home_progress is not None:
+            home_progress()
         maintenance_started = time.monotonic()
         maintenance_cpu_started = time.process_time()
-        maintenance_deadline = (
-            deadline if homes_only else (
-                phase_deadline_for("home", maintenance_started)
-                if scheduled_slices else codex_home_deadline
-            )
-        )
+        # The homes pass must finish its inventory and cleanup even when the
+        # surrounding retention sweep has exhausted its time budget.
+        maintenance_deadline = None
         codex_home_maintenance = _run_codex_home_maintenance(
             homes_dir=homes_dir, ledger_dir=ledger_dir, dispatch_dir=dispatch_dir,
             records=records, by_id=by_id, records_complete=home_records_available,
@@ -10825,6 +11153,11 @@ def _run_dispatch_retention(
             awake_age_by_home=home_awake_age_by_home,
             awake_age_identity_by_home=home_awake_identity_by_home,
             deadline=maintenance_deadline,
+            cursor_path=(
+                goalflight_ledger.state_dir() / "homes-retention-cursor.json"
+                if homes_only and delete else None
+            ),
+            progress=home_progress,
         )
         codex_home_maintenance["dispatch_reconciliation"] = dispatch_reconciliation
         codex_home_maintenance["phase_timings"] = {
@@ -10945,6 +11278,8 @@ def _run_dispatch_retention(
                     )
                 except Exception:
                     scratch_locks[dispatch_id] = (None, True)
+            for item in scratch_phase[0].values():
+                item.pop("_scratch_open_file_reported", None)
             scratch_retention = _run_dispatch_scratch_retention(
                 scratch_phase[0], scratch_locks, records,
                 records_complete=records_complete, ledger_dir=ledger_dir,
@@ -10974,6 +11309,68 @@ def _run_dispatch_retention(
             time.monotonic() - scratch_retention_started
         )
 
+    record_scratch_candidates: dict[str, tuple[Path, set[str]]] = {}
+    record_scratch_paths: dict[str, tuple[Path, set[str]]] = {}
+    scratch_roster_unavailable = 0
+    known_dispatch_names: set[str] = set()
+    if records_complete:
+        for dispatch_id, evaluation in evaluations.items():
+            if not evaluation.get("eligible") or _candidate(
+                {dispatch_id}, by_id, evaluations, children,
+            ) is None:
+                continue
+            path = dispatch_dir / (
+                f"{goalflight_dispatch_paths.safe_dispatch_filename(dispatch_id)}.scratch"
+            )
+            if not _is_real_dispatch_scratch(path, dispatch_dir):
+                continue
+            key = os.path.abspath(path)
+            if (
+                scratch_phase is not None
+                and (
+                    scratch_phase[0].get(key, {}).get("scratch_staging_restored")
+                    or any(
+                        Path(conflict).name.endswith(f"--{path.name}")
+                        for conflict in scratch_phase[1].get(
+                            "_scratch_staging_restore_conflicts", [],
+                        )
+                    )
+                )
+            ):
+                continue
+            record_scratch_candidates.setdefault(key, (path, set()))[1].add(
+                dispatch_id,
+            )
+    if record_scratch_candidates:
+        try:
+            known_dispatch_names = _known_dispatch_names(
+                ledger_dir, ledger_snapshot_names,
+            )
+        except Exception:
+            scratch_roster_unavailable = len(record_scratch_candidates)
+        else:
+            record_scratch_paths = {
+                key: (path, dispatch_ids)
+                for key, (path, dispatch_ids) in record_scratch_candidates.items()
+                if path.name not in known_dispatch_names
+            }
+    if scratch_phase is not None:
+        for item in scratch_phase[0].values():
+            if item["path"].name in known_dispatch_names:
+                item["dispatch_gc_class"] = "skipped_unsafe"
+                item["dispatch_gc_reason"] = "known_dispatch_id_collision"
+                item["deletable"] = False
+        if scratch_roster_unavailable:
+            for key in record_scratch_candidates:
+                item = scratch_phase[0].get(key)
+                if item is not None:
+                    item["dispatch_gc_class"] = "skipped_unknown"
+                    item["dispatch_gc_reason"] = "dispatch_id_roster_unavailable"
+                    item["deletable"] = False
+        if delete:
+            for key in record_scratch_paths:
+                scratch_phase[0].pop(key, None)
+
     if scheduled_slices:
         scratch_retention_started = time.monotonic()
         run_scratch_retention(
@@ -10998,10 +11395,9 @@ def _run_dispatch_retention(
         nonlocal home_inventory_complete
         home_phase_started = time.monotonic()
         home_inventory_started = time.monotonic()
-        home_phase_deadline = (
-            phase_deadline_for("home_inventory", home_inventory_started)
-            if scheduled_slices else home_inventory_deadline
-        )
+        # Home inventory feeds the cleanup pass; truncating it at a sweep
+        # deadline would leave homes unexamined and prevent a complete pass.
+        home_phase_deadline = None
         phase_deadline = home_phase_deadline
         home_inventory_elapsed = 0.0
         if phase_deadline is None or home_inventory_started < phase_deadline:
@@ -11169,6 +11565,38 @@ def _run_dispatch_retention(
     )
     if scratch_phase is not None:
         artifacts.update(scratch_phase[0])
+    for key, (path, dispatch_ids) in record_scratch_candidates.items():
+        existing = artifacts.get(key)
+        if scratch_roster_unavailable:
+            if existing is not None and existing.get("kind") == "scratch":
+                existing["dispatch_gc_class"] = "skipped_unknown"
+                existing["dispatch_gc_reason"] = "dispatch_id_roster_unavailable"
+                existing["deletable"] = False
+            continue
+        if path.name in known_dispatch_names:
+            if existing is not None and existing.get("kind") == "scratch":
+                existing["dispatch_gc_class"] = "skipped_unsafe"
+                existing["dispatch_gc_reason"] = "known_dispatch_id_collision"
+                existing["deletable"] = False
+            continue
+        if key not in record_scratch_paths:
+            continue
+        if existing is not None and existing.get("kind") == "scratch":
+            if not delete:
+                continue
+            existing["kind"] = "record_scratch"
+            existing["budgeted"] = False
+            existing["refs"] = set(existing["refs"]) | dispatch_ids
+            continue
+        scanned: dict[str, dict[str, Any]] = {}
+        _add_artifact(
+            scanned, path, "record_scratch", dispatch_ids,
+            walked_files=walked_files, deadline=deadline,
+        )
+        item = scanned.get(key)
+        if item is not None:
+            item["budgeted"] = False
+            artifacts[key] = item
     legacy_elapsed = 0.0
     legacy_cpu_elapsed = 0.0
     legacy_started = time.monotonic()
@@ -11229,8 +11657,16 @@ def _run_dispatch_retention(
         )
     }
     dispatch_gc_process_snapshot = _dispatch_process_snapshot(records)
+    # Historical rows with no tail or scratch cannot affect this pin decision
+    # unless they are part of an artifact's lineage.
+    pin_ids: set[str] = set()
+    for item in artifacts.values():
+        if item["kind"] in {"tail", "scratch"}:
+            refs = item["refs"]
+            pin_ids.update(_lineage_ids(refs, by_id, children) or refs)
     dispatch_gc_pins, dispatch_gc_pin_errors, dispatch_gc_unknown = _dispatch_gc_pins(
-        dispatch_dir, records, deadline=deadline,
+        dispatch_dir, [by_id[did] for did in sorted(pin_ids & by_id.keys())],
+        deadline=deadline,
     )
     resumability_cache: dict[str, bool | None] = {}
     dispatch_gc_kept_reasons: dict[str, int] = {}
@@ -11305,6 +11741,8 @@ def _run_dispatch_retention(
                             dispatch_gc_candidates.append((ended_at, key, ids))
                 continue
             hold_ids = _lineage_ids(item["refs"], by_id, children)
+            if hold_ids is None and item["kind"] != "home":
+                dispatch_gc_pin_errors.append(f"{item['path']}: missing lineage")
             hold_reason = _cleanup_hold_reason(
                 item["path"],
                 hold_ids if hold_ids is not None else item["refs"],
@@ -11315,6 +11753,10 @@ def _run_dispatch_retention(
                     _count_reason(legacy_kept_reasons, hold_reason)
                 else:
                     _count_reason(dispatch_gc_kept_reasons, hold_reason)
+                    if item["kind"] == "record_scratch":
+                        _count_reason(
+                            scratch_retention["scratch_kept_reasons"], hold_reason,
+                        )
                 if item["kind"] == "tail":
                     summary = dispatch_gc_classes["skipped_unknown"]
                     summary["count"] += 1
@@ -11380,6 +11822,25 @@ def _run_dispatch_retention(
                     _count_reason(dispatch_gc_kept_reasons, "worker_process_group_alive")
                     continue
                 if any(state is None for state in group_states):
+                    _count_reason(dispatch_gc_kept_reasons, "process_group_liveness_indeterminate")
+                    continue
+            elif candidate is not None and item["kind"] == "record_scratch":
+                group_states = [
+                    _scratch_process_group_probe(
+                        by_id[dispatch_id],
+                        process_snapshot=dispatch_gc_process_snapshot,
+                        require_producer_tokens=True,
+                    )
+                    for dispatch_id in candidate[0]
+                    if by_id[dispatch_id].get("worker_pgid") not in (None, "")
+                ]
+                if any(state is True for state, _inactive in group_states):
+                    _count_reason(dispatch_gc_kept_reasons, "worker_process_group_alive")
+                    continue
+                if any(
+                    state is None and not inactive
+                    for state, inactive in group_states
+                ):
                     _count_reason(dispatch_gc_kept_reasons, "process_group_liveness_indeterminate")
                     continue
             if item["deletable"] and item["bytes"] is not None and candidate:
@@ -11456,7 +11917,7 @@ def _run_dispatch_retention(
             "scratch_days": scratch_days,
             "tail_days": tail_days,
             "pin_file": str(dispatch_dir / DISPATCH_GC_PIN_FILE),
-            "pin_strategy": "explicit dispatch id list plus keep refs across registered project repositories; Git errors fail closed as pinned",
+            "pin_strategy": "explicit dispatch id list plus keep refs in artifact lineage repositories; Git errors keep affected artifacts",
             "classes": dispatch_gc_classes,
             "skipped_live_by_reason": {
                 reason: {
@@ -11478,6 +11939,11 @@ def _run_dispatch_retention(
             "errors": list(dispatch_gc_pin_errors),
         },
     }
+    if scratch_roster_unavailable:
+        report["kept_reasons"]["dispatch_id_roster_unavailable"] = (
+            report["kept_reasons"].get("dispatch_id_roster_unavailable", 0)
+            + scratch_roster_unavailable
+        )
     report["size_partial_homes"] = sorted(
         os.fspath(item["path"])
         for item in budget_artifacts.values()
@@ -11588,7 +12054,10 @@ def _run_dispatch_retention(
             ]
 
     if not measurable:
-        report["budget_error"] = "some artifact sizes could not be measured; those artifacts are kept and left out of the total"
+        report["budget_error"] = (
+            "some artifact sizes could not be measured; all otherwise-eligible "
+            "dispatch artifacts are kept to avoid exceeding the retention budget"
+        )
     elapsed = time.monotonic() - started
     phase_timings["codex_home_maintenance"] = (
         codex_home_maintenance.get("phase_timings", {}).get(
@@ -11639,7 +12108,9 @@ def _run_dispatch_retention(
         item = artifacts[key]
         return (
             -int(item.get("bytes") or 0),
-            0 if item["kind"] in {"scratch", "scratch_tombstone"} else 1,
+            0 if item["kind"] in {
+                "scratch", "scratch_tombstone", "record_scratch",
+            } else 1,
             _ended_at,
             os.fspath(item["path"]),
         )
@@ -11666,11 +12137,9 @@ def _run_dispatch_retention(
     deletion_evidence: dict[str, Any] = {}
 
     def deletion_snapshots(
-        fresh_records: list[dict[str, Any]], *, include_pins: bool,
-        refresh_pins: bool = False,
+        fresh_records: list[dict[str, Any]], *, pin_item: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
         age_limit = _DISPATCH_SCRATCH_LSOF_MAX_AGE_SECONDS
-        snapshot_started = time.monotonic()
         now_mono = time.monotonic()
         cached_records = deletion_evidence.get("records_by_id", {})
         # Process-wide probes only need refreshing when their PID/group inputs
@@ -11691,37 +12160,6 @@ def _run_dispatch_retention(
         identity_stale = any(
             now_mono - float(deletion_evidence.get(field, 0.0)) > age_limit
             for field in ("identity_at", "process_at")
-        )
-        pin_records = deletion_evidence.get("pin_records_by_id", {})
-        # Git refs and explicit pins have their own inputs; unrelated ledger
-        # updates must not turn each artifact into another repository scan.
-        pin_changed = any(
-            not isinstance(record.get("dispatch_id"), str)
-            or str(record["dispatch_id"]) not in pin_records
-            or (
-                tuple(
-                    pin_records[str(record["dispatch_id"])].get(field)
-                    for field in (
-                        "project_root", "worktree_head", "worktree_base",
-                        "parent_dispatch_id", "codex_home_owner_dispatch_id",
-                    )
-                ),
-                tuple(sorted(_record_keep_refs(pin_records[str(record["dispatch_id"])]))),
-            ) != (
-                tuple(
-                    record.get(field)
-                    for field in (
-                        "project_root", "worktree_head", "worktree_base",
-                        "parent_dispatch_id", "codex_home_owner_dispatch_id",
-                    )
-                ),
-                tuple(sorted(_record_keep_refs(record))),
-            )
-            for record in fresh_records
-        )
-        pin_stale = (
-            "pins" not in deletion_evidence
-            or now_mono - float(deletion_evidence.get("pins_at", 0.0)) > age_limit
         )
         snapshot_records = list(cached_records.values()) if cached_records else records
         if identity_changed or identity_stale:
@@ -11759,26 +12197,28 @@ def _run_dispatch_retention(
                 if isinstance(row.get("dispatch_id"), str)
             }
 
-        if include_pins and (refresh_pins or pin_changed or pin_stale):
+        evidence = dict(deletion_evidence)
+        if pin_item is not None:
             snapshot_records = _merge_records(snapshot_records, fresh_records)
+            pin_by_id, pin_children = _relationships(snapshot_records)
+            pin_lineage = _lineage_ids(pin_item["refs"], pin_by_id, pin_children)
+            if not pin_lineage:
+                report["dispatch_gc"]["errors"].append(f"{pin_item['path']}: missing lineage")
+                return None, "skipped_unknown:missing_lineage"
             pin_started = time.monotonic()
             pins, pin_errors, unknown_dispatch_ids = _dispatch_gc_pins(
-                dispatch_dir, snapshot_records,
+                dispatch_dir, [pin_by_id[did] for did in pin_lineage],
                 deadline=deadline,
             )
-            pins_at = pin_started
-            if time.monotonic() - pin_started > age_limit:
-                return None, "pin_snapshot_timeout"
-            deletion_evidence.update(
-                pins=pins, pin_errors=pin_errors,
-                unknown_dispatch_ids=unknown_dispatch_ids, pins_at=pins_at,
-                pin_records_by_id={
-                    str(row["dispatch_id"]): row for row in snapshot_records
-                    if isinstance(row.get("dispatch_id"), str)
-                },
-            )
             report["dispatch_gc"]["errors"].extend(pin_errors)
-        return {**deletion_evidence}, ""
+            if time.monotonic() - pin_started > age_limit:
+                report["dispatch_gc"]["errors"].append(f"{pin_item['path']}: pin snapshot timeout")
+                return None, "pin_snapshot_timeout"
+            evidence.update(
+                pins=pins, unknown_dispatch_ids=unknown_dispatch_ids,
+                pins_at=pin_started, pin_lineage=pin_lineage,
+            )
+        return evidence, ""
 
     def deletion_snapshots_fresh(
         evidence: dict[str, Any], *, include_pins: bool,
@@ -11810,23 +12250,29 @@ def _run_dispatch_retention(
         ended_at, key, ids = heapq.heappop(pending_heap)[1]
         item = artifacts[key]
         is_legacy = item["kind"] == "legacy_scratch"
-        is_dispatch_gc = item["kind"] in {"tail", "scratch", "scratch_tombstone"}
-        is_scratch = item["kind"] in {"scratch", "scratch_tombstone"}
-        if is_scratch and not scratch_deletion_allowed:
+        is_dispatch_gc = item["kind"] in {
+            "tail", "scratch", "scratch_tombstone",
+        }
+        is_scratch = item["kind"] in {
+            "scratch", "scratch_tombstone",
+        }
+        is_record_scratch = item["kind"] == "record_scratch"
+        if (is_scratch or is_record_scratch) and not scratch_deletion_allowed:
             _count_reason(report["kept_reasons"], "scratch_deletion_disallowed")
             scratch_disallowed_rows.append((ended_at, key, ids))
             continue
-        if not is_scratch and not artifact_deletion_allowed:
+        if not is_scratch and not is_record_scratch and not artifact_deletion_allowed:
             _count_reason(report["kept_reasons"], "artifact_deletion_disallowed")
             artifact_disallowed_rows.append((ended_at, key, ids))
             continue
-        # An unmeasured artifact is kept and left out of the total, which can only
-        # make this pass delete less; it must not stop every other deletion.
+        # If the total is unmeasurable, keep all candidates because deleting any
+        # one could leave the retained artifacts over budget.
         if (
-            not is_legacy and not is_dispatch_gc and measurable
-            and total <= DISPATCH_ARTIFACT_BUDGET_BYTES
+            not is_legacy and not is_dispatch_gc and not is_record_scratch
+            and (not measurable or total <= DISPATCH_ARTIFACT_BUDGET_BYTES)
         ):
-            _count_reason(report["kept_reasons"], "within_artifact_budget")
+            keep_reason = "within_artifact_budget" if measurable else "budget_unmeasurable"
+            _count_reason(report["kept_reasons"], keep_reason)
             budget_skipped_count += 1
             budget_skipped_rows.append((ended_at, key, ids))
             continue
@@ -11842,7 +12288,7 @@ def _run_dispatch_retention(
                 )
                 deletion_stop_reason = "deadline"
                 break
-            if item.get("kind") == "scratch":
+            if item.get("kind") in {"scratch", "record_scratch"}:
                 item["bytes"] = size
         except _TreeWalkLimitExceeded:
             deadline_skipped.append(str(item["path"]))
@@ -11855,11 +12301,17 @@ def _run_dispatch_retention(
             if is_legacy:
                 _count_reason(legacy_kept_reasons, "size_scan_error")
             continue
-        if item["kind"] in {"scratch", "scratch_tombstone"}:
+        if item["kind"] in {"scratch", "scratch_tombstone", "record_scratch"}:
+            record_scratch_batch = item["kind"] == "record_scratch"
+            scratch_kinds = (
+                {"record_scratch"} if record_scratch_batch
+                else {"scratch", "scratch_tombstone"}
+            )
             scratch_rows = [(ended_at, key, ids)]
-            while pending_heap and artifacts[pending_heap[0][1][1]]["kind"] in {
-                "scratch", "scratch_tombstone",
-            }:
+            while (
+                pending_heap
+                and artifacts[pending_heap[0][1][1]]["kind"] in scratch_kinds
+            ):
                 scratch_rows.append(heapq.heappop(pending_heap)[1])
             import goalflight_dispatch
             scratch_locks = {}
@@ -11877,7 +12329,7 @@ def _run_dispatch_retention(
                 scratch_locks, records,
                 records_complete=records_complete, ledger_dir=ledger_dir,
                 dispatch_dir=dispatch_dir, now=now, identity_probe=identity_probe,
-                delete=dispatch_gc_apply, perform_delete=dispatch_gc_apply,
+                delete=delete, perform_delete=dispatch_gc_apply,
                 artifact_deletion_allowed=scratch_deletion_allowed,
                 preserve_order=True,
                 ledger_mtime_ns=initial_ledger_mtime_ns,
@@ -11887,9 +12339,26 @@ def _run_dispatch_retention(
                 scratch_days=scratch_days, deadline=deadline,
             )
             for reason, count in scratch_result["scratch_kept_reasons"].items():
+                if reason == "open_file" and record_scratch_batch:
+                    previously_reported = sum(
+                        1 for _scratch_end, scratch_key, _scratch_ids in scratch_rows
+                        if (
+                            scratch_phase is not None
+                            and scratch_phase[0].get(scratch_key, {}).get(
+                                "_scratch_open_file_reported",
+                            )
+                        )
+                    )
+                    count = max(0, count - previously_reported)
+                if count == 0:
+                    continue
                 scratch_retention["scratch_kept_reasons"][reason] = (
                     scratch_retention["scratch_kept_reasons"].get(reason, 0) + count
                 )
+                if reason == "scratch_delete_failed":
+                    report["kept_reasons"][reason] = (
+                        report["kept_reasons"].get(reason, 0) + count
+                    )
             report["dispatch_gc"]["errors"].extend(
                 f"scratch staging kept at {path}; restore was blocked"
                 for path in scratch_result.get(
@@ -11910,13 +12379,13 @@ def _run_dispatch_retention(
             scratch_retention["lsof_unavailable_processes"].extend(
                 scratch_result["lsof_unavailable_processes"]
             )
-            if scratch_result["scratch_deleted_count"]:
-                deleted_count += scratch_result["scratch_deleted_count"]
-                deleted_bytes += scratch_result["scratch_deleted_bytes"]
+            if scratch_result["deleted_count"]:
+                deleted_count += scratch_result["deleted_count"]
+                deleted_bytes += scratch_result["deleted_allocated_bytes"]
                 scratch_deleted_count += scratch_result["scratch_deleted_count"]
                 scratch_deleted_bytes += scratch_result["scratch_deleted_bytes"]
                 report["dispatch_gc"]["removed_count"] += scratch_result["scratch_deleted_count"]
-                total = max(0, total - scratch_result["scratch_deleted_bytes"])
+                total = max(0, total - scratch_result["deleted_allocated_bytes"])
             if _deadline_reached(deadline):
                 for scratch_end, scratch_key, scratch_ids in scratch_rows:
                     scratch_item = artifacts[scratch_key]
@@ -12073,7 +12542,7 @@ def _run_dispatch_retention(
             if is_legacy:
                 lineage_records = [fresh_by_id[did] for did in fresh_ids]
                 fresh_evidence, reason = deletion_snapshots(
-                    lineage_records, include_pins=False,
+                    lineage_records,
                 )
                 if fresh_evidence is None:
                     if _deadline_reached(deadline) or reason == "sweep_deadline":
@@ -12115,7 +12584,7 @@ def _run_dispatch_retention(
                     _count_reason(report["kept_reasons"], "eligibility_changed")
                     continue
                 fresh_evidence, reason = deletion_snapshots(
-                    fresh_records, include_pins=True,
+                    fresh_records,
                 )
                 if fresh_evidence is None:
                     if _deadline_reached(deadline) or reason == "sweep_deadline":
@@ -12134,13 +12603,11 @@ def _run_dispatch_retention(
                     fresh_records, now=now, probe=fresh_probe,
                 )
                 fresh_process_snapshot = fresh_evidence["process_snapshot"]
-                fresh_pins = fresh_evidence["pins"]
-                fresh_unknown_dispatch_ids = fresh_evidence["unknown_dispatch_ids"]
                 class_name, reason, current, _age_source = _dispatch_gc_decision(
                     item["path"], item["refs"],
                     by_id=fresh_by_id, evaluations=fresh_eval, children=fresh_children,
-                    pins=fresh_pins,
-                    unknown_dispatch_ids=fresh_unknown_dispatch_ids,
+                    pins=dispatch_gc_pins,
+                    unknown_dispatch_ids=dispatch_gc_unknown,
                     dispatch_dir=dispatch_dir,
                     now=now,
                     minimum_age=dt.timedelta(days=tail_days),
@@ -12161,7 +12628,7 @@ def _run_dispatch_retention(
             else:
                 lineage_records = [fresh_by_id[did] for did in fresh_ids]
                 fresh_evidence, reason = deletion_snapshots(
-                    lineage_records, include_pins=False,
+                    lineage_records,
                 )
                 if fresh_evidence is None:
                     if _deadline_reached(deadline) or reason == "sweep_deadline":
@@ -12247,7 +12714,6 @@ def _run_dispatch_retention(
                     break
                 final_evidence, gate_reason = deletion_snapshots(
                     [fresh_by_id[dispatch_id] for dispatch_id in fresh_ids],
-                    include_pins=True,
                 )
                 if final_evidence is None:
                     if _deadline_reached(deadline) or gate_reason == "sweep_deadline":
@@ -12283,18 +12749,11 @@ def _run_dispatch_retention(
                         if not verified:
                             raise OSError(gate_reason)
                         pin_evidence, pin_reason = deletion_snapshots(
-                            list(_fresh_by_id.values()), include_pins=True,
-                            refresh_pins=True,
+                            list(_fresh_by_id.values()), pin_item=item,
                         )
                         if pin_evidence is None:
                             raise OSError(pin_reason)
-                        pin_records = list(pin_evidence["records_by_id"].values())
-                        pin_by_id, pin_children = _relationships(pin_records)
-                        pin_lineage = _lineage_ids(
-                            set(item["refs"]), pin_by_id, pin_children,
-                        )
-                        if not pin_lineage:
-                            raise OSError("skipped_unknown:missing_lineage")
+                        pin_lineage = pin_evidence["pin_lineage"]
                         if pin_evidence["pins"] is None:
                             raise OSError("skipped_unknown:pin_file_unreadable")
                         if pin_lineage & pin_evidence["unknown_dispatch_ids"]:
@@ -12340,7 +12799,7 @@ def _run_dispatch_retention(
                         _count_reason(report["kept_reasons"], "keep_ref_or_pin_file")
                     if hold_reason:
                         _count_reason(report["kept_reasons"], hold_reason)
-                    elif not pinned:
+                    elif not (pinned or locked or str(exc).startswith("skipped_unknown:")):
                         report["dispatch_gc"]["errors"].append(
                             f"tail compression failed for {item['path']}: {type(exc).__name__}: {exc}"
                         )
@@ -12365,7 +12824,6 @@ def _run_dispatch_retention(
             if is_legacy:
                 final_evidence, reason = deletion_snapshots(
                     [fresh_by_id[dispatch_id] for dispatch_id in fresh_ids],
-                    include_pins=False,
                 )
                 if final_evidence is None:
                     if _deadline_reached(deadline) or reason == "sweep_deadline":
@@ -12406,7 +12864,6 @@ def _run_dispatch_retention(
             }:
                 final_evidence, reason = deletion_snapshots(
                     [fresh_by_id[dispatch_id] for dispatch_id in fresh_ids],
-                    include_pins=is_dispatch_gc,
                 )
                 if final_evidence is None:
                     if _deadline_reached(deadline) or reason == "sweep_deadline":
@@ -12441,7 +12898,7 @@ def _run_dispatch_retention(
                     continue
                 pin_evidence, pin_reason = deletion_snapshots(
                     [fresh_by_id[dispatch_id] for dispatch_id in fresh_ids],
-                    include_pins=True, refresh_pins=True,
+                    pin_item=item,
                 )
                 if pin_evidence is None:
                     if _deadline_reached(deadline) or pin_reason == "sweep_deadline":
@@ -12449,12 +12906,7 @@ def _run_dispatch_retention(
                         break
                     _count_reason(report["kept_reasons"], pin_reason)
                     continue
-                pin_records = list(pin_evidence["records_by_id"].values())
-                pin_by_id, pin_children = _relationships(pin_records)
-                pin_lineage = _lineage_ids(item["refs"], pin_by_id, pin_children)
-                if not pin_lineage:
-                    _count_reason(report["kept_reasons"], "missing_lineage")
-                    continue
+                pin_lineage = pin_evidence["pin_lineage"]
                 if pin_evidence["pins"] is None:
                     _count_reason(report["kept_reasons"], "pin_file_unreadable")
                     continue
@@ -12531,6 +12983,8 @@ def _run_dispatch_retention(
         deletion_stop_reason = (
             "artifacts_disallowed"
             if scratch_disallowed_rows or artifact_disallowed_rows else
+            "budget_unmeasurable"
+            if budget_skipped_count and not measurable else
             "budget_met"
             if budget_skipped_count and measurable
             and total <= DISPATCH_ARTIFACT_BUDGET_BYTES
@@ -12689,18 +13143,22 @@ def _project_roots(
         key = os.path.normcase(os.path.realpath(os.path.expanduser(raw_root)))
         root_error_dispatch_ids.update(record_ids_by_input.get(key, set()))
 
-    try:
-        for row in goalflight_task.read_project_registry():
-            raw_root = row.get("project_root")
-            if isinstance(raw_root, str) and raw_root.strip():
-                key = os.path.normcase(os.path.realpath(os.path.expanduser(raw_root)))
-                roots_by_input.setdefault(key, raw_root)
-    except Exception as exc:
-        errors.append(f"project registry unreadable: {type(exc).__name__}: {exc}")
+    # Pin checks need only the repositories that own the supplied records.
+    if records_by_root is None:
+        try:
+            for row in goalflight_task.read_project_registry():
+                raw_root = row.get("project_root")
+                if isinstance(raw_root, str) and raw_root.strip():
+                    key = os.path.normcase(os.path.realpath(os.path.expanduser(raw_root)))
+                    roots_by_input.setdefault(key, raw_root)
+        except Exception as exc:
+            errors.append(f"project registry unreadable: {type(exc).__name__}: {exc}")
     resolved: dict[tuple[int, int], Path] = {}
     non_git_root_count = 0
     for raw in roots_by_input.values():
         if deadline is not None and time.monotonic() >= deadline:
+            if records_by_root is not None:
+                errors.append("project root lookup deadline reached")
             break
         input_key = os.path.normcase(os.path.realpath(os.path.expanduser(raw)))
         record_ids = record_ids_by_input.get(input_key, set())
@@ -12765,6 +13223,94 @@ def _project_roots(
     return set(resolved.values())
 
 
+def _prune_seat_payload_stashes(
+    project_roots: set[Path], *, now: dt.datetime, deadline: float | None,
+    errors: list[str], worktree_paths_by_root: dict[Path, set[Path]] | None = None,
+) -> int:
+    import goalflight_worktree_pool
+
+    cutoff = now.timestamp() - DISPATCH_ARTIFACT_MINIMUM_AGE.total_seconds()
+    stash_name = ".goalflight-seat-stash"
+    stash_pattern = re.compile(
+        r"(?:s|wt)-\d+-(?:\d{8}T\d{6}\.\d{6}Z-.+|.+-\d{8}T\d{6}\.\d{6}Z)"
+    )
+    pruned = 0
+    for project_root in sorted(project_roots, key=os.fspath):
+        if deadline is not None and time.monotonic() >= deadline:
+            errors.append(f"{project_root}: sweep deadline expired; skipping seat payload stashes")
+            break
+        try:
+            with goalflight_worktree_pool._hold_worktree_mutation_lock(
+                project_root, deadline=deadline
+            ):
+                worktrees_root = goalflight_worktree_pool.repository_worktree_root(
+                    project_root
+                )
+                stash_parents: set[Path] = set()
+                if worktrees_root.is_dir() and not worktrees_root.is_symlink():
+                    stash_parents.add(worktrees_root / stash_name)
+                    with os.scandir(worktrees_root) as entries:
+                        for entry in entries:
+                            if entry.name.startswith(".") or entry.is_symlink():
+                                continue
+                            if (
+                                entry.is_dir(follow_symlinks=False)
+                                and not goalflight_worktree_pool.is_pool_seat_path(entry.name)
+                            ):
+                                stash_parents.add(Path(entry.path) / stash_name)
+                for seat_path in (worktree_paths_by_root or {}).get(project_root, set()):
+                    if goalflight_worktree_pool.is_pool_seat_path(seat_path.name):
+                        stash_parents.add(seat_path.parent / stash_name)
+
+                for stash_parent in sorted(stash_parents, key=os.fspath):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        errors.append(
+                            f"{stash_parent}: sweep deadline expired; skipping seat payload stashes"
+                        )
+                        return pruned
+                    state = goalflight_fs.path_presence(stash_parent)
+                    if state == "absent":
+                        continue
+                    if state != "present" or stash_parent.is_symlink():
+                        errors.append(f"{stash_parent}: cannot inspect seat payload stash root")
+                        continue
+                    removed_from_parent = False
+                    try:
+                        with os.scandir(stash_parent) as entries:
+                            for entry in entries:
+                                if deadline is not None and time.monotonic() >= deadline:
+                                    errors.append(
+                                        f"{stash_parent}: sweep deadline expired during seat payload prune"
+                                    )
+                                    break
+                                if (
+                                    not stash_pattern.fullmatch(entry.name)
+                                    or entry.is_symlink()
+                                    or not entry.is_dir(follow_symlinks=False)
+                                ):
+                                    continue
+                                info = entry.stat(follow_symlinks=False)
+                                if info.st_mtime > cutoff:
+                                    continue
+                                shutil.rmtree(entry.path)
+                                removed_from_parent = True
+                                pruned += 1
+                    except OSError as exc:
+                        errors.append(f"{stash_parent}: cannot prune seat payload stash: {exc}")
+                        continue
+                    if removed_from_parent:
+                        try:
+                            goalflight_worktree_pool._fsync_directory(stash_parent)
+                        except OSError as exc:
+                            errors.append(f"{stash_parent}: cannot sync seat payload stash root: {exc}")
+        except FileNotFoundError:
+            continue
+        except (OSError, goalflight_worktree_pool.WorktreeSeatError) as exc:
+            errors.append(f"{project_root}: cannot inspect seat payload stashes: {exc}")
+            continue
+    return pruned
+
+
 def _prune_remint_archive_fleet(
     project_roots: set[Path],
     *,
@@ -12800,7 +13346,12 @@ def _prune_remint_archive_fleet(
         )
         roots_by_archive_key[archive_slot.relative_to(archive_root).parts[0]] = project_root
 
+    sizes = goalflight_worktree_pool._remint_archive_sizes(archive_root, deadline)
+    excess = sum(sizes.values()) - goalflight_worktree_pool.REMINT_ARCHIVE_MAX_BYTES
+    eligible: dict[Path, tuple[Path, Path, Path, str | None]] = {}
     pruned = 0
+
+    groups = []
     repository_entries = []
     try:
         with os.scandir(archive_root) as repositories:
@@ -12970,10 +13521,16 @@ def _prune_remint_archive_fleet(
             project_root,
         ).resolve(strict=False)
 
+        groups.append((project_root, registry_root, managed_root, archive_slots))
+
+    def prune_slots(
+        project_root: Path, registry_root: Path, managed_root: Path,
+        archive_slots: list[tuple[Path, str, str | None]], *, evict: Path | None = None,
+    ) -> None:
+        nonlocal pruned, excess
         for archive_slot, seat_name, ring_label in archive_slots:
             if deadline_expired(archive_slot, "remint archive slot"):
                 break
-
             locks = contextlib.ExitStack()
             try:
                 worktrees_root = project_root / "worktrees"
@@ -13097,6 +13654,7 @@ def _prune_remint_archive_fleet(
                     raise TimeoutError("sweep deadline expired before archive pruning")
                 slot_ambiguous: list[Path] = []
                 slot_candidates: list[Path] = []
+                slot_eligible: list[Path] = []
                 try:
                     pruned += goalflight_worktree_pool._prune_remint_archives(
                         archive_slot,
@@ -13104,10 +13662,16 @@ def _prune_remint_archive_fleet(
                         ring_label=ring_label,
                         deadline=deadline,
                         dry_run=dry_run,
-                        ambiguous_archives=slot_ambiguous,
+                        ambiguous_archives=slot_ambiguous if evict is None else None,
                         prune_candidates=slot_candidates,
+                        eviction_candidates=slot_eligible,
+                        evict=evict,
                     )
                 finally:
+                    # Only credit actual removals (or simulated ones in dry runs).
+                    excess -= sum(sizes.get(path, 0) for path in slot_candidates)
+                    for path in slot_eligible:
+                        eligible[path] = (project_root, registry_root, managed_root, ring_label)
                     if ambiguous_archives is not None:
                         ambiguous_archives.extend(slot_ambiguous)
                     if prune_candidates is not None:
@@ -13146,6 +13710,18 @@ def _prune_remint_archive_fleet(
                         )
             finally:
                 locks.close()
+
+    for group in groups:
+        prune_slots(*group)
+
+    # Reacquire each slot before eviction. A newly busy slot or failed
+    # removal leaves the excess unchanged, so the next candidate is tried.
+    for path in sorted(eligible, key=lambda item: (item.name, item)):
+        if excess <= 0 or deadline_expired(path, "remint archive eviction"):
+            break
+        project_root, registry_root, managed_root, ring_label = eligible[path]
+        prune_slots(project_root, registry_root, managed_root,
+                    [(path.parent, path.parent.name, ring_label)], evict=path)
     return pruned
 
 
@@ -13452,6 +14028,7 @@ def _run_sweep_body_impl(
     pools = 0
     traces = worktree_gc = snapshots = 0
     worktree_gc_removals: list[str] = []
+    pool_seat_retirement: dict[str, Any] = {"repositories": [], "errors": []}
     copy_on_write: dict[str, Any] = {
         "seats_scanned": 0, "files_cloned": 0, "bytes_shared": 0,
         "errors": [], "skip_counts": goalflight_seat_dedupe._new_skip_counts(),
@@ -13464,15 +14041,7 @@ def _run_sweep_body_impl(
 
     def run_retention(group_deadline: float | None) -> None:
         nonlocal artifacts, home_phase_deadline
-        home_phase_deadline = (
-            min(
-                group_deadline,
-                time.monotonic()
-                + retention_slices["ledger_setup"]
-                + retention_slices["home"],
-            )
-            if group_deadline is not None else None
-        )
+        home_phase_deadline = None
         artifacts = _run_dispatch_retention(
             homes_dir=homes_dir, ledger_dir=ledger_dir, now=now,
             identity_probe=identity_probe, timings=timings,
@@ -13483,6 +14052,12 @@ def _run_sweep_body_impl(
             deadline=group_deadline,
             sweep_deadline=deadline,
         )
+        for reason in ("scratch_delete_failed", "dispatch_id_roster_unavailable"):
+            count = int((artifacts.get("kept_reasons") or {}).get(reason, 0))
+            if count:
+                errors.append(
+                    f"{reason}: {count} dispatch scratch path(s) retained"
+                )
         deadline_skipped.extend(artifacts.get("deadline_skipped", []))
         if on_retention_finished is not None and not _deadline_reached(deadline):
             on_retention_finished()
@@ -13572,6 +14147,7 @@ def _run_sweep_body_impl(
     def run_gc_remint(current_gc_deadline: float | None) -> None:
         nonlocal traces, worktree_gc, snapshots, remint_archives_pruned
         nonlocal remint_archives_ambiguous_bytes, cwd_census_deadline
+        nonlocal pool_seat_retirement
         load_project_context(current_gc_deadline)
         cwd_census_deadline = (
             current_gc_deadline if current_gc_deadline is not None else float("inf")
@@ -13579,14 +14155,63 @@ def _run_sweep_body_impl(
         if _deadline_reached(current_gc_deadline):
             deadline_skipped.append("remint archives")
         else:
+            worktree_paths_by_root: dict[Path, set[Path]] = {}
+            for record in records:
+                raw_root = record.get("project_root")
+                raw_path = record.get("worktree_path") or record.get("worker_cwd")
+                if not isinstance(raw_root, str) or not isinstance(raw_path, str):
+                    continue
+                try:
+                    record_root = Path(raw_root).expanduser().resolve(strict=False)
+                    recorded_path = Path(raw_path).expanduser()
+                    if recorded_path.is_symlink():
+                        continue
+                    worktree_path = recorded_path.resolve(strict=False)
+                except (OSError, RuntimeError):
+                    continue
+                if not goalflight_worktree_pool.is_pool_seat_path(worktree_path.name):
+                    continue
+                matching_roots = [
+                    root for root in roots
+                    if record_root == root.resolve(strict=False)
+                    or record_root.is_relative_to(root.resolve(strict=False))
+                ]
+                if matching_roots:
+                    owner_root = max(matching_roots, key=lambda root: len(root.parts))
+                    worktree_paths_by_root.setdefault(owner_root, set()).add(worktree_path)
             remint_archives_pruned = _prune_remint_archive_fleet(
                 set(roots), deadline=current_gc_deadline, errors=errors,
                 ambiguous_archives=ambiguous_archive_paths,
+            )
+            _prune_seat_payload_stashes(
+                set(roots), now=now, deadline=current_gc_deadline, errors=errors,
+                worktree_paths_by_root=worktree_paths_by_root,
             )
         remint_archives_ambiguous_bytes = _remint_archive_path_bytes(
             ambiguous_archive_paths, deadline=current_gc_deadline,
             errors=errors, label="ambiguous archive",
         )
+        if _deadline_reached(current_gc_deadline):
+            deadline_skipped.append("pool seat expiry")
+        else:
+            stage_started = time.monotonic()
+            stage_cpu_started = time.process_time()
+            try:
+                pool_seat_retirement = goalflight_worktree_pool.retire_expired_pool_seats(
+                    roots,
+                    apply=True,
+                    now=now.timestamp(),
+                    deadline=current_gc_deadline,
+                )
+                errors.extend(pool_seat_retirement.get("errors", []))
+            except Exception as exc:
+                pool_seat_retirement = {
+                    "repositories": [],
+                    "errors": [f"pool seat expiry: {type(exc).__name__}: {exc}"],
+                }
+                errors.extend(pool_seat_retirement["errors"])
+            timings["gc"] += time.monotonic() - stage_started
+            timings["cpu"]["gc"] += time.process_time() - stage_cpu_started
         for root_index, root in enumerate(roots):
             if _deadline_reached(current_gc_deadline):
                 deadline_skipped.extend(
@@ -13624,6 +14249,7 @@ def _run_sweep_body_impl(
                     result = goalflight_worktree_gc.main(
                         [str(root), "--ledger-dir", str(ledger_dir), "--apply", "--json"],
                         goalflight_managed_only=True,
+                        _exclude_pool_seats=True,
                         _initial_ledger_index=gc_ledger_index,
                         deadline=current_gc_deadline,
                         **cwd_kwargs,
@@ -13736,6 +14362,7 @@ def _run_sweep_body_impl(
         "read_only_pools": pools,
         "worktree_gc": worktree_gc,
         "worktree_gc_removals": worktree_gc_removals,
+        "pool_seat_retirement": pool_seat_retirement,
         "copy_on_write": {
             key: copy_on_write[key]
             for key in ("seats_scanned", "files_cloned", "bytes_shared")
@@ -13895,6 +14522,29 @@ def _format_dispatch_gc_report(report: dict[str, Any]) -> str:
     lines.extend(f"  error: {error}" for error in report.get("errors", []))
     return "\n".join(lines)
 
+def _report_sweep_errors(errors: list[str]) -> bool:
+    counts: dict[str, int] = {}
+    for error in set(errors):
+        if error.startswith("non_git_project_roots:"):
+            reason, _, count = error.partition(":")
+            counts[reason] = max(counts.get(reason, 0), int(count))
+            continue
+        reason = next((label for phrase, label in (
+            ("pinned dispatch lineage is incomplete", "pinned_lineage_incomplete"),
+            ("missing lineage", "missing_lineage"),
+            ("project root is missing", "project_root_missing"),
+            ("project root", "project_root_unreadable"),
+            ("keep refs unreadable", "keep_refs_unreadable"),
+            ("malformed keep ref listing", "keep_refs_unreadable"),
+            ("pin snapshot timeout", "pin_snapshot_timeout"),
+            ("pin file", "pin_file_unreadable"),
+            ("tail compression failed", "tail_compression_failed"),
+        ) if phrase in error), "cleanup_error")
+        _count_reason(counts, reason)
+    if counts:
+        print(f"retention errors by reason: {json.dumps(counts, sort_keys=True)}", file=sys.stderr)
+    return bool(counts)
+
 def _format_scratch_summary(payload: dict[str, Any]) -> str:
     low_space = payload.get("scratch_low_space")
     floor_state = "unknown" if low_space is None else "below" if low_space else "clear"
@@ -13934,6 +14584,24 @@ def _format_scratch_summary(payload: dict[str, Any]) -> str:
         f"time:{payload.get('scratch_elapsed_seconds', 0.0):.1f}s steps={steps}"
     )
 
+
+def _report_incomplete_codex_home_retention(report: dict[str, Any], *, mode: str) -> bool:
+    if not report.get("incomplete"):
+        return False
+    kept = sum(report.get("kept_reasons", {}).values())
+    print(
+        "INCOMPLETE: codex-home-retention "
+        f"reason={report.get('incomplete_reason', 'sweep_deadline')} "
+        f"mode={mode} homes={report.get('home_count', 0)} "
+        f"deleted={report.get('deleted_count', 0)}:{report.get('deleted_bytes', 0)} "
+        f"would_delete={report.get('would_delete_count', 0)}:"
+        f"{report.get('would_delete_bytes', 0)} kept={kept} "
+        f"not_reached={report.get('not_reached_count', 0)} "
+        f"resume_from={report.get('resume_from', 'unknown')}",
+        file=sys.stderr,
+    )
+    return True
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Report or run Goal Flight's bounded retention sweep.")
     mode = parser.add_mutually_exclusive_group()
@@ -13970,9 +14638,45 @@ def _clear_darwin_background_role() -> None:
             print(f"retention sweep could not clear darwin background role: {exc}", file=sys.stderr)
             _darwin_priority_warning_logged = True
 
+def _run_homes_only_with_watchdog(**kwargs: Any) -> dict[str, Any]:
+    started = time.monotonic()
+    slow_warning_logged = False
+    stall_warning_logged = False
+
+    def warn_if_slow() -> None:
+        nonlocal slow_warning_logged
+        elapsed = time.monotonic() - started
+        if not slow_warning_logged and elapsed >= _HOME_RETENTION_SLOW_SECONDS:
+            slow_warning_logged = True
+            print(f"WARNING: codex-home-retention has run for {elapsed:.0f}s", file=sys.stderr)
+
+    def stalled(_signum: int, _frame: Any) -> None:
+        nonlocal stall_warning_logged
+        if not stall_warning_logged:
+            stall_warning_logged = True
+            print(
+                "WARNING: codex-home-retention made no progress for "
+                f"{_HOME_RETENTION_STALL_SECONDS:.0f}s; continuing",
+                file=sys.stderr,
+            )
+
+    def progress() -> None:
+        nonlocal stall_warning_logged
+        if threading.current_thread() is threading.main_thread() and hasattr(signal, "setitimer"):
+            signal.setitimer(signal.ITIMER_REAL, _HOME_RETENTION_STALL_SECONDS)
+        stall_warning_logged = False
+        warn_if_slow()
+
+    with cleanup_progress.reporting(progress):
+        with _retention_alarm(_HOME_RETENTION_STALL_SECONDS, stalled):
+            return _run_dispatch_retention(**kwargs, deadline=None, home_progress=progress)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     run_apply = args.delete or args.apply
+    incomplete_home_retention = False
+    incomplete_retention = False
     if args.final_checks and run_apply:
         print("--final-checks is only available with --dry-run", file=sys.stderr)
         return 2
@@ -13997,19 +14701,22 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             # Explicit operator runs skip the hourly interval check, but share
             # the full sweep's lock through reconciliation and home removal.
-            payload = _run_dispatch_retention(
+            payload = _run_homes_only_with_watchdog(
                 homes_dir=homes_dir, ledger_dir=ledger_dir,
                 now=dt.datetime.now(dt.timezone.utc),
                 identity_probe=goalflight_ledger.identity_matches,
                 delete=run_apply, include_housekeeping=True, homes_only=True,
                 final_checks=args.final_checks,
-                deadline=None if args.final_checks else pass_started + _SWEEP_TIMEOUT_SECONDS,
             )
+        codex_homes = payload.get("codex_home_maintenance", {})
+        incomplete_home_retention = _report_incomplete_codex_home_retention(
+            codex_homes, mode=payload.get("mode", "dry-run"),
+        )
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True, default=str))
         else:
             print(json.dumps(payload["codex_home_maintenance"], sort_keys=True, default=str))
-        return 0
+        return 1 if incomplete_home_retention else 0
     if run_apply:
         try:
             sweep = run_retention_sweep(
@@ -14027,6 +14734,10 @@ def main(argv: list[str] | None = None) -> int:
             payload = {"schema": SCHEMA, "mode": "skipped", "budget_bytes": DISPATCH_ARTIFACT_BUDGET_BYTES, "skipped": sweep["skipped"]}
             print(f"retention sweep skipped: {sweep['skipped']}", file=sys.stderr)
         else:
+            incomplete_home_retention = _report_incomplete_codex_home_retention(
+                sweep.get("artifacts", {}).get("codex_home_maintenance", {}),
+                mode="apply",
+            )
             if sweep.get("deadline_reached"):
                 skipped = json.dumps(sweep.get("deadline_skipped", []), sort_keys=True)
                 print(f"retention sweep deadline reached; skipped={skipped}", file=sys.stderr)
@@ -14036,6 +14747,15 @@ def main(argv: list[str] | None = None) -> int:
                 "df_delta_bytes": sweep.get("df_delta_bytes"),
                 "timings": sweep.get("timings", {}),
             }
+            incomplete_retention = _report_sweep_errors([
+                *sweep.get("cleanup_errors", []),
+                *payload.get("dispatch_gc", {}).get("errors", []),
+            ])
+            if incomplete_retention:
+                print(
+                    "INCOMPLETE: retention sweep completed with cleanup errors",
+                    file=sys.stderr,
+                )
             df_delta = payload["df_delta_bytes"]
             df_delta_text = (
                 "unknown"
@@ -14129,6 +14849,14 @@ def main(argv: list[str] | None = None) -> int:
             )
             for path in sweep["worktree_gc_removals"]:
                 print(f"retention sweep worktree GC removed: {path}", file=sys.stderr)
+            for repo_report in sweep.get("pool_seat_retirement", {}).get(
+                "repositories", []
+            ):
+                print(
+                    "retention sweep pool seat expiry: "
+                    + json.dumps(repo_report, sort_keys=True),
+                    file=sys.stderr,
+                )
             for error in sweep["cleanup_errors"]:
                 print(f"retention sweep cleanup error: {error}", file=sys.stderr)
             timing_parts = []
@@ -14182,8 +14910,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         for error in archive_errors:
             print(f"retention report remint archive: {error}", file=sys.stderr)
+        incomplete_retention = _report_sweep_errors([
+            *archive_errors, *payload.get("dispatch_gc", {}).get("errors", []),
+        ])
         print(f"retention report scratch: {_format_scratch_summary(payload)}", file=sys.stderr)
         codex_homes = payload.get("codex_home_maintenance", {})
+        incomplete_home_retention = _report_incomplete_codex_home_retention(
+            codex_homes, mode="dry-run",
+        )
         print(
             "retention report Codex homes: "
             f"count={codex_homes.get('home_count', 0)} "
@@ -14239,7 +14973,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"scratch { _format_scratch_summary(payload)}")
         if payload.get("dispatch_gc"):
             print(_format_dispatch_gc_report(payload["dispatch_gc"]), file=sys.stderr)
-    return 0
+    return 1 if incomplete_home_retention or incomplete_retention else 0
 
 if __name__ == "__main__":  # pragma: no cover - exercised by the CLI
     raise SystemExit(main())

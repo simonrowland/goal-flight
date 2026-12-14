@@ -435,23 +435,23 @@ def test_dead_holder_occupying_lease_renders_stale_with_retire_command(
 ) -> None:
     _isolate(monkeypatch, tmp_path)
     root = _git_project(tmp_path, "poisoned")
-    lease = _claim_lease(root, "pm2", _reaped_principal(), "pm2-nonce")
+    lease = _claim_lease(root, "ex2", _reaped_principal(), "ex2-nonce")
     holder = wake.register_lease_holder(
         root,
-        controller_label="pm2",
+        controller_label="ex2",
         lease_nonce=lease.nonce,
     )
     holder.close()
-    _expire_past_dead_holder_margin(root, "pm2")
-    probe_state, _session = sessions.probe_live_session(root, label="pm2")
+    _expire_past_dead_holder_margin(root, "ex2")
+    probe_state, _session = sessions.probe_live_session(root, label="ex2")
     assert probe_state == "dead"
-    assert journal.Journal.open_reader(root).active_lease("pm2") is not None
+    assert journal.Journal.open_reader(root).active_lease("ex2") is not None
     code, text = _run(["--idle-hours", "4"])
     json_code, json_text = _run(["--json"])
     assert code == 0
     assert json_code == 0
     payload = json.loads(json_text)
-    row = _row_for(payload, "pm2")
+    row = _row_for(payload, "ex2")
     assert row["bucket"] == "stale"
     assert row["state"] == "dead"
     assert row["occupies"] is True
@@ -814,16 +814,16 @@ def test_retire_command_project_root_round_trips(
 ) -> None:
     _isolate(monkeypatch, tmp_path)
     root = _git_project(tmp_path, "poisoned")
-    lease = _claim_lease(root, "pm2", _reaped_principal(), "pm2-nonce")
+    lease = _claim_lease(root, "ex2", _reaped_principal(), "ex2-nonce")
     holder = wake.register_lease_holder(
         root,
-        controller_label="pm2",
+        controller_label="ex2",
         lease_nonce=lease.nonce,
     )
     holder.close()
-    _expire_past_dead_holder_margin(root, "pm2")
+    _expire_past_dead_holder_margin(root, "ex2")
     payload = json.loads(_run(["--json"])[1])
-    row = _row_for(payload, "pm2")
+    row = _row_for(payload, "ex2")
     assert row["bucket"] == "stale"
     command = row["retire_command"]
     assert command
@@ -845,7 +845,7 @@ def test_unresolvable_root_renders_unknown_not_path_segment(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _isolate(monkeypatch, tmp_path)
-    root = _project(tmp_path, "simonrowland")
+    root = _project(tmp_path, "exampleuser")
     registered, holder, nonce = _hold_registered_lease(root, "alice", "alice-nonce")
     waiter = _arm_listener(root, "alice", nonce)
     try:
@@ -857,12 +857,12 @@ def test_unresolvable_root_renders_unknown_not_path_segment(
     row = _row_for(payload, "alice")
     assert row["project"] == "unknown"
     assert row["project_root"] is None
-    assert row["project"] != "simonrowland"
-    assert "simonrowland" not in (row["project"] or "")
+    assert row["project"] != "exampleuser"
+    assert "exampleuser" not in (row["project"] or "")
     assert row["retire_command"] is None
     alice_lines = [line for line in table.splitlines() if "alice" in line]
     assert alice_lines
-    assert "simonrowland" not in alice_lines[0].split()[2]
+    assert "exampleuser" not in alice_lines[0].split()[2]
     _assert_no_live_row_carries_retire(payload)
     del registered
 

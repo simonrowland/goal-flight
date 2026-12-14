@@ -1,0 +1,150 @@
+{
+  "schema": "goalflight.remote-ci.config.v2",
+  "paths": {
+    "queue_dir": "/Users/REPLACE/.local/state/goal-flight/remote-ci/projects/sample-sim/spool/requests",
+    "state_dir": "/Users/REPLACE/.local/state/goal-flight/remote-ci/projects/sample-sim/state",
+    "result_dir": "/Users/REPLACE/.local/state/goal-flight/remote-ci/projects/sample-sim/spool/results"
+  },
+  "daemon": {
+    "lock_file": "/Users/REPLACE/.local/state/goal-flight/remote-ci/projects/sample-sim/state/daemon.lock",
+    "pid_file": "/Users/REPLACE/.local/state/goal-flight/remote-ci/projects/sample-sim/state/daemon.pid",
+    "poll_seconds": 1,
+    "result_tail_kib": 64
+  },
+  "boxes": {
+    "example-box-2": {
+      "host": "example-box-2",
+      "expected_hostname": "example-box-2",
+      "python_interpreter": "/opt/homebrew/bin/python3",
+      "p_cores": 28,
+      "token_pool_size": 28,
+      "max_concurrent_seats": 1,
+      "remote_exec": ["ssh", "{host}", "{script}"],
+      "managed_run_directory": "/Users/me/.goal-flight/remote-ci-managed",
+      "env": {
+        "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "SAMPLE_SIM_VENV": "/Users/me/repos/sample-sim/.venv",
+        "SAMPLE_SIM_DOCS_PRIVATE": "/Users/me/repos/sample-sim/docs-private",
+        "SAMPLE_SIM_ENGINES_LOCAL_TOML": "/Users/me/repos/example-data/engines.local.toml",
+        "SAMPLELIB_ROOT": "/Users/me/.cache/sample-sim-engine/samplelib-e975edd",
+        "PYTHONPATH": "/Users/me/.cache/sample-sim-engine/samplelib-e975edd/src",
+        "SAMPLE_SIM_ALPHA_MELTS_BINARY": "/Users/me/repos/example-data/alphamelts/alphamelts-app-2.3.1-macos-arm64/alphamelts2",
+        "SAMPLE_SIM_MAGEMIN_BINARY": "/Users/me/repos/example-data/magemin/bin/MAGEMin",
+        "SAMPLE_SIM_THERMOENGINE_DYLIB_DIR": "/Users/me/lib",
+        "MPLCONFIGDIR": "/Users/me/.cache/sample-sim-engine/matplotlib"
+      },
+      "required_paths": [
+        "${SAMPLE_SIM_VENV}/bin/python",
+        "${SAMPLE_SIM_DOCS_PRIVATE}",
+        "${SAMPLE_SIM_ENGINES_LOCAL_TOML}",
+        "${SAMPLELIB_ROOT}/src",
+        "${SAMPLE_SIM_ALPHA_MELTS_BINARY}",
+        "${SAMPLE_SIM_MAGEMIN_BINARY}",
+        "${SAMPLE_SIM_THERMOENGINE_DYLIB_DIR}",
+        "${MPLCONFIGDIR}"
+      ]
+    },
+    "example-box-3": {
+      "host": "example-box-3",
+      "expected_hostname": "example-box-3",
+      "python_interpreter": "/opt/homebrew/bin/python3",
+      "p_cores": 28,
+      "token_pool_size": 28,
+      "max_concurrent_seats": 0,
+      "remote_exec": ["ssh", "{host}", "{script}"],
+      "managed_run_directory": "/Users/me/.goal-flight/remote-ci-managed",
+      "env": {"PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
+      "required_paths": []
+    }
+  },
+  "repo": "sample-sim",
+  "fallback": "queue",
+  "checkout_basename": "checkout",
+  "base_overlays": [
+    {
+      "kind": "copy",
+      "source": "${SAMPLE_SIM_DOCS_PRIVATE}",
+      "destination": "docs-private"
+    },
+    {
+      "kind": "copy",
+      "source": "${SAMPLE_SIM_ENGINES_LOCAL_TOML}",
+      "destination": "engines/engines.local.toml"
+    },
+    {
+      "kind": "symlink",
+      "source": "${SAMPLE_SIM_VENV}",
+      "destination": ".venv"
+    }
+  ],
+  "environment": {
+    "interpreter": "${SAMPLE_SIM_VENV}/bin/python",
+    "version_probe": ["${SAMPLE_SIM_VENV}/bin/python", "--version"]
+  },
+  "receipt_probes": {
+    "engine_config_sha256": {
+      "command": [
+        "${SAMPLE_SIM_VENV}/bin/python",
+        "-c",
+        "import hashlib,pathlib; print(hashlib.sha256(pathlib.Path('engines/engines.local.toml').read_bytes()).hexdigest())"
+      ],
+      "expected": "6ab51bff7430c64dc1c355fc8e0af3277d101d86a14a4a8d8099b46ca7af0325"
+    },
+    "engine_cache_versions": {
+      "command": [
+        "${SAMPLE_SIM_VENV}/bin/python",
+        "-c",
+        "from simulator.engine_local_config import load_config; cfg = load_config(required=True); print(';'.join(f'{name}={item.cache_version()}' for name, item in sorted(cfg.identities.items())))"
+      ],
+      "expected": "alphamelts=alphamelts2 2.3.1 (path=/Users/me/repos/example-data/alphamelts/alphamelts-app-2.3.1-macos-arm64/alphamelts2 server=example-box-2) (digest=sha256:d91bd8baee106dee03136e7bf16a9e2c6c17d0dda6c978ff1bfd698c0b073a85);magemin=MAGEMin    1.9.6 04/06/2026] (digest=sha256:c94d7bb9bef58fddc9fe738df36c7233e6c4075f4d026bbe21d3bfe9e61ff8be);pysulfsat=1.0.12 (digest=sha256:ed7c4a03e2e03b327e962d83f7f07ebf418c7bb5);thermoengine=thermoengine MELTS 1.0.2 (liq_mod v1.0) (digest=sha256:e7f3f959424820e0ebe712b95b5d66b7a4e23a29b9869dd1e2a484affe409f74);sample_app=1.0.0 (digest=sha256:0159678a8eefb51dfe3f12bb646dc38507a07230)"
+    },
+    "samplelib_module_file": {
+      "command": [
+        "${SAMPLE_SIM_VENV}/bin/python",
+        "-c",
+        "import samplelib; print(samplelib.__file__)"
+      ],
+      "expected": "/Users/me/.cache/sample-sim-engine/samplelib-e975edd/src/samplelib/__init__.py"
+    },
+    "samplelib_tree_commit": {
+      "command": ["git", "-C", "${SAMPLELIB_ROOT}", "rev-parse", "--short=7", "HEAD"],
+      "expected": "e975edd"
+    },
+    "numpy_version": {
+      "command": [
+        "${SAMPLE_SIM_VENV}/bin/python",
+        "-c",
+        "import numpy; print(numpy.__version__)"
+      ],
+      "expected": "1.26.4"
+    }
+  },
+  "admission": {
+    "queue_wait_seconds": 1,
+    "max_wait_seconds": 30
+  },
+  "runner": {
+    "command": ["python3", "-m", "pytest", "-n", "4"],
+    "test_command": ["python3", "-m", "pytest"],
+    "env": {},
+    "timeout_seconds": 7200,
+    "self_cap": 4,
+    "pytest_workers_cap": 4,
+    "self_cap_env": "GOALFLIGHT_REMOTE_CI_SELF_CAP",
+    "base_collection_option": "--continue-on-collection-errors",
+    "heavy_command_ids": [
+      "sample-sim-focused-tests",
+      "sample-sim-sample-tool",
+      "sample-sim-heavy-suite",
+      "sample-sim-module-suite"
+    ]
+  },
+  "selection": {
+    "path_prefixes": ["tests/"],
+    "allowed_options": ["-q", "-v", "--continue-on-collection-errors"],
+    "value_options": ["-k", "-m"],
+    "allowed_option_prefixes": [],
+    "require_selector": true,
+    "max_targeted_files": 20
+  }
+}

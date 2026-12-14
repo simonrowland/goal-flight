@@ -108,7 +108,7 @@ def _isolated_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(D, "_codex_seat_admission_reason", lambda _account: None)
 
 
-def test_read_only_worker_prompt_guides_writable_repo_copies(tmp_path: Path) -> None:
+def test_read_only_worker_prompt_prefers_in_place_reads(tmp_path: Path) -> None:
     prompt_file = tmp_path / "review.md"
     prompt_file.write_text(
         "Review the repository without making changes.\n", encoding="utf-8"
@@ -122,13 +122,21 @@ def test_read_only_worker_prompt_guides_writable_repo_copies(tmp_path: Path) -> 
 
     assert assembled_path
     assembled = Path(assembled_path).read_text(encoding="utf-8")
-    assert (
-        'For a writable repo copy, use a local clone (`git clone -q <repo> '
-        '"$TMPDIR/<name>"`; it hardlinks objects), or copy files with '
-        '`cp -cR <src> "$TMPDIR/<name>"` on APFS and then delete the copied '
-        '`.git` because a worktree\'s `.git` points back to the source repo. '
-        'Avoid plain `cp -R` and `rsync` of the repo.'
-    ) in assembled
+    for phrase in (
+        "Prefer reading another revision in place with",
+        "git -C <seat> show <rev>:<path>",
+        "git -C <seat> diff",
+        "git -C <seat> grep",
+        "git -C <seat> ls-tree",
+        "git -C <repo> rev-parse --is-shallow-repository",
+        "prints `true`, do not clone; read in place or use an APFS clone with `cp -c -R` below.",
+        "When code must run at another commit in a non-shallow repo",
+        "git clone --shared -q --no-hardlinks <repo>",
+        "can break if they are pruned",
+        "cp -c -R <src>",
+    ):
+        assert phrase in assembled, phrase
+    assert "objects are hardlinked" not in assembled
 
 
 def _seat_api(
@@ -167,6 +175,7 @@ def _stub_bash_launch(
     recorded_home: str | None = None,
     recorded_account: str | None = None,
     resolver_account_calls: list[str | None] | None = None,
+    usage_probe_calls: list[tuple] | None = None,
     prompt_file: Path | None = None,
     dashboard_exports: list | None = None,
     real_admission: bool = False,
@@ -182,10 +191,10 @@ def _stub_bash_launch(
         lambda account, **kwargs: True,
     )
     resolved_account = resolved[1]
-    monkeypatch.setattr(
-        D,
-        "_codex_usage_probe_rows",
-        lambda *_args, **_kwargs: (
+    def usage_probe_rows(*probe_args, **probe_kwargs):
+        if usage_probe_calls is not None:
+            usage_probe_calls.append(probe_args)
+        return (
             [
                 {
                     "provider": "codex",
@@ -200,8 +209,9 @@ def _stub_bash_launch(
             ]
             if resolved_account
             else []
-        ),
-    )
+        )
+
+    monkeypatch.setattr(D, "_codex_usage_probe_rows", usage_probe_rows)
     spawn_calls: list[dict] = []
     ledger_calls: list[dict] = []
     ordering: list[str] = []
@@ -518,7 +528,7 @@ def test_bash_launch_uses_project_remote_ci_config_and_grants_its_spool(
 ) -> None:
     project_root = tmp_path
     config_path = project_root / ".goal-flight" / "remote-ci.json"
-    spool = tmp_path / "state" / "remote-ci" / "projects" / "pm2" / "spool"
+    spool = tmp_path / "state" / "remote-ci" / "projects" / "ex2" / "spool"
     config_path.parent.mkdir(parents=True)
     config_path.write_text(json.dumps({"paths": {
         "queue_dir": str(spool / "requests"),
@@ -584,7 +594,10 @@ def test_grok_read_only_build_has_scratch_before_sandbox_and_cleans_refusal(
         D, "_validate_before_side_effects", lambda *_args: dict(account_env)
     )
     monkeypatch.setattr(
-        D, "_resolve_launch_account_env", lambda *_args: dict(account_env)
+        D, "_resolve_account_env", lambda *_args: dict(account_env)
+    )
+    monkeypatch.setattr(
+        D, "_guard_grok_seat_permission_mode", lambda *_args, **_kwargs: None
     )
     monkeypatch.setattr(D, "_validate_os_sandbox_boundary", lambda *_args: None)
     monkeypatch.setattr(D, "_worker_cwd", lambda _args: str(HOST_HOME))
@@ -928,6 +941,46 @@ def test_bash_missing_resolver_does_not_charge_selected_account(
     )
     assert capacity_calls[0]._capacity_account is None
     assert all(call.get("effective_account") is None for call in ledger_calls)
+
+
+def test_bash_launch_reuses_fresh_pin_probe_and_selects_unpinned(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    explicit_probes: list[tuple] = []
+    explicit_home = tmp_path / "routed-home"
+    worker_spawn, _ledger_calls = _stub_bash_launch(
+        monkeypatch,
+        tmp_path,
+        resolved=(str(explicit_home), "routed-seat"),
+        account="routed-seat",
+        dispatch_id="bash-explicit-pin-no-probe",
+        usage_probe_calls=explicit_probes,
+    )
+    assert worker_spawn["env"]["CODEX_HOME"] == str(explicit_home)
+    assert explicit_probes == [("routed-seat",), ("routed-seat",)]
+
+    monkeypatch.setattr(
+        D, "select_codex_account", lambda **_kwargs: ("healthy-seat", [])
+    )
+    unpinned_probes: list[tuple] = []
+    unpinned_dispatch_id = "bash-unpinned-account-selected"
+    unpinned_home = D._codex_dispatch_homes_dir() / unpinned_dispatch_id
+    capacity_calls: list[argparse.Namespace] = []
+    resolved_accounts: list[str | None] = []
+    worker_spawn, _ledger_calls = _stub_bash_launch(
+        monkeypatch,
+        tmp_path,
+        resolved=(str(unpinned_home), "healthy-seat"),
+        dispatch_id=unpinned_dispatch_id,
+        capacity_calls=capacity_calls,
+        resolver_account_calls=resolved_accounts,
+        usage_probe_calls=unpinned_probes,
+    )
+    assert capacity_calls[0]._capacity_account == "healthy-seat"
+    assert resolved_accounts == ["healthy-seat"]
+    assert worker_spawn["env"]["CODEX_HOME"] == str(unpinned_home)
+    assert ("healthy-seat",) in unpinned_probes
 
 
 def test_bash_missing_optional_library_keeps_host_home_default(
@@ -1369,6 +1422,7 @@ def _run_acp_to_spawn_failure(
     post_capacity_hook=None,
     capacity_lease_id: str | None = None,
     expect_post_capacity_refusal: bool = False,
+    expected_resolve_account: str | None = None,
     api_missing: bool = False,
     recorded_home: str | None = None,
     recorded_account: str | None = None,
@@ -1548,7 +1602,7 @@ def _run_acp_to_spawn_failure(
     if expect_post_capacity_refusal:
         assert "ledger:starting" not in ordering
         assert "spawn" not in ordering
-        assert ordering.index("capacity") < len(ordering)
+        assert "capacity" in ordering
         return cfg, captured, cleanups
     if expect_home_refusal:
         assert "spawn" not in ordering
@@ -1572,16 +1626,18 @@ def _run_acp_to_spawn_failure(
     if expect_pre_resolve:
         assert ordering.index("resolve") < ordering.index("capacity")
     assert ordering.index("ledger:starting") < ordering.index("spawn")
-    expected_resolve_account = (
-        account
-        if getattr(cfg, "_codex_account_pre_resolved", False) and account
-        else (
-            None
-            if getattr(cfg, "_codex_account_pre_resolved", False)
-            else getattr(cfg, "_codex_selected_account", None) or account
+    resolver_account = expected_resolve_account
+    if resolver_account is None:
+        resolver_account = (
+            account
+            if getattr(cfg, "_codex_account_pre_resolved", False) and account
+            else (
+                None
+                if getattr(cfg, "_codex_account_pre_resolved", False)
+                else getattr(cfg, "_codex_selected_account", None) or account
+            )
         )
-    )
-    assert resolve_accounts == ([expected_resolve_account] if expect_resolve else [])
+    assert resolve_accounts == ([resolver_account] if expect_resolve else [])
     return cfg, captured, cleanups
 
 
@@ -1601,14 +1657,18 @@ def test_acp_rebuilds_spawn_env_and_writes_truthful_accounts(
     cfg, captured, cleanups = _run_acp_to_spawn_failure(
         monkeypatch,
         tmp_path,
-        resolved=(str(home), "seat-c"),
+        resolved=(str(home), "explicit-seat"),
         account="explicit-seat",
         request_envelope=request_envelope,
     )
-    assert captured == {"BASE": "captured", "CODEX_HOME": str(home)}
+    occupancy_fd = "GOALFLIGHT_OCCUPANCY_LOCK_FD"
+    assert captured["BASE"] == "captured"
+    assert captured["CODEX_HOME"] == str(home)
+    assert captured[occupancy_fd].isdigit()
+    assert set(captured) == {"BASE", "CODEX_HOME", occupancy_fd}
     record = json.loads(L.record_path(cfg.dispatch_id).read_text(encoding="utf-8"))
     assert record["account"] == "explicit-seat"
-    assert record["effective_account"] == "seat-c"
+    assert record["effective_account"] == "explicit-seat"
     assert record["request_envelope"] == request_envelope
     assert cleanups == []
 
@@ -1855,6 +1915,7 @@ def test_acp_capacity_request_keeps_pinned_account_and_model(
         account="explicit-account",
         capacity_calls=capacity_calls,
         model="gpt-5.6-luna",
+        api_missing=True,
     )
     assert capacity_calls[0].account == "explicit-account"
     assert capacity_calls[0].model == "gpt-5.6-luna"
@@ -1936,7 +1997,9 @@ def test_acp_post_capacity_revalidation_refuses_newly_walled_pinned_account(
 
     assert captured == {}
     assert cleanups == []
-    assert not L.record_path(cfg.dispatch_id).exists()
+    record = json.loads(L.record_path(cfg.dispatch_id).read_text(encoding="utf-8"))
+    assert record["state"] == "failed"
+    assert not record.get("worker_pid")
     assert C.load_state().get("leases") == {}
 
 
@@ -2028,13 +2091,13 @@ def test_post_capacity_failover_rebinds_pre_resolved_account_without_reacquire(
     assert journal_row["effective_account"] == "new-seat"
 
 
-def test_acp_pinned_resolution_refusal_leaves_no_admission_state(
+def test_acp_pinned_resolution_failure_stops_before_spawn(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     cfg = _acp_cfg(tmp_path, account="explicit-account")
 
-    with pytest.raises(D.DispatchUsageError, match="explicit pin refusal"):
+    with pytest.raises(D.DispatchUsageError, match="snapshot build failed"):
         _run_acp_to_spawn_failure(
             monkeypatch,
             tmp_path,
@@ -2043,8 +2106,81 @@ def test_acp_pinned_resolution_refusal_leaves_no_admission_state(
             resolver_error=D.DispatchUsageError("explicit pin refusal"),
         )
 
-    assert not L.record_path(cfg.dispatch_id).exists()
     assert C.load_state().get("leases") == {}
+
+
+def test_post_capacity_revalidation_refuses_wall_for_explicit_pin(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg = SimpleNamespace(agent="codex", account="pinned-seat", model=None)
+    probes: list[tuple] = []
+
+    def record_probe(*args, **_kwargs):
+        probes.append(args)
+        return [
+            {
+                "provider": "codex",
+                "account": "pinned-seat",
+                "remaining": "0%",
+                "flags": ["walled"],
+                "evidence": {
+                    "probe": {"state": "walled", "observed_at": time.time()}
+                },
+            }
+        ]
+
+    monkeypatch.setattr(
+        D,
+        "_codex_usage_probe_rows",
+        record_probe,
+    )
+    monkeypatch.setattr(D, "_account_quota_blocked", lambda *_a, **_k: False)
+    with pytest.raises(D.DispatchUsageError, match="quota-walled"):
+        D.revalidate_codex_account_after_capacity(
+            cfg,
+            project_root=tmp_path,
+            dispatch_id="explicit-post-capacity-pin",
+        )
+    assert probes == [("pinned-seat",)]
+    assert cfg._codex_post_capacity_pinned_refusal is True
+
+
+def test_post_capacity_revalidation_refuses_wall_for_resume_account(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg = SimpleNamespace(
+        agent="codex",
+        account=None,
+        parent_dispatch_id="parent-dispatch",
+        model=None,
+        _codex_resume_pre_resolved={"account": "resume-seat", "home": None},
+    )
+    monkeypatch.setattr(
+        D,
+        "_codex_usage_probe_rows",
+        lambda *_args, **_kwargs: [
+            {
+                "provider": "codex",
+                "account": "resume-seat",
+                "remaining": "0%",
+                "flags": ["walled"],
+                "evidence": {
+                    "probe": {"state": "walled", "observed_at": time.time()}
+                },
+            }
+        ],
+    )
+    monkeypatch.setattr(D, "_account_quota_blocked", lambda *_a, **_k: False)
+
+    with pytest.raises(D.DispatchUsageError, match="quota-walled"):
+        D.revalidate_codex_account_after_capacity(
+            cfg,
+            project_root=tmp_path,
+            dispatch_id="post-capacity-resume-wall",
+        )
+    assert cfg._codex_post_capacity_pinned_refusal is True
 
 
 @pytest.mark.parametrize(
@@ -2124,8 +2260,8 @@ def test_acp_grok_selection_reaches_capacity_before_spawn(
 def test_acp_capacity_uses_selected_account_before_home_resolution(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    home = tmp_path / "selected-home"
-    home.mkdir()
+    dispatch_id = "acp-seat-codex-acp-fallback"
+    home = D._codex_dispatch_homes_dir() / dispatch_id
     monkeypatch.setattr(D, "_configured_account_names", lambda engine: ["healthy"])
     monkeypatch.setattr(
         D,
@@ -2149,6 +2285,8 @@ def test_acp_capacity_uses_selected_account_before_home_resolution(
         resolved=(str(home), "healthy"),
         account=None,
         capacity_calls=capacity_calls,
+        dispatch_id=dispatch_id,
+        expected_resolve_account="healthy",
     )
     assert cfg._codex_selected_account == "healthy"
     assert capacity_calls[0].account == "healthy"
@@ -2158,8 +2296,8 @@ def test_acp_capacity_uses_selected_account_before_home_resolution(
 def test_acp_resolver_only_account_reaches_capacity_before_spawn(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    home = tmp_path / "resolver-only-home"
-    home.mkdir()
+    dispatch_id = "acp-seat-codex-acp-fallback"
+    home = D._codex_dispatch_homes_dir() / dispatch_id
     monkeypatch.setattr(
         D,
         "_codex_usage_probe_says_usable",
@@ -2173,6 +2311,7 @@ def test_acp_resolver_only_account_reaches_capacity_before_spawn(
         account=None,
         capacity_calls=capacity_calls,
         model="gpt-5.6-luna",
+        dispatch_id=dispatch_id,
     )
     assert cfg._codex_account_pre_resolved is True
     assert cfg._codex_selected_account == "resolver-only"

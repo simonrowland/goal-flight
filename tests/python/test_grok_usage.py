@@ -403,11 +403,11 @@ def test_identity_is_emitted_from_auth_user_id_without_the_token(
     record = grok.read_usage(
         auth_path=_auth(tmp_path, user_id="acct-11111111-aaaa"),
         fetcher=lambda url, timeout: {"config": {"creditUsagePercent": 4.0}},
-        account="simon",
+        account="alex",
     )
     assert record["ok"] is True
     assert record["identity"] == "acct-11111111-aaaa"
-    assert record["account"] == "simon"
+    assert record["account"] == "alex"
     dumped = json.dumps(record)
     assert SECRET not in dumped
     assert "key" not in record

@@ -14,7 +14,7 @@
   "boxes": {
     "example-box-1": {
       "host": "example-box-1",
-      "expected_hostname": "Example-Box-1",
+      "expected_hostname": "example-box-1",
       "python_interpreter": "/opt/homebrew/bin/python3",
       "p_cores": 28,
       "token_pool_size": 28,
@@ -24,9 +24,9 @@
       "env": {},
       "required_paths": []
     },
-    "example-box": {
-      "host": "example-box",
-      "expected_hostname": "example-box",
+    "example-box-2": {
+      "host": "example-box-2",
+      "expected_hostname": "example-box-2",
       "python_interpreter": "/opt/homebrew/bin/python3",
       "p_cores": 28,
       "token_pool_size": 28,
@@ -38,7 +38,7 @@
     },
     "example-box-3": {
       "host": "example-box-3",
-      "expected_hostname": "Example-Box-3",
+      "expected_hostname": "example-box-3",
       "python_interpreter": "/opt/homebrew/bin/python3",
       "p_cores": 28,
       "token_pool_size": 28,

@@ -1968,7 +1968,7 @@ def test_terminal_projection_keeps_explicit_owner_when_retired_during_projection
     assert [str(row["stream_id"]) for row in pending.items] == []
 
 
-def test_battery_transient_throttle_fixture_is_addressed_and_wakes_owner(
+def test_sample_tool_transient_throttle_fixture_is_addressed_and_wakes_owner(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1976,10 +1976,10 @@ def test_battery_transient_throttle_fixture_is_addressed_and_wakes_owner(
     project = tmp_path / "sample-tool-v2"
     project.mkdir()
     authority = journal.open_or_create_journal(project)
-    owner = _claim(authority, "battery-engine")
-    _claim(authority, "battery-bugs")
-    _claim(authority, "battery-main")
-    dispatch_id = "synthetic-battery-throttle"
+    owner = _claim(authority, "sample-tool-engine")
+    _claim(authority, "sample-tool-bugs")
+    _claim(authority, "sample-tool-main")
+    dispatch_id = "synthetic-sample-tool-throttle"
     record_path = ledger.record_path(dispatch_id)
     record_path.parent.mkdir(parents=True, exist_ok=True)
     record_path.write_text(
@@ -1989,14 +1989,14 @@ def test_battery_transient_throttle_fixture_is_addressed_and_wakes_owner(
                 "project_root": str(project.resolve()),
                 "state": "transient_throttle",
                 "terminal_state": "transient_throttle",
-                "controller_label": "battery-engine",
+                "controller_label": "sample-tool-engine",
             }
         ),
         encoding="utf-8",
     )
     prepared = authority.prepare_attempt(
         dispatch_id,
-        owner_controller_label="battery-engine",
+        owner_controller_label="sample-tool-engine",
     )
     assert prepared.committed and prepared.value is not None
     committed = authority.commit_terminal(
@@ -2011,7 +2011,7 @@ def test_battery_transient_throttle_fixture_is_addressed_and_wakes_owner(
     assert envelope["type"] == "blocked"
     assert envelope["addressee"] == {
         "kind": "controller",
-        "label": "battery-engine",
+        "label": "sample-tool-engine",
         "project_root": str(project.resolve()),
     }
     rows = authority.read_all(
@@ -2019,25 +2019,25 @@ def test_battery_transient_throttle_fixture_is_addressed_and_wakes_owner(
         (dispatch_id,),
     )
     assert [(row["recipient_label"], row["event_type"], row["wake_class"]) for row in rows] == [
-        ("battery-engine", "blocked", "waking")
+        ("sample-tool-engine", "blocked", "waking")
     ]
-    pending = authority.cursor_peek("battery-engine", nonce=owner.nonce)
+    pending = authority.cursor_peek("sample-tool-engine", nonce=owner.nonce)
     assert [str(row["stream_id"]) for row in pending.items] == [dispatch_id]
 
 
-def test_unregistered_example_sim_owner_does_not_fan_out(
+def test_unregistered_sample_sim_owner_does_not_fan_out(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _set_state_env(monkeypatch, tmp_path)
-    project = tmp_path / "example-sim-engine"
+    project = tmp_path / "sample-sim-engine"
     project.mkdir()
     authority = journal.open_or_create_journal(project)
-    _claim(authority, "example-sim-physics")
-    _claim(authority, "example-sim-bugs")
-    _claim(authority, "example-sim-train")
-    dispatch_id = "synthetic-example-sim-prelaunch"
+    _claim(authority, "sample-sim-physics")
+    _claim(authority, "sample-sim-bugs")
+    _claim(authority, "sample-sim-train")
+    dispatch_id = "synthetic-sample-sim-prelaunch"
     record_path = ledger.record_path(dispatch_id)
     record_path.parent.mkdir(parents=True, exist_ok=True)
     record_path.write_text(
@@ -2047,14 +2047,14 @@ def test_unregistered_example_sim_owner_does_not_fan_out(
                 "project_root": str(project.resolve()),
                 "state": "blocked_os_sandbox",
                 "terminal_state": "blocked_os_sandbox",
-                "controller_label": "example-sim-engine",
+                "controller_label": "sample-sim-engine",
             }
         ),
         encoding="utf-8",
     )
     prepared = authority.prepare_attempt(
         dispatch_id,
-        owner_controller_label="example-sim-engine",
+        owner_controller_label="sample-sim-engine",
     )
     assert prepared.committed and prepared.value is not None
     committed = authority.commit_terminal(
@@ -2066,12 +2066,12 @@ def test_unregistered_example_sim_owner_does_not_fan_out(
 
     assert len(authority.project_terminal_outbox(messages_dir=tmp_path / "messages")) == 1
     envelope = messages.read_envelopes(tmp_path / "messages" / f"{dispatch_id}.jsonl")[0]
-    assert envelope["addressee"]["label"] == "example-sim-engine"
+    assert envelope["addressee"]["label"] == "sample-sim-engine"
     rows = authority.read_all(
         "SELECT recipient_label FROM delivery_events WHERE stream_id = ? AND withdrawn_at IS NULL",
         (dispatch_id,),
     )
-    assert [str(row["recipient_label"]) for row in rows] == ["example-sim-engine"]
+    assert [str(row["recipient_label"]) for row in rows] == ["sample-sim-engine"]
     assert "GOALFLIGHT-UNROUTABLE" in capsys.readouterr().err
 
 

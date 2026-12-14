@@ -15,6 +15,7 @@ import logging
 import math
 import os
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -43,6 +44,7 @@ from goalflight_dispatch_paths import (
 )
 import goalflight_ledger
 import goalflight_journal
+from goalflight_seat_cow import _POPULATION_GIT_CONFIG
 import goalflight_subprocess
 import goalflight_task
 
@@ -79,12 +81,36 @@ SEAT_NOTES_NAMESPACE = ".goal-flight/seat"
 # NEVER lower this default to "shape" concurrency -- that is what made 4 behave
 # as a worker cap.
 DEFAULT_WORKTREE_SEATS = 15
+POOL_SEAT_RETIREMENT_AGE_SECONDS = 6 * 60 * 60
 WORKTREE_SEAT_PREFIX = "wt-"
 CAPTIVE_SEAT_PREFIX = "s-"
 SEAT_BRANCH_PREFIX = "seat"  # legacy branch prefix, retained for readers
 WORKTREE_BRANCH_PREFIX = "worktree"
 QUARANTINE_REF_PREFIX = "goalflight/quarantine"
 KEEP_REF_PREFIX = "goalflight/keep"
+
+def _keep_ref_under(repo: Path, dispatch_id: str, leaf: str, *, deadline: float | None = None) -> str:
+    """Name a keep ref for <dispatch_id> without a directory/file ref collision.
+
+    Pins live at refs/<prefix>/<id>/<leaf>. Older code also wrote a PLAIN ref at refs/<prefix>/<id>, and git cannot
+    create a ref *under* an existing ref ("'.../<id>' exists; cannot create '.../<id>/head-...'"), which failed every
+    seat recycle for that dispatch id (project-a s-210, 2026-12-13; thousands of plain keep refs exist). When the plain
+    ref exists, use the sibling name refs/<prefix>/<id>.<leaf>. Both forms sit under refs/<prefix>/, which is what
+    readers scan; resume uses the recorded full ref name. The probe is bounded by the caller's deadline.
+    """
+    plain = f"refs/{KEEP_REF_PREFIX}/{dispatch_id}"
+    probe = _git_proc(
+        repo, "show-ref", "--verify", "--quiet", plain,
+        timeout=_deadline_timeout(deadline, cap=10.0), deadline=deadline,
+    )
+    if probe is not None and probe.returncode == 0:
+        return f"{plain}.{leaf}"
+    return f"{plain}/{leaf}"
+
+
+def _keep_head_ref(repo: Path, dispatch_id: str, stamp: str, head: str) -> str:
+    return _keep_ref_under(repo, dispatch_id, f"head-{stamp}-{head[:12]}")
+
 READ_ONLY_WORKTREE_DIR = ".goalflight-readonly"
 READ_ONLY_WORKTREE_QUARANTINE_DIR = ".goalflight-readonly-quarantine"
 READ_ONLY_WORKTREE_KEEP = 4
@@ -96,16 +122,16 @@ WORKTREE_COMPLETE_RETENTION_GRACE_S_ENV = (
 )
 DEFAULT_WORKTREE_COMPLETE_RETENTION_GRACE_S = 2 * 60 * 60
 READ_ONLY_GIT_TIMEOUT_S = 30.0
-# A clean sample-project seat at load ~48-51 took 39.5 s wall for 4.5 s USER +
+# A clean sample-sim seat at load ~48-51 took 39.5 s wall for 4.5 s USER +
 # 5.3 s SYS; the wall/CPU ratio is 4.03, mostly filesystem wait. Use that
 # measured ratio for the one status retry instead of relying on the 60 s first
 # attempt's 1.5x margin at this load.
 READ_ONLY_GIT_STATUS_RETRY_RATIO = 39.5 / (4.5 + 5.3)
-# A full detached checkout can touch thousands of files (pm2 is about 5,100
+# A full detached checkout can touch thousands of files (ex2 is about 5,100
 # files / 213 MB); allow five minutes for population under host load while
 # keeping metadata probes on READ_ONLY_GIT_TIMEOUT_S.
 READ_ONLY_POPULATION_TIMEOUT_S = 300.0
-# A forced checkout from sample-repo 6e5dfdc to 44630f5d in a scratch CoW copy with
+# A forced checkout from sample-loop 6e5dfdc to 44630f5d in a scratch CoW copy with
 # 21,065 tracked paths took 0.383 s wall / 1.004 s aggregate child CPU at load
 # 57.69/63.83/57.79. A 60x wall margin is 22.98 s, rounded up to this 30 s
 # reset-step budget.
@@ -118,7 +144,7 @@ PIN_RESERVE_S = 10.0
 # and one retry per status at 60 s * 4.03 = 241.8 s. The shared per-seat probe
 # allowance is therefore 965.4 s, rounded to 966 s; the new 3 s identity
 # preflight raises it to 968.4 s, rounded to 969 s. Retries draw from it rather
-# than chaining fresh budgets. The sample-project walk took 0.4 s at load 45.
+# than chaining fresh budgets. The sample-sim walk took 0.4 s at load 45.
 SEAT_PREPARATION_PROBE_TIMEOUT_S = 3.0
 SEAT_PREPARATION_STATUS_PROBE_TIMEOUT_S = 60.0
 SEAT_PREPARATION_PROBE_TOTAL_TIMEOUT_S = 969.0
@@ -131,7 +157,7 @@ SEAT_PREPARATION_PROBE_TOTAL_TIMEOUT_S = 969.0
 READ_ONLY_REAP_TIMEOUT_S = 30.0
 # The host-wide cwd census was measured at roughly one second for thousands of
 # process rows under heavy load. Keep a 30x margin while bounding seat recovery;
-# recursive lsof +D scans have different costs and do not inform this budget.
+# recursive directory scans have different costs and do not inform this budget.
 PROCESS_CWD_SNAPSHOT_TIMEOUT_S = 30.0
 # After ssh -O exit or TERM, a cwd census can still see the mux until it
 # reaps. A survivor past this bound stays a refusal.
@@ -183,7 +209,9 @@ _SAFE_RING_LABEL = re.compile(r"[A-Za-z0-9._-]+")
 
 
 def _deadline_timeout(deadline: float | None, *, cap: float = READ_ONLY_GIT_TIMEOUT_S) -> float | None:
-    """Return one bounded Git timeout from an absolute transaction deadline."""
+    """Return the Git timeout, or None for an explicitly unbounded deadline."""
+    if deadline == float("inf"):
+        return None
     if deadline is None:
         return cap
     return max(0.0, min(cap, deadline - time.monotonic()))
@@ -221,6 +249,94 @@ _GIT_WORKTREE_TARGET_COMMANDS = frozenset({"add", "lock", "move", "remove", "unl
 
 class WorktreeSeatError(RuntimeError):
     """Base error for managed worktree acquisition (legacy class name)."""
+
+
+class SeatPreparationDeadlineExceeded(WorktreeSeatError):
+    """Preparation exhausted its retries before creating a worker."""
+
+    prefix = "seat preparation deadline exhausted: "
+
+
+def _is_seat_preparation_timeout(error: BaseException) -> bool:
+    if isinstance(error, goalflight_subprocess.ProcessGroupTerminationUncertain):
+        return False
+    if isinstance(error, subprocess.TimeoutExpired):
+        return True
+    if isinstance(error, TimeoutError) and str(error) == "copy-on-write deadline expired":
+        return True
+    if not isinstance(error, WorktreeSeatError):
+        return False
+    detail = str(error)
+    if isinstance(error, WorktreeSeatUnavailable) or detail.startswith((
+        "cannot remint worktree ", "sparse setup failed and full-seat rollback failed:"
+    )):
+        return error.__cause__ is not None and _is_seat_preparation_timeout(error.__cause__)
+    return (
+        detail.endswith(("git command timed out", "worktree Git metadata check timed out"))
+        or "not started: its shared deadline expired" in detail
+        or ("not started: the shared " in detail and "deadline expired because" in detail)
+        or ("not started:" in detail and "consumed the shared budget below" in detail)
+        or "probe skipped: shared seat-preparation probe budget" in detail
+    )
+
+
+# Leave room for rollback and for the launchers to publish and relay the refusal.
+_SEAT_CLEANUP_RESERVE_S = 15.0
+_SEAT_MIN_ATTEMPT_S = 1.0
+_seat_operation_deadline: ContextVar[float | None] = ContextVar(
+    "seat_operation_deadline", default=None
+)
+
+
+def _cap_seat_deadline(deadline: float | None = None) -> float | None:
+    outer = _seat_operation_deadline.get()
+    if outer is None:
+        return deadline
+    return outer if deadline is None else min(deadline, outer)
+
+
+@contextmanager
+def _seat_deadline_scope(deadline: float | None):
+    token = _seat_operation_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        _seat_operation_deadline.reset(token)
+
+
+@contextmanager
+def _seat_cleanup_budget():
+    deadline = _seat_operation_deadline.get()
+    with _seat_deadline_scope(
+        None if deadline is None else deadline + _SEAT_CLEANUP_RESERVE_S - 2.0
+    ):
+        yield
+
+
+def _seat_attempt_fits(delay: float = 0.0) -> bool:
+    deadline = _seat_operation_deadline.get()
+    return deadline is None or time.monotonic() + delay + _SEAT_MIN_ATTEMPT_S < deadline
+
+
+def _retry_seat_preparation(prepare, *, cleanup=None):
+    if not _seat_attempt_fits():
+        raise SeatPreparationDeadlineExceeded(
+            SeatPreparationDeadlineExceeded.prefix + "too little time before launch deadline"
+        )
+    for attempt, backoff in enumerate((1, 3, None)):
+        try:
+            return prepare(attempt)
+        except Exception as exc:
+            if not _is_seat_preparation_timeout(exc):
+                raise
+            if cleanup is not None:
+                with _seat_cleanup_budget():
+                    cleanup()
+            if backoff is None or not _seat_attempt_fits(backoff):
+                raise SeatPreparationDeadlineExceeded(
+                    SeatPreparationDeadlineExceeded.prefix + str(exc)
+                ) from exc
+            time.sleep(backoff)
 
 
 @contextmanager
@@ -268,6 +384,10 @@ def _seat_preparation_slot():
             )
             reported_ahead = ahead
             reported_at = now
+        if not _seat_attempt_fits():
+            raise SeatPreparationDeadlineExceeded(
+                SeatPreparationDeadlineExceeded.prefix + "waiting for a seat-preparation slot"
+            )
         time.sleep(0.25)
 
 
@@ -277,15 +397,29 @@ def _seat_preparation_guard(*deadline_names: str):
     def decorate(function):
         @functools.wraps(function)
         def guarded(*args, **kwargs):
-            waiting_started = time.monotonic()
-            with _seat_preparation_slot():
-                waited = time.monotonic() - waiting_started
-                if waited:
-                    for name in deadline_names:
-                        deadline = kwargs.get(name)
-                        if deadline is not None and deadline > 0:
-                            kwargs[name] = deadline + waited
-                return function(*args, **kwargs)
+            launch_deadline = kwargs.pop("_launch_deadline", None)
+            operation_deadline = (
+                None if launch_deadline is None else launch_deadline - _SEAT_CLEANUP_RESERVE_S
+            )
+            with _seat_deadline_scope(operation_deadline):
+                waiting_started = time.monotonic()
+                with _seat_preparation_slot():
+                    if not _seat_attempt_fits():
+                        raise SeatPreparationDeadlineExceeded(
+                            SeatPreparationDeadlineExceeded.prefix
+                            + "too little time after waiting for a seat-preparation slot"
+                        )
+                    waited = time.monotonic() - waiting_started
+                    if waited:
+                        for name in deadline_names:
+                            deadline = kwargs.get(name)
+                            if deadline is not None and deadline > 0:
+                                kwargs[name] = deadline + waited
+                    if operation_deadline is not None and kwargs.get("capacity_deadline") != 0:
+                        kwargs["capacity_deadline"] = _cap_seat_deadline(
+                            kwargs.get("capacity_deadline")
+                        )
+                    return function(*args, **kwargs)
 
         return guarded
 
@@ -373,6 +507,14 @@ class WorktreeSeatResetRefused(WorktreeSeatError):
         self.skipped_slots = tuple(skipped_slots)
 
 
+class WorktreeSeatPayloadMoveRefused(WorktreeSeatResetRefused):
+    """Raised when an all-or-nothing seat payload move cannot complete."""
+
+    def __init__(self, message: str, *, rollback_errors: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.rollback_errors = tuple(rollback_errors)
+
+
 def _reset_checkout_kwargs(
     deadline: float | None,
     *,
@@ -380,7 +522,10 @@ def _reset_checkout_kwargs(
     population: bool = False,
 ) -> dict[str, float | bool]:
     remaining = None if deadline is None else deadline - time.monotonic()
-    if remaining is not None and remaining < SEAT_RESET_GIT_TIMEOUT_S:
+    if (
+        remaining is not None and remaining < SEAT_RESET_GIT_TIMEOUT_S
+        and deadline != _seat_operation_deadline.get()
+    ):
         raise WorktreeSeatResetRefused(
             f"reset checkout not started: {consumed_step} consumed the shared "
             f"budget below its {SEAT_RESET_GIT_TIMEOUT_S:.1f}s floor "
@@ -721,6 +866,19 @@ def _cow_profile_pattern(project_root: Path) -> str:
     return pattern
 
 
+def _cow_population_failure(worktree_path: Path, reason: object) -> WorktreeSeatUnavailable:
+    return WorktreeSeatUnavailable(
+        f"CoW-only population failed for {worktree_path} (cow_required): {reason}",
+        seat_name=worktree_path.name,
+        reason="cow_required",
+        skipped_slots=((worktree_path.name, "cow_required"),),
+    )
+
+
+def _cow_clone_refused(reason: str | None) -> bool:
+    return bool(reason and reason.startswith(("filesystem-not-apfs", "clonefile-unsupported:", "clonefile-failed:")))
+
+
 def _remint_cow_flag_path() -> Path:
     return Path.home() / ".goal-flight" / "remint-cow.flag"
 
@@ -737,38 +895,48 @@ def _plain_checkout_forbidden(
         )
 
 
+_CowPlan = tuple[bool, str | None, str | None]
+
+
+_NO_COW_TEMPLATE = "no-template: run refresh-seat-cow-templates"
+
+
 def _cow_prepare_outside_locks(
     project_root: Path, base_commit: str, *, deadline: float | None = None,
     pass_fds: tuple[int, ...] = (), require_cow: bool = False,
-) -> tuple[bool, str | None, str | None]:
-    """Prepare a CoW template before taking pool allocation locks."""
+) -> _CowPlan:
+    """Check the published template before taking pool allocation locks."""
     if not require_cow and not seat_cow_enabled(project_root):
         return False, None, None
+    deadline = _cap_seat_deadline(deadline)
     pattern = _cow_profile_pattern(project_root)
     import goalflight_seat_cow as cow
+    if require_cow and _remint_cow_flag_path().is_file():
+        deadline = _cap_seat_deadline(time.monotonic() + cow._TEMPLATE_BUILD_FLAGGED_TIMEOUT_S)
 
     try:
         deadline_kwargs = (
             {"deadline": deadline, "pass_fds": pass_fds}
             if deadline is not None else {}
         )
-        reason = cow.prepare_for_new_seat(
+        generation = cow.open_usable_generation(
             project_root, base_commit=base_commit, pattern=pattern,
-            force_refresh=require_cow,
             **deadline_kwargs,
         )
-        if require_cow:
-            generation = cow.open_usable_generation(
-                project_root, base_commit=base_commit, pattern=pattern,
-                **deadline_kwargs,
-            )
-            exact = generation is not None and generation.commit == base_commit
-            if generation is not None:
-                generation.release()
-            if reason == "conversion:template-attributes" and exact:
-                reason = None
-            elif not exact and reason is None:
-                reason = "template-build-failed: exact base generation unavailable"
+        if generation is None:
+            supported, reason, _ = cow.clonefile_support(project_root)
+            if supported:
+                reason = _NO_COW_TEMPLATE
+                if not require_cow:
+                    cow._checkout_config(project_root, **deadline_kwargs)
+                    cow._checkout_attributes(project_root, base_commit, **deadline_kwargs)
+            else:
+                reason = reason or "filesystem-not-apfs"
+        else:
+            generation.release()
+            reason = None
+    except cow.CowFallback as exc:
+        reason = exc.reason
     except goalflight_subprocess.ProcessGroupTerminationUncertain:
         raise
     except Exception as exc:
@@ -776,7 +944,13 @@ def _cow_prepare_outside_locks(
             f"goalflight seat cow: {project_root}: template preparation failed: {exc}",
             file=sys.stderr,
         )
-        return True, f"template-build-failed: {exc}", pattern
+        reason = f"template-build-failed: {exc}"
+
+    if _cow_clone_refused(reason) or (require_cow and reason is not None):
+        raise WorktreeSeatUnavailable(
+            f"retryable CoW-only preparation failed for {project_root}: {reason}",
+            reason="cow_required",
+        )
     return True, reason, pattern
 
 
@@ -877,7 +1051,7 @@ def _exclude_managed_worktrees(
     pattern = "/" + managed_root.relative_to(project_root).as_posix().rstrip("/") + "/"
 
     def git_timeout() -> float | None:
-        if deadline is None:
+        if deadline is None or deadline == float("inf"):
             return timeout
         remaining = _deadline_timeout(deadline)
         return remaining if timeout is None else min(timeout, remaining)
@@ -1359,6 +1533,7 @@ def _git_identity(
         result = goalflight_subprocess.run_with_deadline(
             [
                 "git",
+                *_POPULATION_GIT_CONFIG,
                 "-C",
                 str(cwd),
                 "rev-parse",
@@ -1372,6 +1547,7 @@ def _git_identity(
             errors="replace",
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=_seat_git_env(cwd, None),
             check=False,
             timeout=timeout,
             deadline=deadline,
@@ -1450,6 +1626,8 @@ def guard_worktree_mutation(
     else:
         return None
 
+    if deadline == float("inf"):
+        deadline = None
     if deadline is not None:
         remaining = _deadline_timeout(deadline)
         timeout = remaining if timeout is None else min(timeout, remaining)
@@ -1473,21 +1651,22 @@ def guard_worktree_mutation(
     )
     if source is None:
         return f"refusing git {' '.join(args)}: cannot verify repository identity"
+    if command == "worktree" and source[2] != os.path.realpath(str(cwd)):
+        return f"refusing git {' '.join(args)}: {cwd} is not the Git worktree root"
     if command != "worktree":
         if source[0] == source[1]:
             # update-ref intentionally writes refs in the repository from its
             # root (for keep refs and pinning). A hollow linked-worktree path
             # can resolve to that same repository, so allow this command only
             # when the caller's path is the resolved worktree root.
-            if (
-                command == "update-ref"
-                and os.path.realpath(str(cwd)) == source[2]
-            ):
+            if command == "update-ref" and os.path.realpath(str(cwd)) == source[2]:
                 return None
             return (
                 f"refusing git {' '.join(args)}: target {source[2]} is the "
                 "repository main worktree"
             )
+        if source[2] != os.path.realpath(str(cwd)):
+            return f"refusing git {' '.join(args)}: {cwd} is not the Git worktree root"
         return None
     source_main = source[1]
     source_main = os.path.realpath(str(Path(source_main).parent))
@@ -1514,7 +1693,7 @@ def guard_worktree_mutation(
                 Path(target_real), timeout=target_timeout, **identity_kwargs,
             )
         if target_identity is None:
-            if command == "worktree":
+            if not (is_pool_seat_path(target_real) and _path_presence(target) != "absent"):
                 continue
             return (
                 f"refusing git {' '.join(args)}: cannot verify target worktree "
@@ -1540,7 +1719,20 @@ def guard_worktree_mutation(
                 f"refusing git {' '.join(args)}: target {target_real} is the "
                 "repository main worktree"
             )
+        if target_top != target_real:
+            return f"refusing git {' '.join(args)}: {target_real} is not the Git worktree root"
     return None
+
+
+def _seat_git_env(cwd: Path, env: dict[str, str] | None) -> dict[str, str] | None:
+    if not (is_pool_seat_path(cwd) or cwd.parent.name == READ_ONLY_WORKTREE_DIR):
+        return env
+    # Keep Git from walking into the enclosing repo if .git disappears
+    # between checking the toplevel and starting the operation.
+    return {
+        **(os.environ if env is None else env),
+        "GIT_CEILING_DIRECTORIES": str(cwd.resolve().parent),
+    }
 
 
 def _git_proc(
@@ -1555,14 +1747,17 @@ def _git_proc(
     identity_probe_budget: _SeatPreparationProbeBudget | None = None,
     path_bytes: bool = False,
 ) -> subprocess.CompletedProcess[str] | None:
-    read_only_population = population or (
-        args[:4]
-        == ("-c", "core.hooksPath=/dev/null", "worktree", "add")
-        and bool(pass_fds)
-    )
+    deadline = _cap_seat_deadline(deadline)
+    # The cleanup watchdog owns explicitly unbounded Git operations.
+    if deadline == float("inf"):
+        deadline = None
     guarded_args = args
     while len(guarded_args) >= 2 and guarded_args[0] == "-c":
         guarded_args = guarded_args[2:]
+    read_only_population = population or (
+        guarded_args[:2] == ("worktree", "add") and bool(pass_fds)
+    )
+    args = (*_POPULATION_GIT_CONFIG, *args)
     if deadline is not None:
         if read_only_population:
             timeout_cap = READ_ONLY_POPULATION_TIMEOUT_S
@@ -1608,6 +1803,8 @@ def _git_proc(
                 ["git", *args], 124, "", str(exc)
             )
         guard_kwargs = {"timeout": guard_timeout}
+        if _seat_operation_deadline.get() is not None:
+            guard_kwargs["deadline"] = deadline
     else:
         # Identity verification normally stays inside the operation deadline.
         # The expired case above prevents a 0.0 s identity subprocess.
@@ -1618,9 +1815,16 @@ def _git_proc(
             guard_kwargs["deadline"] = deadline
     guard_error = guard_worktree_mutation(cwd, *guarded_args, **guard_kwargs)
     if guard_error is not None:
+        if (
+            _seat_operation_deadline.get() is not None
+            and deadline is not None
+            and time.monotonic() >= deadline
+        ):
+            raise subprocess.TimeoutExpired(["git", *args], timeout)
         return subprocess.CompletedProcess(
             ["git", *args], 128, "", guard_error
         )
+    env = _seat_git_env(cwd, env)
     command_timeout = timeout
     if started is not None:
         command_timeout = max(0.0, timeout - (time.monotonic() - started))
@@ -1944,6 +2148,20 @@ def _worktree_seat_unusable_path(worktree_path: Path) -> Path:
     return path.with_name(f".{path.name}.goalflight-unusable")
 
 
+def _clear_worktree_seat_unusable_marker(worktree_path: Path) -> None:
+    marker = _worktree_seat_unusable_path(worktree_path)
+    try:
+        marker_info = marker.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(marker_info.st_mode):
+        raise WorktreeSeatResetRefused(
+            f"unusable-seat marker is not a regular file: {marker}"
+        )
+    marker.unlink()
+    _fsync_directory(marker.parent)
+
+
 def _worktree_git_metadata_state(
     worktree_path: Path,
     *,
@@ -1986,7 +2204,7 @@ def _unusable_seat_skip_reason(
     deadline: float | None = None,
 ) -> str | None:
     marker_state = _path_presence(_worktree_seat_unusable_path(worktree_path))
-    if marker_state == "present":
+    if marker_state == "present" and path_state != "absent":
         return "seat is marked unusable after failed retirement"
     if marker_state == "unknown":
         return "unusable-seat marker could not be inspected"
@@ -2438,7 +2656,7 @@ def _record_lock_identity(
 
 
 def _occupancy_registry_keys(payload: dict, lock_path: Path) -> list[str]:
-    """Registry keys that name this occupancy lock, including realpath aliases."""
+    """Registry keys that name this lock, including realpath aliases."""
     locks = payload.get("locks")
     if not isinstance(locks, dict):
         return []
@@ -2476,6 +2694,22 @@ def _drop_occupancy_registration(
             errno.EPERM,
             f"refusing to drop a non-occupancy lock registration: {lock_path}",
         )
+    _drop_lock_registration(
+        lock_path,
+        registry_root=registry_root,
+        deadline=deadline,
+        require_absent=require_absent,
+    )
+
+
+def _drop_lock_registration(
+    lock_path: Path,
+    *,
+    registry_root: Path,
+    deadline: float | None = None,
+    require_absent: bool = True,
+) -> None:
+    """Drop registered lock identities after their lock path is removed."""
     registry_path = _lock_registry_path(registry_root)
     try:
         registry_exists = registry_path.lstat()
@@ -2847,6 +3081,7 @@ def read_only_worktree_usage(
     check_open_files: bool = True,
     allocation_lock_held: bool = False,
     exclude_dispatch_id: str | None = None,
+    resume_conflicts_only: bool = False,
 ) -> dict[str, str]:
     """Return the shared fail-closed in-use verdict for a detached checkout.
 
@@ -2862,6 +3097,7 @@ def read_only_worktree_usage(
         ledger_index=ledger_index,
         identity_deadline=identity_deadline,
         exclude_dispatch_id=exclude_dispatch_id,
+        resume_conflicts_only=resume_conflicts_only,
         check_open_files=check_open_files,
         read_only_allocation_lock_held=allocation_lock_held,
         **(
@@ -3763,7 +3999,7 @@ def bind_read_only_worktree(
             _dispatch_id=dispatch_id,
             _record_claim=_record_claim,
         )
-    except WorktreeReadOnlyLockTimeout:
+    except WorktreeSeatUnavailable:
         raise
     except (OSError, subprocess.SubprocessError, WorktreeSeatError) as exc:
         raise WorktreeCwdRefused(
@@ -4743,6 +4979,8 @@ def _holder_record(
                 if key == "state" and status[key] != "cancelled" and goalflight_ledger.terminal_state_for(status[key]) == "unknown":
                     continue
                 record[key] = status[key]
+        if status.get("worker_pgid") is not None and record.get("worker_pgid") is None:
+            record["worker_pgid"] = status["worker_pgid"]
         # Watchers publish the current process snapshot (empty after exit, or
         # a reused PID). Only the launch generation can prove this worker dead.
         expected = status.get("expected_worker_identity") or record.get("worker_identity")
@@ -4778,9 +5016,18 @@ def _process_cwd_snapshot(
 
 
 def _native_process_cwd_snapshot(
-    *, timeout_s: float, deadline: float | None = None,
+    *,
+    timeout_s: float,
+    deadline: float | None = None,
+    tolerate_unreadable: bool = False,
+    all_pids: bool = False,
 ) -> list[tuple[int, str]] | None:
-    """Read same-uid process cwd paths through Darwin libproc; None means unknown."""
+    """Read process cwd paths through Darwin libproc; None means unknown.
+
+    ``tolerate_unreadable`` is reserved for owner-directed seat expiry, whose
+    census intentionally ignores processes libproc will not disclose.
+    ``all_pids`` uses the host-wide process list for the same retirement check.
+    """
     if sys.platform != "darwin":
         return None
     census_deadline = min(
@@ -4820,33 +5067,52 @@ def _native_process_cwd_snapshot(
             ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int,
         ]
         libproc.proc_listpids.restype = ctypes.c_int
+        if all_pids:
+            libproc.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            libproc.proc_listallpids.restype = ctypes.c_int
         libproc.proc_pidinfo.argtypes = [
             ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
             ctypes.c_void_p, ctypes.c_int,
         ]
         libproc.proc_pidinfo.restype = ctypes.c_int
 
-        capacity = 1024
-        while True:
-            if time.monotonic() >= census_deadline:
+        if all_pids:
+            capacity = max(1024, libproc.proc_listallpids(None, 0) * 2)
+            while True:
+                if time.monotonic() >= census_deadline:
+                    return None
+                pids = (ctypes.c_int * capacity)()
+                pid_count = libproc.proc_listallpids(pids, ctypes.sizeof(pids))
+                if pid_count <= 0:
+                    return None
+                if pid_count < capacity:
+                    break
+                capacity *= 2
+                if capacity > 131072:
+                    return None
+        else:
+            capacity = 1024
+            while True:
+                if time.monotonic() >= census_deadline:
+                    return None
+                pids = (ctypes.c_int * capacity)()
+                pid_bytes = libproc.proc_listpids(
+                    4, os.getuid(), pids, ctypes.sizeof(pids)
+                )
+                if pid_bytes <= 0:
+                    return None
+                if pid_bytes < ctypes.sizeof(pids):
+                    break
+                capacity *= 2
+                if capacity > 131072:
+                    return None
+            if pid_bytes % ctypes.sizeof(ctypes.c_int):
                 return None
-            pids = (ctypes.c_int * capacity)()
-            pid_bytes = libproc.proc_listpids(
-                4, os.getuid(), pids, ctypes.sizeof(pids)
-            )
-            if pid_bytes <= 0:
-                return None
-            if pid_bytes < ctypes.sizeof(pids):
-                break
-            capacity *= 2
-            if capacity > 131072:
-                return None
-        if pid_bytes % ctypes.sizeof(ctypes.c_int):
-            return None
+            pid_count = pid_bytes // ctypes.sizeof(ctypes.c_int)
 
         expected_bytes = ctypes.sizeof(ProcVnodePathInfo)
         rows: list[tuple[int, str]] = []
-        for index in range(pid_bytes // ctypes.sizeof(ctypes.c_int)):
+        for index in range(pid_count):
             if time.monotonic() >= census_deadline:
                 return None
             pid = int(pids[index])
@@ -4860,11 +5126,13 @@ def _native_process_cwd_snapshot(
             if read_bytes != expected_bytes:
                 # A process that exited after enumeration cannot still be in a
                 # checkout; all other incomplete rows make the census unknown.
-                if ctypes.get_errno() == errno.ESRCH:
+                if tolerate_unreadable or ctypes.get_errno() == errno.ESRCH:
                     continue
                 return None
             raw_cwd = bytes(path_info.cwd.path).split(b"\0", 1)[0]
             if not raw_cwd:
+                if tolerate_unreadable:
+                    continue
                 return None
             rows.append((pid, os.fsdecode(raw_cwd)))
         return rows
@@ -4875,22 +5143,34 @@ def _native_process_cwd_snapshot(
 def _read_only_repair_cwd_snapshot(
     *, timeout_s: float, deadline: float, worktree_path: Path | None = None,
 ) -> list[tuple[int, str]] | None:
-    """Use lsof first, with a libproc fallback limited to read-only repair."""
+    """Use lsof for a general census and libproc for a single-seat check."""
     if worktree_path is None:
         snapshot = _process_cwd_snapshot(timeout_s=timeout_s, deadline=deadline)
     else:
-        snapshot = _seat_cwd_snapshot(worktree_path)
-    if snapshot is not None:
+        snapshot = _seat_cwd_snapshot(
+            worktree_path, timeout_s=timeout_s, deadline=deadline
+        )
+    if snapshot is not None or (
+        worktree_path is not None and sys.platform == "darwin"
+    ):
         return snapshot
     return _native_process_cwd_snapshot(timeout_s=timeout_s, deadline=deadline)
 
 
-def _seat_cwd_snapshot(worktree_path: Path) -> list[tuple[int, str]] | None:
-    """Fresh cwd evidence for just the chosen checkout and its descendants."""
-    return _read_process_cwds(
-        ["lsof", "-nP", "-a", "-d", "cwd", "+D", str(worktree_path), "-Fpfn"],
-        timeout_s=PROCESS_CWD_SNAPSHOT_TIMEOUT_S, allow_empty=True,
-    )
+def _seat_cwd_snapshot(
+    worktree_path: Path,
+    *,
+    timeout_s: float = PROCESS_CWD_SNAPSHOT_TIMEOUT_S,
+    deadline: float | None = None,
+) -> list[tuple[int, str]] | None:
+    """One host-wide libproc cwd snapshot; callers match seat path prefixes."""
+    if sys.platform == "darwin":
+        # The baseline unprivileged `lsof -d cwd +D` census on the configured
+        # Studio exposed only the caller UID, so keep the equivalent UID scope.
+        return _native_process_cwd_snapshot(
+            timeout_s=timeout_s, deadline=deadline,
+        )
+    return _process_cwd_snapshot(timeout_s=timeout_s, deadline=deadline)
 
 
 def _validate_seat_cwd_at_claim(
@@ -4925,7 +5205,7 @@ def _validate_seat_cwd_at_claim(
 
 def _read_process_cwds(
     command: list[str], *, timeout_s: float,
-    deadline: float | None = None, allow_empty: bool = False,
+    deadline: float | None = None,
 ) -> list[tuple[int, str]] | None:
     _PROCESS_CWD_SNAPSHOT_DIAGNOSTIC.failure_reason = None
 
@@ -4948,16 +5228,10 @@ def _read_process_cwds(
         return unknown("census_execution")
 
     stdout = result.stdout or ""
-    if result.returncode != 0 and not (allow_empty and result.returncode == 1):
+    if result.returncode != 0:
         return unknown("census_rc")
     if not goalflight_subprocess.lsof_stderr_is_mount_stat_warnings_only(result.stderr or ""):
         return unknown("census_stderr")
-    # lsof reports no matching open descriptors with exit 1 and empty output.
-    # With +D it can also report matching cwd rows and exit 1 because other
-    # directory entries did not match. Parse those rows to reject an occupant.
-    # Only the targeted query can legitimately return no rows.
-    if allow_empty and result.returncode == 1 and not stdout and not result.stderr:
-        return []
     if not stdout or not stdout.endswith("\n"):
         return unknown("census_parse")
 
@@ -5044,6 +5318,398 @@ def _process_cwd_under_seat(
     if occupants is None:
         return None
     return bool(occupants)
+
+
+def _seat_retirement_git(
+    cwd: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    input_text: str | None = None,
+    timeout: float = 600.0,
+    deadline: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+    if timeout <= 0:
+        raise subprocess.TimeoutExpired(["git", *args], timeout)
+    command_env = os.environ.copy() if env is None else env
+    if env is None:
+        command_env.pop("GIT_INDEX_FILE", None)
+    return subprocess.run(
+        ["git", "-C", str(cwd), "-c", "core.fsmonitor=false", *args],
+        capture_output=True,
+        text=True,
+        errors="surrogateescape",
+        input=input_text,
+        env=command_env,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _pin_seat_for_expiry(
+    repo: Path,
+    seat: Path,
+    stamp: str,
+    *,
+    deadline: float | None = None,
+) -> tuple[dict[str, object] | None, str | None]:
+    def run(
+        cwd: Path, *args: str, env: dict[str, str] | None = None,
+        input_text: str | None = None,
+    ):
+        return _seat_retirement_git(
+            cwd, *args, env=env, input_text=input_text, deadline=deadline,
+        )
+
+    def checked(result: subprocess.CompletedProcess[str], label: str):
+        if result.returncode != 0:
+            raise RuntimeError(f"{label}: {result.stderr.strip()[:200]}")
+        return result
+
+    try:
+        head = checked(
+            run(seat, "rev-parse", "--verify", "HEAD"), "no HEAD"
+        ).stdout.strip()
+        index_path = Path(checked(
+            run(
+                seat,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "index",
+            ),
+            "index path failed",
+        ).stdout.strip())
+        with tempfile.TemporaryDirectory(prefix="goalflight-expiry-index-") as temp_dir:
+            index_copy = Path(temp_dir) / "index"
+            shutil.copyfile(index_path, index_copy)
+            index_env = os.environ.copy()
+            index_env["GIT_INDEX_FILE"] = str(index_copy)
+
+            def temp_index_git(*args: str, input_text: str | None = None):
+                return run(
+                    seat, "-c", "core.splitIndex=false", *args,
+                    env=index_env, input_text=input_text,
+                )
+
+            index_tree = checked(
+                temp_index_git("write-tree"),
+                "index write-tree failed",
+            ).stdout.strip()
+            # The copy retains force-added files and index flags. Clear
+            # assume-unchanged so add records edits to those files as well.
+            entries = checked(
+                temp_index_git("ls-files", "-v", "-z"), "index listing failed",
+            ).stdout.split("\0")
+            assumed = "".join(entry[2:] + "\0" for entry in entries if entry[:1].islower())
+            if assumed:
+                checked(
+                    temp_index_git(
+                        "update-index", "--no-assume-unchanged", "-z", "--stdin",
+                        input_text=assumed,
+                    ),
+                    "clearing assume-unchanged failed",
+                )
+            checked(temp_index_git("add", "-A", "."), "snapshot add failed")
+            tree = checked(temp_index_git("write-tree"), "write-tree failed").stdout.strip()
+        env = os.environ.copy()
+        env.update(
+            GIT_AUTHOR_NAME="goal-flight",
+            GIT_AUTHOR_EMAIL="goal-flight@localhost",
+            GIT_COMMITTER_NAME="goal-flight",
+            GIT_COMMITTER_EMAIL="goal-flight@localhost",
+        )
+        index_commit = checked(
+            run(
+                seat,
+                "commit-tree",
+                index_tree,
+                "-p",
+                head,
+                "-m",
+                f"retired seat {seat.name} index",
+                env=env,
+            ),
+            "index commit failed",
+        ).stdout.strip()
+        head_tree = checked(
+            run(seat, "rev-parse", "HEAD^{tree}"), "HEAD tree failed"
+        ).stdout.strip()
+        dirty = tree != head_tree or index_tree != head_tree
+        commit_result = run(
+            seat,
+            "commit-tree",
+            tree,
+            "-p",
+            head,
+            "-p",
+            index_commit,
+            "-m",
+            f"retired seat {seat.name} snapshot (tracked changes + untracked; parent 2 = index)",
+            env=env,
+        )
+        commit = checked(commit_result, "commit-tree failed").stdout.strip()
+
+        ref = f"refs/keep/seat-retired/{seat.name}-{stamp}"
+        checked(run(repo, "update-ref", ref, commit), "update-ref failed")
+        return {
+            "ref": ref,
+            "commit": commit,
+            "dirty": dirty,
+        }, None
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        return None, f"snapshot failed: {exc}"
+
+
+def _ignored_content_bytes(
+    seat: Path, *, deadline: float | None = None
+) -> int:
+    result = _seat_retirement_git(
+        seat,
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "-z",
+        deadline=deadline,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip()[:200] or "ignored-file listing failed")
+    total = 0
+    seen: set[str] = set()
+    pending = [seat / relative for relative in result.stdout.split("\0") if relative]
+    while pending:
+        path = pending.pop()
+        relative = os.fspath(path.relative_to(seat))
+        if relative in seen:
+            continue
+        seen.add(relative)
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            with os.scandir(path) as entries:
+                pending.extend(Path(entry.path) for entry in entries)
+        elif stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            total += info.st_size
+    return total
+
+
+def _expired_seat_live_cwd_pids(
+    seat: Path, *, deadline: float | None = None
+) -> list[int] | None:
+    timeout_s = 30.0
+    if deadline is not None:
+        timeout_s = min(timeout_s, deadline - time.monotonic())
+    if timeout_s <= 0:
+        return None
+    snapshot = _native_process_cwd_snapshot(
+        timeout_s=timeout_s,
+        deadline=deadline,
+        tolerate_unreadable=True,
+        all_pids=True,
+    )
+    if snapshot is None:
+        return None
+    seat_path = str(seat.resolve())
+    return [
+        pid for pid, cwd in snapshot
+        if cwd == seat_path or cwd.startswith(seat_path + os.sep)
+    ]
+
+
+def retire_expired_pool_seats(
+    project_roots: Sequence[str | Path],
+    *,
+    apply: bool = False,
+    now: float | None = None,
+    idle_hours: float | None = None,
+    deadline: float | None = None,
+) -> dict[str, object]:
+    """Report or retire pool seats older than the configured hard-expiry age."""
+    if idle_hours is not None and idle_hours < 0:
+        raise ValueError("idle hours must be non-negative")
+    age_limit_seconds = POOL_SEAT_RETIREMENT_AGE_SECONDS
+    if idle_hours is not None:
+        age_limit_seconds = min(age_limit_seconds, idle_hours * 60 * 60)
+    current_time = time.time() if now is None else now
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(current_time))
+    repositories: list[dict[str, object]] = []
+    errors: list[str] = []
+    report: dict[str, object] = {
+        "apply": apply,
+        "hours": age_limit_seconds / 3600,
+        "repositories": repositories,
+        "errors": errors,
+    }
+    for raw_repo in sorted({Path(path).resolve() for path in project_roots}, key=os.fspath):
+        worktrees_root = raw_repo / "worktrees"
+        summary = {
+            "expired": 0,
+            "retired": 0,
+            "young": 0,
+            "not_git": 0,
+            "dirty_pinned": 0,
+        }
+        skips: list[dict[str, object]] = []
+        retired_seats: list[dict[str, object]] = []
+        repository: dict[str, object] = {
+            "repo": str(raw_repo),
+            "summary": summary,
+            "skips": skips,
+            "retired_seats": retired_seats,
+        }
+        repositories.append(repository)
+
+        try:
+            if worktrees_root.is_symlink() or not worktrees_root.is_dir():
+                continue
+            seats = sorted(worktrees_root.iterdir(), key=lambda path: path.name)
+        except OSError as exc:
+            errors.append(f"{raw_repo}: cannot inspect worktree pool: {exc}")
+            continue
+
+        for seat in seats:
+            if not is_captive_seat_name(seat.name) or seat.is_symlink() or not seat.is_dir():
+                continue
+            gitfile = seat / ".git"
+            if not gitfile.is_file():
+                summary["not_git"] += 1
+                skips.append({"seat": seat.name, "reason": "no .git file"})
+                continue
+
+            try:
+                gitdir_line = next(
+                    line for line in gitfile.read_text(encoding="utf-8").splitlines()
+                    if line.lower().startswith("gitdir:")
+                )
+                gitdir_value = gitdir_line.split(":", 1)[1].strip()
+                if not gitdir_value:
+                    raise ValueError("empty gitdir pointer")
+                admin = Path(gitdir_value)
+                if not admin.is_absolute():
+                    admin = seat / admin
+                admin = admin.resolve(strict=False)
+            except (OSError, UnicodeError, StopIteration, ValueError) as exc:
+                errors.append(f"{seat}: cannot resolve .git admin directory: {exc}")
+                continue
+            mtimes = []
+            for path in (seat, admin, admin / "index", admin / "HEAD", admin / "logs" / "HEAD"):
+                try:
+                    mtimes.append(path.stat().st_mtime)
+                except OSError:
+                    pass
+            if not mtimes:
+                errors.append(f"{seat}: cannot determine seat activity age")
+                continue
+            age_seconds = current_time - max(mtimes)
+            age_hours = age_seconds / 3600
+            if age_seconds <= age_limit_seconds:
+                summary["young"] += 1
+                continue
+            summary["expired"] += 1
+
+            if not apply:
+                live_pids = _expired_seat_live_cwd_pids(seat, deadline=deadline)
+                if live_pids is None:
+                    skips.append({"seat": seat.name, "reason": "libproc cwd census unavailable"})
+                    continue
+                if live_pids:
+                    skips.append({"seat": seat.name, "reason": "live cwd", "pids": live_pids[:5]})
+                    continue
+                retired_seats.append({
+                    "seat": seat.name,
+                    "age_hours": round(age_hours, 1),
+                    "action": "would-retire",
+                })
+                continue
+
+            pinned, pin_error = _pin_seat_for_expiry(
+                raw_repo, seat, stamp, deadline=deadline,
+            )
+            if pin_error is not None or pinned is None:
+                skips.append({
+                    "seat": seat.name,
+                    "reason": pin_error or "snapshot failed",
+                })
+                continue
+
+            try:
+                ignored_bytes = _ignored_content_bytes(seat, deadline=deadline)
+                ignored_bytes_error = None
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                ignored_bytes = None
+                ignored_bytes_error = str(exc)
+
+            try:
+                occupancy_lock_path = worktree_path_lock_path(seat)
+                common_dir = _git_common_dir(raw_repo, deadline=deadline)
+            except (OSError, WorktreeSeatError, subprocess.SubprocessError) as exc:
+                errors.append(f"{seat}: cannot locate occupancy registration: {exc}")
+                occupancy_lock_path = common_dir = None
+
+            live_pids = _expired_seat_live_cwd_pids(seat, deadline=deadline)
+            if live_pids is None:
+                skips.append({"seat": seat.name, "reason": "libproc cwd census unavailable"})
+                continue
+            if live_pids:
+                skips.append({
+                    "seat": seat.name,
+                    "reason": "live cwd",
+                    "pids": live_pids[:5],
+                })
+                continue
+
+            removed = None
+            remove_error = ""
+            try:
+                removed = _seat_retirement_git(
+                    raw_repo,
+                    "worktree",
+                    "remove",
+                    "--force",
+                    "--force",
+                    str(seat),
+                    deadline=deadline,
+                )
+            except (OSError, WorktreeSeatError, subprocess.SubprocessError) as exc:
+                remove_error = str(exc)
+            else:
+                remove_error = removed.stderr.strip()[:200]
+            if removed is None or removed.returncode != 0:
+                reason = remove_error or "git worktree remove failed"
+                errors.append(f"{seat}: worktree removal failed: {reason}")
+                continue
+
+            summary["retired"] += 1
+            summary["dirty_pinned"] += int(bool(pinned["dirty"]))
+            retired_seats.append({
+                "seat": seat.name,
+                "age_hours": round(age_hours, 1),
+                "action": "retired",
+                "pin": pinned,
+                "ignored_bytes": ignored_bytes,
+                **({"ignored_bytes_error": ignored_bytes_error} if ignored_bytes_error else {}),
+            })
+            if occupancy_lock_path is not None:
+                try:
+                    _drop_occupancy_registration(
+                        occupancy_lock_path, registry_root=common_dir, deadline=deadline,
+                    )
+                except (OSError, WorktreeSeatError) as exc:
+                    errors.append(f"{seat}: occupancy lock cleanup failed: {exc}")
+            try:
+                lock_path = worktree_seat_lock_path(raw_repo, seat.name)
+                lock_path.unlink(missing_ok=True)
+                _drop_lock_registration(
+                    lock_path,
+                    registry_root=common_dir,
+                    deadline=deadline,
+                )
+            except (OSError, WorktreeSeatError) as exc:
+                reason = f"pool lock cleanup failed for {seat.name}: {exc}"
+                errors.append(f"{raw_repo}: {reason}")
+
+    return report
 
 
 def _process_command_text(pid: int) -> str:
@@ -5303,7 +5969,7 @@ def _fresh_seat_cwd_is_clear(
         confirm_deadline = min(confirm_deadline, deadline)
     while True:
         if _process_cwd_under_seat(
-            _seat_cwd_snapshot(worktree_path), worktree_path
+            _seat_cwd_snapshot(worktree_path, deadline=deadline), worktree_path
         ) is False:
             return True
         remaining = confirm_deadline - time.monotonic()
@@ -5530,6 +6196,34 @@ def _holder_description(
     return detail
 
 
+def _free_seat_holder_evidence(
+    record: dict, live: bool | None, lock_metadata: dict | None
+) -> str | None:
+    """Under the acquired seat flock, return the evidence still needed."""
+    if _lock_identity_liveness(lock_metadata) is True:
+        return "recorded lock PID/start token still matches"
+    if record.get("_journal_worker_identity_live", live) is True:
+        return "recorded worker PID/start token still matches"
+    identity = record.get("_journal_worker_identity") or record.get("worker_identity")
+    if not isinstance(identity, dict) or not identity.get("start_token"):
+        return "missing proof of worker PID/start-token exit"
+    # Journal and older records can store the launch PID only in the identity.
+    worker_record = {
+        "worker_identity": identity,
+        "worker_pid": (
+            record["worker_pid"] if record.get("worker_pid") is not None
+            else identity.get("pid")
+        ),
+        "worker_pgid": record.get("worker_pgid"),
+    }
+    pgid = goalflight_ledger._recorded_worker_pgid(worker_record)
+    if pgid is None:
+        return "missing recorded worker PGID"
+    if goalflight_ledger.proven_worker_exited(worker_record):
+        return None
+    return f"worker PID/start-token exit or empty worker PGID {pgid} could not be verified"
+
+
 def _holder_validation_reason(
     worktree_path: Path,
     record: dict,
@@ -5539,6 +6233,7 @@ def _holder_validation_reason(
     require_census_for_prelaunch: bool = False,
     allow_proven_dead_nonterminal: bool = False,
     allow_missing_worker_identity: bool = False,
+    worker_exit_proven: bool = False,
     deadline: float | None = None,
 ) -> str | None:
     """Apply the shared terminal, identity, and cwd-retention rule."""
@@ -5567,7 +6262,11 @@ def _holder_validation_reason(
     )
     if not terminal and not (allow_proven_dead_nonterminal and live is False and proven_dead):
         return "state_not_terminal"
-    if live is False and not proven_dead and record.get("_holder_source") == "journal":
+    if (
+        live is False
+        and not (proven_dead or worker_exit_proven)
+        and record.get("_holder_source") == "journal"
+    ):
         return "identity_unknown"
     prelaunch_proof = goalflight_ledger.prelaunch_without_worker_evidence(record)
     if live is None and not prelaunch_proof:
@@ -5636,6 +6335,7 @@ def _validate_holder(
     allow_missing_worker_identity: bool = False,
     deadline: float | None = None,
     end_orphaned_ssh_muxes: bool = False,
+    dead_holder_takeovers: set[str] | None = None,
 ) -> str:
     """Existing branch names identify holders; directory labels never do."""
     metadata_dispatch_id = prior_dispatch_id
@@ -5759,6 +6459,23 @@ def _validate_holder(
             allow_missing_worker_identity=allow_missing_worker_identity,
             deadline=deadline,
         )
+        if reason == "identity_unknown" and dead_holder_takeovers is not None:
+            missing = _free_seat_holder_evidence(record, live, holder_metadata)
+            if missing is None:
+                live = False
+                reason = _holder_validation_reason(
+                    worktree_path,
+                    record,
+                    live,
+                    process_cwd_census=process_cwd_census,
+                    require_census_for_prelaunch=require_census_for_prelaunch,
+                    allow_missing_worker_identity=allow_missing_worker_identity,
+                    worker_exit_proven=True,
+                    deadline=deadline,
+                )
+                dead_holder_takeovers.add(holder)
+            else:
+                reason = f"identity_unknown[flock=free; {missing}]"
         if (
             reason == "worker_cwd_live"
             and end_orphaned_ssh_muxes
@@ -6064,23 +6781,29 @@ def pin_unique_commits(
     }
 
 
-def keep_ref_containing_commit(
+def _find_keep_ref_containing_commit(
     project_root: Path,
     commit: str,
     *,
+    prefixes: tuple[str, ...],
     timeout: float | None = None,
     deadline: float | None = None,
 ) -> dict[str, str | None]:
-    """Find a goal-flight keep ref that already preserves ``commit``."""
+    """Check named keep-ref candidates without a whole-namespace contains scan."""
+    git_timeout = (
+        _deadline_timeout(
+            deadline,
+            cap=timeout or READ_ONLY_GIT_TIMEOUT_S,
+        )
+        if timeout is not None or deadline is not None
+        else None
+    )
     proc = _git_proc(
         project_root,
         "for-each-ref",
-        f"--contains={commit}",
         "--format=%(refname)",
-        "refs/goalflight/keep/",
-        "refs/keep/",
-        "refs/heads/keep/",
-        timeout=_deadline_timeout(deadline, cap=timeout or READ_ONLY_GIT_TIMEOUT_S),
+        *prefixes,
+        timeout=git_timeout,
         deadline=deadline,
     )
     if proc is None or proc.returncode != 0:
@@ -6094,25 +6817,60 @@ def keep_ref_containing_commit(
             "reason": f"keep-ref reachability could not be checked ({detail})",
             "keep_ref": None,
         }
-    keep_ref = next(
-        (
-            line.strip()
-            for line in proc.stdout.splitlines()
-            if line.startswith(("refs/goalflight/keep/", "refs/keep/", "refs/heads/keep/"))
-        ),
-        None,
-    )
-    if keep_ref is None:
-        return {
-            "verdict": NO,
-            "reason": "commit is not reachable from a goal-flight keep ref",
-            "keep_ref": None,
-        }
+    keep_refs = [
+        line.strip()
+        for line in proc.stdout.splitlines()
+        if line.strip().startswith(prefixes)
+    ]
+    for keep_ref in keep_refs:
+        ancestor = _git_proc(
+            project_root,
+            "merge-base",
+            "--is-ancestor",
+            commit,
+            keep_ref,
+            timeout=git_timeout,
+            deadline=deadline,
+        )
+        if ancestor is None or ancestor.returncode not in (0, 1):
+            detail = (
+                (ancestor.stderr or ancestor.stdout).strip()
+                if ancestor is not None
+                else "git merge-base could not run"
+            )
+            return {
+                "verdict": UNKNOWN,
+                "reason": f"keep-ref reachability could not be checked ({detail})",
+                "keep_ref": None,
+            }
+        if ancestor.returncode == 0:
+            return {
+                "verdict": YES,
+                "reason": f"commit is preserved by {keep_ref}",
+                "keep_ref": keep_ref,
+            }
     return {
-        "verdict": YES,
-        "reason": f"commit is preserved by {keep_ref}",
-        "keep_ref": keep_ref,
+        "verdict": NO,
+        "reason": "commit is not reachable from a goal-flight keep ref",
+        "keep_ref": None,
     }
+
+
+def keep_ref_containing_commit(
+    project_root: Path,
+    commit: str,
+    *,
+    timeout: float | None = None,
+    deadline: float | None = None,
+) -> dict[str, str | None]:
+    """Find a goal-flight keep ref that already preserves ``commit``."""
+    return _find_keep_ref_containing_commit(
+        project_root,
+        commit,
+        prefixes=("refs/goalflight/keep/", "refs/keep/", "refs/heads/keep/"),
+        timeout=timeout or READ_ONLY_GIT_TIMEOUT_S,
+        deadline=deadline,
+    )
 
 
 def _registered_worktree_head(
@@ -6245,7 +7003,7 @@ def pin_worktree_head_before_remove(
         ).strip(".-")
         stamp = str(time.time_ns())
         if safe_id:
-            keep_ref = f"refs/{KEEP_REF_PREFIX}/{safe_id}/head-{stamp}-{head[:12]}"
+            keep_ref = _keep_head_ref(project_root, safe_id, stamp, head)
         else:
             safe_path = re.sub(r"[^A-Za-z0-9._-]+", "-", path.name).strip(".-") or "worktree"
             keep_ref = f"refs/{KEEP_REF_PREFIX}/gc-{stamp}-{safe_path}-{head[:12]}"
@@ -6350,28 +7108,22 @@ def _pin_existing_target_branch(
     if from_base.returncode == 0:
         return None
 
-    kept = _git_proc(
+    kept = _find_keep_ref_containing_commit(
         cwd,
-        "for-each-ref",
-        "--contains",
         target_tip,
-        "--format=%(refname)",
-        f"refs/{KEEP_REF_PREFIX}/",
-        **deadline_kwargs,
+        prefixes=(f"refs/{KEEP_REF_PREFIX}/",),
+        deadline=deadline,
     )
-    if kept is None or kept.returncode != 0:
+    if kept["verdict"] == UNKNOWN:
         raise WorktreeSeatResetRefused(
             f"cannot inspect keep refs for target branch {branch}; refusing reset"
         )
-    if any(line.strip() for line in kept.stdout.splitlines()):
+    if kept["verdict"] == YES:
         return None
 
     safe_id = re.sub(r"[^A-Za-z0-9._-]+", "-", str(keep_id)).strip(".-") or "worktree"
     stamp = str(time.time_ns())
-    keep_ref = (
-        f"refs/{KEEP_REF_PREFIX}/{safe_id}/prior-target-"
-        f"{stamp}-{target_tip[:12]}"
-    )
+    keep_ref = _keep_ref_under(cwd, safe_id, f"prior-target-{stamp}-{target_tip[:12]}")
     existing = _git_proc(
         cwd,
         "rev-parse",
@@ -6574,50 +7326,219 @@ def _stuck_present_checkout_reason(worktree_path: Path, detail: str) -> str:
     )
 
 
-def _clear_fresh_seat_payload(worktree_path: Path) -> None:
-    """Remove a new seat's partial payload while retaining Git's pointer."""
-    if not (worktree_path / ".git").is_file():
-        raise OSError(f"worktree {worktree_path} has no gitdir pointer")
-    for entry in os.scandir(worktree_path):
-        if entry.name == ".git":
-            continue
-        path = Path(entry.path)
-        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-            os.unlink(path)
-        else:
-            shutil.rmtree(path)
-
-
 def _rematerialize_seat_checkout(
     worktree_path: Path,
     *,
     checkout_env: dict[str, str] | None = None,
+    previous_head: str | None = None,
+    project_root: Path | None = None,
+    base_commit: str | None = None,
+    pattern: str | None = None,
+    sparse_checkout: bool | None = None,
+    cow_enabled: bool = False,
+    force_clone: bool = False,
     **git_kwargs,
-) -> None:
-    # A fresh index has no stat entries that can mask changed checkout bytes.
-    # Install the new stat entries and sparse flags only after Git succeeds.
+) -> dict | None:
+    # Trust Git's clean-side judgement, as git status does: it compares ctime,
+    # which userland cannot forge. Refresh rehashes CoW files without writes;
+    # read-tree rewrites only stale entries. Bytes clean after text/eol
+    # normalization may differ from a fresh checkout and are accepted.
     index = worktree_path / _git(worktree_path, "rev-parse", "--git-path", "index", **git_kwargs)
     index_lock = index.with_name(index.name + ".lock")
     fd = os.open(index_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
     os.close(fd)
     try:
-        with tempfile.TemporaryDirectory(prefix="goalflight-checkout-", dir=index.parent) as temporary:
-            fresh_index = Path(temporary) / "index"
-            env = {
-                **(checkout_env if checkout_env is not None else os.environ),
-                "GIT_INDEX_FILE": str(fresh_index),
-            }
-            _plain_checkout_forbidden(worktree_path, "read-tree --reset -u")
-            _git(
-                worktree_path, "-c", "submodule.recurse=false",
-                "read-tree", "--reset", "-u", "HEAD", env=env, **git_kwargs,
-            )
-            os.replace(fresh_index, index)
+        source_env = dict(checkout_env if checkout_env is not None else os.environ)
+        source_env.pop("GIT_INDEX_FILE", None)
+        with tempfile.TemporaryDirectory(
+            prefix="goalflight-checkout-", dir=index.parent
+        ) as temporary:
+            def clone_and_move() -> dict:
+                import goalflight_seat_cow as cow
+
+                root = project_root or _git_common_dir(
+                    worktree_path, deadline=git_kwargs.get("deadline")
+                ).parent
+                target = base_commit or _git(
+                    worktree_path, "rev-parse", "HEAD", **git_kwargs
+                )
+                sparse = bool(sparse_checkout)
+                if sparse_checkout is None:
+                    configured = _git_proc(
+                        worktree_path,
+                        "config", "--bool", "--get", "core.sparseCheckout",
+                        env=source_env, **git_kwargs,
+                    )
+                    if configured is None or configured.returncode not in (0, 1):
+                        raise _cow_population_failure(
+                            worktree_path, "cannot inspect sparse checkout"
+                        )
+                    sparse = (
+                        configured.returncode == 0
+                        and configured.stdout.strip().lower() == "true"
+                    )
+                selected_pattern = pattern or cow._cow_profile_pattern(root)
+                # Full rewrites privatize the checkout. Clone a fresh template
+                # and move its index to the target so only changed files write.
+                index_lock.unlink(missing_ok=True)
+                try:
+                    return cow.prime_sparse_worktree(
+                        root,
+                        worktree_path,
+                        base_commit=target,
+                        pattern=selected_pattern,
+                        sparse=sparse,
+                        overlay=True,
+                        operation="rematerialize",
+                        require_exact_payload=_remint_cow_flag_path().is_file(),
+                        deadline=git_kwargs.get("deadline"),
+                        pass_fds=git_kwargs.get("pass_fds", ()),
+                    )
+                except cow.CowFallback as exc:
+                    raise _cow_population_failure(worktree_path, exc.reason) from exc
+
+            def full_rewrite() -> dict | None:
+                if cow_enabled:
+                    return clone_and_move()
+                fresh_index = Path(temporary) / "fresh-index"
+                fresh_env = {
+                    **source_env,
+                    "GIT_INDEX_FILE": str(fresh_index),
+                }
+                recovery_timeout = git_kwargs.get("timeout")
+                if recovery_timeout is None:
+                    recovery_timeout = (
+                        READ_ONLY_POPULATION_TIMEOUT_S
+                        if git_kwargs.get("population")
+                        else SEAT_RESET_GIT_TIMEOUT_S
+                    )
+                recovery_git_kwargs = {
+                    **git_kwargs,
+                    "timeout": recovery_timeout,
+                    "deadline": time.monotonic() + recovery_timeout,
+                }
+                _plain_checkout_forbidden(
+                    worktree_path, "read-tree --reset -u"
+                )
+                _git(
+                    worktree_path, "-c", "submodule.recurse=false",
+                    "read-tree", "--reset", "-u", "HEAD",
+                    env=fresh_env, **recovery_git_kwargs,
+                )
+                os.replace(fresh_index, index)
+                return None
+
+            full_rewrite_required = previous_head is None or force_clone
+            if not full_rewrite_required:
+                try:
+                    changed_attributes = _git_proc(
+                        worktree_path, "-c", "submodule.recurse=false",
+                        "diff", "--quiet", "--no-ext-diff", "--no-textconv",
+                        previous_head, "HEAD", "--",
+                        ".gitattributes", ":(glob)**/.gitattributes",
+                        env=source_env, **git_kwargs,
+                    )
+                    if changed_attributes is None or changed_attributes.returncode not in (0, 1):
+                        full_rewrite_required = True
+                    elif changed_attributes.returncode == 1:
+                        full_rewrite_required = True
+
+                    info_attributes = Path(
+                        _git(
+                            worktree_path, "rev-parse", "--git-path",
+                            "info/attributes", env=source_env, **git_kwargs,
+                        )
+                    )
+                    if not info_attributes.is_absolute():
+                        info_attributes = worktree_path / info_attributes
+                    # This file is outside both commits; its previous contents
+                    # are unknown, so any local rules require a full rewrite.
+                    if info_attributes.exists():
+                        full_rewrite_required = True
+
+                    sparse = _git_proc(
+                        worktree_path, "-c", "submodule.recurse=false",
+                        "config", "--bool", "--get", "core.sparseCheckout",
+                        env=source_env, **git_kwargs,
+                    )
+                    if sparse is None or sparse.returncode not in (0, 1):
+                        full_rewrite_required = True
+                    elif (
+                        sparse.returncode == 0
+                        and sparse.stdout.strip().lower() == "true"
+                    ):
+                        full_rewrite_required = True
+                except Exception:
+                    full_rewrite_required = True
+
+            if full_rewrite_required:
+                return full_rewrite()
+            else:
+                default_index = Path(temporary) / "existing-index"
+                default_env = {
+                    **source_env,
+                    "GIT_INDEX_FILE": str(default_index),
+                }
+                try:
+                    shutil.copy2(index, default_index)
+                    refreshed = _git_proc(
+                        worktree_path, "-c", "submodule.recurse=false",
+                        "update-index", "-q", "--refresh",
+                        env=default_env, **git_kwargs,
+                    )
+                    if (
+                        refreshed is None
+                        or refreshed.returncode not in (0, 1)
+                        or (
+                            refreshed.returncode == 1
+                            and (refreshed.stderr or refreshed.stdout)
+                        )
+                    ):
+                        detail = (
+                            (refreshed.stderr or refreshed.stdout).strip()
+                            if refreshed is not None
+                            else "git could not run"
+                        )
+                        raise WorktreeSeatError(
+                            f"git update-index --refresh failed in {worktree_path}: {detail}"
+                        )
+                    if cow_enabled:
+                        if previous_head is None:
+                            raise WorktreeSeatError(
+                                "CoW in-place move requires a populated source index"
+                            )
+                        _git(
+                            worktree_path, "-c", "submodule.recurse=false",
+                            "read-tree", "-m", "-u", previous_head, "HEAD",
+                            env=default_env, **git_kwargs,
+                        )
+                    else:
+                        _plain_checkout_forbidden(
+                            worktree_path, "read-tree --reset -u"
+                        )
+                        _git(
+                            worktree_path, "-c", "submodule.recurse=false",
+                            "read-tree", "--reset", "-u", "HEAD",
+                            env=default_env, **git_kwargs,
+                        )
+                    os.replace(default_index, index)
+                    return None
+                except Exception:
+                    return full_rewrite()
     finally:
-        index_lock.unlink()
+        index_lock.unlink(missing_ok=True)
 
 
-def _finish_cow_checkout(worktree_path: Path, primed: dict, **git_kwargs) -> str | None:
+def _finish_cow_checkout(
+    worktree_path: Path,
+    primed: dict,
+    *,
+    project_root: Path,
+    base_commit: str,
+    pattern: str,
+    sparse: bool,
+    **git_kwargs,
+) -> dict:
     import goalflight_seat_cow as cow
 
     expected = primed.pop("_checkout_config")
@@ -6627,10 +7548,37 @@ def _finish_cow_checkout(worktree_path: Path, primed: dict, **git_kwargs) -> str
             deadline=git_kwargs.get("deadline"),
             pass_fds=git_kwargs.get("pass_fds", ()),
         )
-    except cow.CowFallback as exc:
-        _rematerialize_seat_checkout(worktree_path, **git_kwargs)
-        return exc.reason
-    return None
+    except cow.CowFallback as first:
+        try:
+            retry = _rematerialize_seat_checkout(
+                worktree_path,
+                previous_head=None,
+                project_root=project_root,
+                base_commit=base_commit,
+                pattern=pattern,
+                sparse_checkout=sparse,
+                cow_enabled=True,
+                **git_kwargs,
+            )
+            if retry is None:
+                raise _cow_population_failure(worktree_path, first.reason)
+            expected = retry.pop("_checkout_config")
+            cow._verify_checkout_config(
+                worktree_path,
+                expected,
+                deadline=git_kwargs.get("deadline"),
+                pass_fds=git_kwargs.get("pass_fds", ()),
+            )
+            retry["operation"] = primed.get("operation", retry["operation"])
+            return retry
+        except (cow.CowFallback, OSError, WorktreeSeatError) as second:
+            if isinstance(second, WorktreeSeatUnavailable):
+                raise
+            raise _cow_population_failure(
+                worktree_path,
+                f"verification failed twice ({first.reason}; {second})",
+            ) from second
+    return primed
 
 
 def _report_cow_population(
@@ -6692,24 +7640,28 @@ def _populate_cow_worktree(
     pattern: str,
     operation: str,
     fallback_reason: str | None,
-    branch: str | None = None,
-    reset_on_fallback: bool = False,
     before_checkout: Callable[[], None] | None = None,
     deadline: float | None = None,
     pass_fds: tuple[int, ...] = (),
-    require_cow: bool = False,
 ) -> dict | None:
     """Populate a newly registered full checkout from a prepared template."""
     import goalflight_seat_cow as cow
 
     deadline = cow._population_deadline(deadline)
     population_kwargs = {"deadline": deadline, "pass_fds": pass_fds}
-    git_prefix = [
-        "-c", "core.hooksPath=/dev/null",
-        "-c", "submodule.recurse=false",
-    ]
     primed = None
-    if fallback_reason is None:
+    if fallback_reason == _NO_COW_TEMPLATE:
+        if before_checkout is not None:
+            before_checkout()
+        _plain_checkout_forbidden(worktree_path, "checkout --force")
+        _git(
+            worktree_path,
+            "-c", "submodule.recurse=false",
+            "checkout", "--no-overwrite-ignore", "-f", "--detach", base_commit,
+            **population_kwargs,
+            population=True,
+        )
+    else:
         try:
             primed = cow.prime_sparse_worktree(
                 project_root,
@@ -6718,59 +7670,20 @@ def _populate_cow_worktree(
                 pattern=pattern,
                 sparse=False,
                 operation=operation,
-                require_exact_payload=require_cow,
                 **population_kwargs,
             )
         except cow.CowFallback as exc:
-            if require_cow:
-                raise WorktreeSeatUnavailable(
-                    f"retryable CoW-only {operation} preparation failed for "
-                    f"{worktree_path}: {exc.reason}",
-                    seat_name=worktree_path.name,
-                    reason="cow_required",
-                ) from exc
-            fallback_reason = exc.reason
-            reset_on_fallback = True
-            _clear_fresh_seat_payload(worktree_path)
-    if require_cow and primed is None:
-        raise WorktreeSeatUnavailable(
-            f"retryable CoW-only {operation} preparation failed for "
-            f"{worktree_path}: {fallback_reason or 'template unavailable'}",
-            seat_name=worktree_path.name,
-            reason="cow_required",
-        )
-    if before_checkout is not None:
-        before_checkout()
-    if branch is None:
-        checkout_target = ["--detach", base_commit]
-    elif reset_on_fallback:
-        checkout_target = ["-B", branch, base_commit]
-    else:
-        checkout_target = [branch]
-    _plain_checkout_forbidden(
-        worktree_path, "checkout --force", cow_proven=primed is not None
-    )
-    _git(
-        worktree_path,
-        *git_prefix,
-        "checkout",
-        "--no-overwrite-ignore",
-        "-f",
-        *checkout_target,
-        **population_kwargs,
-        population=deadline is not None,
-    )
-    if primed is not None:
-        fallback_reason = _finish_cow_checkout(
-            worktree_path, primed, **population_kwargs, population=True,
-        )
-        if fallback_reason is not None:
-            primed = None
-    # A plain fallback checkout already uses the repository's modes. A CoW
-    # payload needs the same normalization after index checkout.
-    if primed is not None or deadline is not None:
-        cow.normalize_checkout_modes(
-            worktree_path, **population_kwargs
+            raise _cow_population_failure(worktree_path, exc.reason) from exc
+        if before_checkout is not None:
+            before_checkout()
+        primed = _finish_cow_checkout(
+            worktree_path,
+            primed,
+            project_root=project_root,
+            base_commit=base_commit,
+            pattern=pattern,
+            sparse=False,
+            **population_kwargs,
         )
     _report_cow_population(
         worktree_path,
@@ -6796,14 +7709,14 @@ def _create_seat_worktree(
     base_commit: str,
     keep_id: str,
     after_add: Callable[[], None] | None = None,
-    cow_plan: tuple[bool, str | None, str | None] | None = None,
+    cow_plan: _CowPlan | None = None,
     cow_operation: str = "new",
     population_deadline: float | None = None,
     mutation_deadline: float | None = None,
     probe_budget: _SeatPreparationProbeBudget | None = None,
     fail_before_checkout_on_registration_error: bool = False,
     require_cow: bool = False,
-) -> bool:
+) -> tuple[bool, dict | None]:
     creation_deadline = mutation_deadline or population_deadline
     creation_deadline_kwargs = (
         {"deadline": creation_deadline}
@@ -7017,7 +7930,7 @@ def _create_seat_worktree(
         return WorktreeSeatUnavailable(
             f"retryable CoW seat preparation failed for {worktree_path}: {reason}",
             seat_name=worktree_path.name,
-            reason="cow_remint_failed",
+            reason="cow_required" if _cow_clone_refused(str(reason)) else "cow_remint_failed",
         )
 
     cow = None
@@ -7059,7 +7972,7 @@ def _create_seat_worktree(
     if sparse_pattern is None and sparse_reason is not None and cow_on:
         fallback_reason = fallback_reason or f"sparse-profile-unavailable: {sparse_reason}"
         cow_pattern = "/*\n"
-    if require_cow and (not cow_on or fallback_reason is not None):
+    if require_cow and not cow_on:
         raise required_cow_failure(fallback_reason or "CoW is not enabled")
 
     if sparse_pattern is None:
@@ -7094,8 +8007,7 @@ def _create_seat_worktree(
         refresh_population_budget_after_handoff()
         primed: dict | None = None
         checkout_done = False
-        fallback_needs_reset = False
-        if cow_on and fallback_reason is None:
+        if cow_on and fallback_reason != _NO_COW_TEMPLATE:
             try:
                 primed = cow.prime_sparse_worktree(
                     project_root,
@@ -7108,16 +8020,12 @@ def _create_seat_worktree(
                     **deadline_kwargs,
                 )
             except cow.CowFallback as exc:
-                if require_cow:
-                    raise required_cow_failure(exc.reason) from exc
-                fallback_reason = exc.reason
-                fallback_needs_reset = True
-                try:
-                    _clear_fresh_seat_payload(worktree_path)
-                except OSError as repair_exc:
-                    raise _cow_repair_refused(
-                        worktree_path, f"copy-on-write repair failed: {repair_exc}"
+                if require_cow or exc.reason != "conversion:template-attributes":
+                    raise _cow_population_failure(
+                        worktree_path, f"{fallback_reason or 'template unavailable'}; {exc.reason}"
                     ) from exc
+                # Template context is checked before clone writes any payload.
+                fallback_reason = exc.reason
         try:
             if sparse_core_worktree:
                 _git(
@@ -7128,37 +8036,38 @@ def _create_seat_worktree(
                     str(worktree_path),
                     **population_git_kwargs,
                 )
-            checkout_done = True
-            checkout_target = (
-                ["-B", branch, base_commit]
-                if fallback_needs_reset
-                else [branch]
-            )
-            _plain_checkout_forbidden(
-                worktree_path, "checkout --force", cow_proven=primed is not None
-            )
-            _git(
-                worktree_path,
-                "-c",
-                "submodule.recurse=false",
-                "checkout",
-                "--no-overwrite-ignore",
-                "-f",
-                *checkout_target,
-                **seat_checkout_kwargs(),
-                identity_probe_budget=probe_budget,
-            )
             if primed is not None:
-                fallback_reason = _finish_cow_checkout(
-                    worktree_path, primed, **population_git_kwargs,
+                checkout_done = True
+                primed = _finish_cow_checkout(
+                    worktree_path,
+                    primed,
+                    project_root=project_root,
+                    base_commit=base_commit,
+                    pattern=cow_pattern,
+                    sparse=False,
+                    **population_git_kwargs,
                 )
-                if fallback_reason is not None:
-                    if require_cow:
-                        raise required_cow_failure(fallback_reason)
-                    primed = None
-            if primed is not None or fallback_needs_reset:
-                cow.normalize_checkout_modes(worktree_path, **deadline_kwargs)
+            else:
+                checkout_done = True
+                _plain_checkout_forbidden(worktree_path, "checkout --force")
+                _git(
+                    worktree_path,
+                    "-c",
+                    "submodule.recurse=false",
+                    "checkout",
+                    "--no-overwrite-ignore",
+                    "-f",
+                    branch,
+                    **seat_checkout_kwargs(),
+                    identity_probe_budget=probe_budget,
+                )
         except Exception as exc:
+            if cow_on:
+                if isinstance(exc, WorktreeSeatUnavailable):
+                    raise
+                raise _cow_population_failure(
+                    worktree_path, f"checkout verification failed: {exc}"
+                ) from exc
             if require_cow:
                 if isinstance(exc, WorktreeSeatUnavailable):
                     raise
@@ -7178,11 +8087,11 @@ def _create_seat_worktree(
             pattern=cow_pattern,
             operation=cow_operation,
             cow_result=primed,
-            reason=fallback_reason,
+            reason=None if primed is not None else fallback_reason,
         )
         if registration_error is not None:
             raise registration_error
-        return False
+        return False, primed
 
     add_args = ["worktree", "add", "--no-checkout"]
     if exists.returncode == 0:
@@ -7203,8 +8112,6 @@ def _create_seat_worktree(
     refresh_population_budget_after_handoff()
     primed: dict | None = None
     checkout_done = False
-    force_base_checkout = False
-    sparse_fell_back_to_full = False
 
     def configure_sparse_pattern() -> None:
         if primed is not None:
@@ -7236,34 +8143,30 @@ def _create_seat_worktree(
         configure_sparse_pattern()
         if not checkout_done:
             checkout_done = True
-            checkout_target = (
-                ["-B", branch, base_commit] if force_base_checkout else [branch]
-            )
-            _plain_checkout_forbidden(
-                worktree_path, "checkout --force", cow_proven=primed is not None
-            )
-            _git(
-                worktree_path,
-                "-c",
-                "submodule.recurse=false",
-                "checkout",
-                "--no-overwrite-ignore",
-                "-f",
-                *checkout_target,
-                **seat_checkout_kwargs(),
-                identity_probe_budget=probe_budget,
-            )
             if primed is not None:
-                fallback_reason = _finish_cow_checkout(
-                    worktree_path, primed, **population_git_kwargs,
+                primed = _finish_cow_checkout(
+                    worktree_path,
+                    primed,
+                    project_root=project_root,
+                    base_commit=base_commit,
+                    pattern=cow_pattern,
+                    sparse=True,
+                    **population_git_kwargs,
                 )
-                if fallback_reason is not None:
-                    if require_cow:
-                        raise required_cow_failure(fallback_reason)
-                    primed = None
+            else:
+                _plain_checkout_forbidden(worktree_path, "checkout --force")
+                _git(
+                    worktree_path,
+                    "-c",
+                    "submodule.recurse=false",
+                    "checkout",
+                    "--no-overwrite-ignore",
+                    "-f",
+                    branch,
+                    **seat_checkout_kwargs(),
+                    identity_probe_budget=probe_budget,
+                )
         sparse_verification_started = True
-        if primed is not None or force_base_checkout:
-            cow.normalize_checkout_modes(worktree_path, **deadline_kwargs)
         head_kwargs = (
             {
                 "timeout": probe_budget.reserve(
@@ -7286,7 +8189,13 @@ def _create_seat_worktree(
             if probe_budget is not None
             else population_git_kwargs
         )
-        status = _git(worktree_path, "status", "--porcelain", **status_kwargs)
+        status = _git(
+            worktree_path,
+            *(cow._CLONE_STAT_CONFIG if primed is not None else ()),
+            "status", "--porcelain",
+            *(("--untracked-files=no",) if primed is not None else ()),
+            **status_kwargs,
+        )
         if status:
             raise WorktreeSeatError(
                 f"sparse seat is dirty after checkout: {status.splitlines()[0]}"
@@ -7345,7 +8254,7 @@ def _create_seat_worktree(
         else:
             raise WorktreeSeatError("sparse pattern populated no tracked path on disk")
 
-    if cow_on and fallback_reason is None:
+    if cow_on and fallback_reason != _NO_COW_TEMPLATE:
         try:
             primed = cow.prime_sparse_worktree(
                 project_root,
@@ -7357,22 +8266,60 @@ def _create_seat_worktree(
                 **deadline_kwargs,
             )
         except cow.CowFallback as exc:
-            if require_cow:
-                raise required_cow_failure(exc.reason) from exc
-            fallback_reason = exc.reason
-            force_base_checkout = True
-            try:
-                _clear_fresh_seat_payload(worktree_path)
-            except OSError as repair_exc:
-                raise _cow_repair_refused(
-                    worktree_path, f"copy-on-write repair failed: {repair_exc}"
+            if require_cow or exc.reason != "conversion:template-attributes":
+                raise _cow_population_failure(
+                    worktree_path, f"{fallback_reason or 'template unavailable'}; {exc.reason}"
                 ) from exc
+            # Template context is checked before clone writes any payload.
+            fallback_reason = exc.reason
 
     try:
         run_sparse_checkout()
     except (OSError, UnicodeError, WorktreeSeatError) as exc:
-        if isinstance(exc, WorktreeSeatUnavailable):
+        if isinstance(exc, WorktreeSeatUnavailable) and not require_cow:
             raise
+        if cow_on:
+            try:
+                retry = _rematerialize_seat_checkout(
+                    worktree_path,
+                    previous_head=None,
+                    project_root=project_root,
+                    base_commit=base_commit,
+                    pattern=cow_pattern,
+                    sparse_checkout=True,
+                    cow_enabled=True,
+                    **population_git_kwargs,
+                )
+                if retry is None:
+                    raise WorktreeSeatError("template retry returned no CoW payload")
+                primed = _finish_cow_checkout(
+                    worktree_path,
+                    retry,
+                    project_root=project_root,
+                    base_commit=base_commit,
+                    pattern=cow_pattern,
+                    sparse=True,
+                    **population_git_kwargs,
+                )
+                checkout_done = True
+                sparse_verification_started = False
+                run_sparse_checkout()
+                _report_cow_population(
+                    worktree_path,
+                    enabled=True,
+                    pattern=cow_pattern,
+                    operation=cow_operation,
+                    cow_result=primed,
+                    reason=None,
+                )
+                if registration_error is not None:
+                    raise registration_error
+                return True, primed
+            except Exception as retry_error:
+                raise _cow_population_failure(
+                    worktree_path,
+                    f"sparse verification failed twice ({exc}; {retry_error})",
+                ) from retry_error
         if require_cow:
             raise required_cow_failure(f"sparse checkout failed: {exc}") from exc
         if cow_on and primed is not None and checkout_done and not sparse_verification_started:
@@ -7401,7 +8348,10 @@ def _create_seat_worktree(
                     detail = (unset.stderr or unset.stdout or "").strip() or detail
                 rollback_error = detail
         try:
-            _plain_checkout_forbidden(worktree_path, "checkout --force")
+            _plain_checkout_forbidden(
+                worktree_path,
+                "checkout --force",
+            )
             _git(
                 worktree_path,
                 "-c",
@@ -7488,13 +8438,10 @@ def _create_seat_worktree(
             "restored full seat",
             file=sys.stderr,
         )
-        if cow_on:
-            fallback_reason = fallback_reason or f"sparse-checkout-failed: {exc}"
-            sparse_fell_back_to_full = True
         if registration_error is not None:
             raise registration_error
         if not cow_on:
-            return False
+            return False, None
         primed = None
 
     _report_cow_population(
@@ -7503,11 +8450,11 @@ def _create_seat_worktree(
         pattern=cow_pattern,
         operation=cow_operation,
         cow_result=primed,
-        reason=fallback_reason,
+        reason=None if primed is not None else fallback_reason,
     )
     if registration_error is not None:
         raise registration_error
-    return not sparse_fell_back_to_full
+    return True, primed
 
 
 def _seat_head_from_metadata(worktree_path: Path) -> str | None:
@@ -7750,9 +8697,26 @@ def _refuse_ignored_tree_collisions(
     deadline: float | None = None,
     pass_fds: tuple[int, ...] = (),
     additional_paths: Iterable[str] = (),
+    include_untracked: bool = False,
 ) -> None:
-    # Keep ignored files granular so tracked siblings do not look like collisions.
-    ignored = list(
+    # Keep paths granular so tracked siblings do not look like collisions.
+    payload_paths: list[str] = []
+    if include_untracked:
+        payload_paths.extend(
+            _nul_paths(
+                _git_nul(
+                    worktree_path,
+                    "ls-files",
+                    "-z",
+                    "--others",
+                    "--exclude-standard",
+                    timeout=timeout,
+                    deadline=deadline,
+                    pass_fds=pass_fds,
+                )
+            )
+        )
+    payload_paths.extend(
         _nul_paths(
             _git_nul(
                 worktree_path,
@@ -7767,8 +8731,9 @@ def _refuse_ignored_tree_collisions(
             )
         )
     )
-    ignored.extend(additional_paths)
-    if not ignored:
+    payload_paths.extend(additional_paths)
+    payload_paths = list(dict.fromkeys(payload_paths))
+    if not payload_paths:
         return
     tree_paths = _tree_paths(
         worktree_path, target, timeout=timeout,
@@ -7883,7 +8848,7 @@ def _refuse_ignored_tree_collisions(
         changed_excludes_paths & changed_ignore_path_set
     )
 
-    for raw_path in ignored:
+    for raw_path in payload_paths:
         path = raw_path.rstrip("/")
         if not path:
             continue
@@ -7915,54 +8880,46 @@ def _refuse_ignored_tree_collisions(
                 else "collides with the target tree"
             )
             raise WorktreeSeatResetRefused(
-                f"ignored path {raw_path!r} {reason}; refusing reset"
+                f"untracked or ignored path {raw_path!r} {reason}; refusing reset"
             )
 
 
-def _clean_seat_checkout_payload(
-    worktree_path: Path, *, clean_ignored: bool, deadline: float | None = None
+def _refuse_forced_checkout_overwrites(
+    worktree_path: Path,
+    *,
+    head: str,
+    target: str,
+    timeout: float | None = None,
+    deadline: float | None = None,
+    pass_fds: tuple[int, ...] = (),
 ) -> None:
-    deadline_kwargs = {"deadline": deadline} if deadline is not None else {}
-    if clean_ignored:
-        _git(
+    try:
+        _refuse_ignored_tree_collisions(
             worktree_path,
-            "clean",
-            "-fdX",
-            "-e",
-            ".goal-flight",
-            "--",
-            ".",
-            **deadline_kwargs,
+            head=head,
+            target=target,
+            timeout=timeout,
+            deadline=deadline,
+            pass_fds=pass_fds,
+            include_untracked=True,
         )
-        remaining = _nul_paths(
-            _git_nul(
-                worktree_path,
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "-z",
-                **deadline_kwargs,
-            )
-        )
-        remaining = [
-            item
-            for item in remaining
-            if item != ".goal-flight" and not item.startswith(".goal-flight/")
-        ]
-        if remaining:
-            raise WorktreeSeatResetRefused(
-                "ignored content remained after archive and cleanup: "
-                + ", ".join(remaining[:5])
-            )
-    _git(
-        worktree_path,
-        "clean",
-        "-fd",
-        "-e",
-        ".goal-flight",
-        **deadline_kwargs,
-    )
+    except (WorktreeSeatError, OSError) as exc:
+        raise WorktreeSeatPayloadMoveRefused(
+            f"untracked or ignored checkout paths could not be proven safe for "
+            f"{worktree_path.name}; refusing checkout: {exc}"
+        ) from exc
+
+
+def _remint_archive_paths(worktree_path: Path, *, deadline: float) -> list[str]:
+    paths = set(_nul_paths(_git_nul(
+        worktree_path, "ls-files", "--others", "--exclude-standard", "-z",
+        deadline=deadline,
+    )))
+    paths.update(_nul_paths(_git_nul(
+        worktree_path, "ls-files", "--others", "--ignored", "--exclude-standard",
+        "-z", "--", SEAT_NOTES_NAMESPACE, deadline=deadline,
+    )))
+    return sorted(path.rstrip("/") for path in paths)
 
 
 def _checkout_payload_paths(
@@ -7984,14 +8941,109 @@ def _checkout_payload_paths(
             path
             for path in _nul_paths(_git_nul(worktree_path, *args, **git_kwargs))
         )
+    return _checkout_payload_path_roots(paths)
+
+
+def _seat_payload_stash_parent(worktree_path: Path) -> Path:
+    return worktree_path.parent / ".goalflight-seat-stash"
+
+
+def _seat_reset_payload_paths(
+    worktree_path: Path, *, preserve_cow_payload: bool,
+) -> list[str]:
+    deadline = time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S
+    directory_args = () if preserve_cow_payload else ("--directory",)
+    all_paths = _nul_paths(
+        _git_nul(
+            worktree_path,
+            "ls-files",
+            "--others",
+            *directory_args,
+            "-z",
+            deadline=deadline,
+        )
+    )
+    ordinary_paths = _nul_paths(
+        _git_nul(
+            worktree_path,
+            "ls-files",
+            "--others",
+            *directory_args,
+            "--exclude-standard",
+            "-z",
+            deadline=deadline,
+        )
+    )
+    if preserve_cow_payload:
+        untracked = set(ordinary_paths)
+        all_paths = [path for path in all_paths if not (
+            is_reserved_seat_notes_path(path)
+            or (_is_cache_payload_path(path) and path not in untracked)
+        )]
+        ordinary_paths = []
+    roots = _checkout_payload_path_roots([*all_paths, *ordinary_paths])
+    tracked_paths = set(
+        _nul_paths(_git_nul(worktree_path, "ls-files", "-z", deadline=deadline))
+    )
+
+    empty_dirs: list[str] = []
+    worktree_root = worktree_path.resolve(strict=True)
+
+    def record_empty_directories(directory: Path, relative: str = "") -> None:
+        if time.monotonic() >= deadline:
+            raise WorktreeSeatResetRefused(
+                f"empty-directory scan deadline expired for {worktree_path.name}"
+            )
+        try:
+            with os.scandir(directory) as iterator:
+                entries = list(iterator)
+        except OSError as exc:
+            raise WorktreeSeatResetRefused(
+                f"cannot inspect empty directories in {worktree_path.name}: {exc}"
+            ) from exc
+        for entry in entries:
+            if not relative and entry.name == ".git":
+                continue
+            child_relative = f"{relative}/{entry.name}" if relative else entry.name
+            if any(
+                child_relative == root or child_relative.startswith(root + "/")
+                for root in roots
+            ):
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    child_path = worktree_root / child_relative
+                    with os.scandir(child_path) as child_entries:
+                        is_empty = next(child_entries, None) is None
+                    if is_empty and child_relative not in tracked_paths:
+                        empty_dirs.append(child_relative)
+                    elif not is_empty:
+                        record_empty_directories(child_path, child_relative)
+            except OSError as exc:
+                raise WorktreeSeatResetRefused(
+                    f"cannot inspect empty directory {child_relative!r}; refusing reset"
+                ) from exc
+
+    record_empty_directories(worktree_root)
+    roots.extend(empty_dirs)
+    return _checkout_payload_path_roots(roots)
+
+
+def _checkout_payload_path_roots(paths: Sequence[str]) -> list[str]:
     roots: list[str] = []
     for raw in sorted(
-        (path.rstrip("/") for path in paths),
+        {path.rstrip("/") for path in paths},
         key=lambda path: (path.count("/"), path),
     ):
-        if not raw or raw == "." or raw.startswith("/") or ".." in Path(raw).parts:
+        if (
+            not raw
+            or raw == "."
+            or raw.startswith("/")
+            or ".." in Path(raw).parts
+            or raw.split("/", 1)[0] == ".git"
+        ):
             raise WorktreeSeatResetRefused(
-                f"unsafe untracked path {raw!r}; refusing seat retirement"
+                f"unsafe untracked path {raw!r}; refusing seat preparation"
             )
         if any(raw == parent or raw.startswith(parent + "/") for parent in roots):
             continue
@@ -7999,33 +9051,319 @@ def _checkout_payload_paths(
     return roots
 
 
-def _move_checkout_payload(
-    worktree_path: Path, stash_payload: Path, paths: list[str]
-) -> None:
-    for relative in paths:
-        source = worktree_path / relative
+def _stash_seat_reset_payload(
+    worktree_path: Path,
+    *,
+    prior_dispatch_id: str | None,
+    lock_file: TextIO,
+    dispatch_id: str,
+    controller_label: str | None,
+    preserve_cow_payload: bool = False,
+) -> tuple[Path | None, list[str]]:
+    paths = _seat_reset_payload_paths(
+        worktree_path, preserve_cow_payload=preserve_cow_payload,
+    )
+    if not paths:
+        return None, []
+    stash_parent = _seat_payload_stash_parent(worktree_path)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    owner = prior_dispatch_id or "unknown-dispatch"
+    occupant = goalflight_compat.safe_dispatch_filename(
+        owner
+    )
+    stash_root = stash_parent / f"{worktree_path.name}-{occupant}-{stamp}"
+    lock_metadata = _lock_metadata(lock_file)
+    move_dispatch_id = str(
+        lock_metadata.get("dispatch_id") or prior_dispatch_id or dispatch_id
+    )
+    move_controller_label = (
+        lock_metadata.get("controller_label") or controller_label
+    )
+    move_attempted = False
+    stash_created = False
+    try:
+        if stash_parent.is_symlink():
+            raise OSError(f"seat payload stash parent is a symlink: {stash_parent}")
+        _mkdir_and_fsync_parents(stash_parent)
+        stash_root.mkdir()
+        stash_created = True
+        payload_root = stash_root / "payload"
+        payload_root.mkdir()
+        manifest = {"owner": owner, "paths": paths}
+        manifest_path = stash_root / "manifest.json"
+        with manifest_path.open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps(manifest, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        _fsync_directory(stash_root)
+        _fsync_directory(stash_parent)
+        move_attempted = True
         try:
-            source.lstat()
-        except OSError as exc:
-            raise WorktreeSeatResetRefused(
-                f"cannot preserve untracked path {relative!r}; refusing seat retirement"
+            _write_occupant(
+                lock_file,
+                seat_name=worktree_path.name,
+                dispatch_id=move_dispatch_id,
+                controller_label=move_controller_label,
+                reconciliation_required="seat payload stash move in progress",
+            )
+        except Exception as exc:
+            raise WorktreeSeatPayloadMoveRefused(
+                f"cannot mark seat {worktree_path.name} before its payload move"
             ) from exc
-        target = stash_payload / relative
-        _mkdir_and_fsync_parents(target.parent)
+        _move_checkout_payload(worktree_path, payload_root, paths)
+        _fsync_directory(worktree_path)
         try:
+            _write_occupant(
+                lock_file,
+                seat_name=worktree_path.name,
+                dispatch_id=move_dispatch_id,
+                controller_label=move_controller_label,
+            )
+        except Exception as exc:
+            raise WorktreeSeatResetRefused(
+                f"cannot clear seat payload move marker for {worktree_path.name}"
+            ) from exc
+    except (OSError, WorktreeSeatResetRefused) as exc:
+        rollback_errors = getattr(exc, "rollback_errors", ())
+        move_rolled_back = isinstance(exc, WorktreeSeatPayloadMoveRefused)
+        if (
+            stash_created
+            and (not move_attempted or move_rolled_back and not rollback_errors)
+            and _path_presence(stash_root) == "present"
+        ):
+            with contextlib.suppress(OSError):
+                shutil.rmtree(stash_root)
+        raise WorktreeSeatPayloadMoveRefused(
+            f"seat payload could not be stashed at {stash_root}; refusing reset: {exc}"
+            + (
+                "; rollback failed: " + "; ".join(rollback_errors)
+                if rollback_errors else ""
+            ),
+            rollback_errors=rollback_errors,
+        ) from exc
+    return stash_root, paths
+
+
+def _restore_seat_reset_payload(
+    worktree_path: Path,
+    stash_root: Path,
+    paths: Sequence[str],
+    *,
+    lock_file: TextIO,
+    dispatch_id: str,
+    controller_label: str | None,
+) -> None:
+    try:
+        info = stash_root.lstat()
+    except OSError as exc:
+        raise WorktreeSeatPayloadMoveRefused(
+            f"cannot inspect seat payload stash {stash_root}; refusing resume"
+        ) from exc
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise WorktreeSeatPayloadMoveRefused(
+            f"seat payload stash {stash_root} is not a directory; refusing resume"
+        )
+    payload_root = stash_root / "payload"
+    try:
+        _write_occupant(
+            lock_file,
+            seat_name=worktree_path.name,
+            dispatch_id=dispatch_id,
+            controller_label=controller_label,
+            reconciliation_required="seat payload restore move in progress",
+        )
+    except Exception as exc:
+        raise WorktreeSeatPayloadMoveRefused(
+            f"cannot mark seat {worktree_path.name} before payload restore"
+        ) from exc
+    try:
+        _move_checkout_payload(payload_root, worktree_path, list(paths))
+        shutil.rmtree(stash_root)
+        _fsync_directory(stash_root.parent)
+        _write_occupant(
+            lock_file,
+            seat_name=worktree_path.name,
+            dispatch_id=dispatch_id,
+            controller_label=controller_label,
+        )
+    except WorktreeSeatPayloadMoveRefused:
+        raise
+    except Exception as exc:
+        raise WorktreeSeatPayloadMoveRefused(
+            f"seat payload restore for {worktree_path.name} did not commit; "
+            "refusing resume"
+        ) from exc
+
+
+def _restore_seat_payload_for_owner(
+    project_root: Path,
+    worktree_path: Path,
+    *,
+    owners: Sequence[str],
+    lock_file: TextIO,
+    dispatch_id: str,
+    controller_label: str | None,
+) -> Path | None:
+    """Restore only this dispatch's saved payload after resume recovery."""
+    deadline = time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S
+    stash_parent = _seat_payload_stash_parent(worktree_path)
+    owner_ids = {str(owner) for owner in owners if str(owner)}
+    owner_names = sorted(
+        {goalflight_compat.safe_dispatch_filename(owner) for owner in owner_ids}
+    )
+    if not owner_names:
+        return None
+    owner_pattern = "|".join(re.escape(owner) for owner in owner_names)
+    owner_suffix = re.compile(
+        rf"-(?:{owner_pattern})-"
+        r"\d{8}T\d{6}\.\d{6}Z$"
+    )
+    with _hold_worktree_mutation_lock(project_root, deadline=deadline):
+        state = _path_presence(stash_parent)
+        if state == "absent":
+            return None
+        if state != "present" or stash_parent.is_symlink():
+            raise WorktreeSeatPayloadMoveRefused(
+                f"seat payload stash root {stash_parent} cannot be inspected"
+            )
+        matches: list[tuple[Path, list[str]]] = []
+        try:
+            with os.scandir(stash_parent) as entries:
+                for entry in entries:
+                    if not owner_suffix.search(entry.name):
+                        continue
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        raise WorktreeSeatPayloadMoveRefused(
+                            f"seat payload stash {entry.path} is not a real directory"
+                        )
+                    manifest_path = Path(entry.path) / "manifest.json"
+                    try:
+                        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError, TypeError) as exc:
+                        raise WorktreeSeatPayloadMoveRefused(
+                            f"seat payload stash {entry.path} has no valid manifest"
+                        ) from exc
+                    if not isinstance(manifest, dict):
+                        raise WorktreeSeatPayloadMoveRefused(
+                            f"seat payload stash {entry.path} has an invalid manifest"
+                        )
+                    if manifest.get("owner") not in owner_ids:
+                        continue
+                    paths = manifest.get("paths")
+                    if (
+                        not isinstance(paths, list)
+                        or any(not isinstance(path, str) for path in paths)
+                    ):
+                        raise WorktreeSeatPayloadMoveRefused(
+                            f"seat payload stash {entry.path} has invalid paths"
+                        )
+                    matches.append((Path(entry.path), paths))
+        except OSError as exc:
+            raise WorktreeSeatPayloadMoveRefused(
+                f"cannot inspect seat payload stashes in {stash_parent}: {exc}"
+            ) from exc
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise WorktreeSeatPayloadMoveRefused(
+                f"multiple seat payload stashes match resume lineage in {stash_parent}"
+            )
+        stash_root, paths = matches[0]
+        _restore_seat_reset_payload(
+            worktree_path,
+            stash_root,
+            paths,
+            lock_file=lock_file,
+            dispatch_id=dispatch_id,
+            controller_label=controller_label,
+        )
+        return stash_root
+
+
+def _move_checkout_payload(
+    source_root: Path, target_root: Path, paths: list[str]
+) -> None:
+    try:
+        source_info = source_root.lstat()
+        if not stat.S_ISDIR(source_info.st_mode) or stat.S_ISLNK(source_info.st_mode):
+            raise OSError(f"source root is not a real directory: {source_root}")
+        _mkdir_and_fsync_parents(target_root)
+        target_info = target_root.lstat()
+        if not stat.S_ISDIR(target_info.st_mode) or stat.S_ISLNK(target_info.st_mode):
+            raise OSError(f"target root is not a real directory: {target_root}")
+        if source_info.st_dev != target_info.st_dev:
+            raise OSError("source and target roots are on different filesystems")
+        planned: list[tuple[str, Path, Path]] = []
+        for relative in _checkout_payload_path_roots(paths):
+            source = source_root / relative
+            target = target_root / relative
+            _verify_checkout_payload_parent(source_root, source.parent)
+            _verify_checkout_payload_parent(target_root, target.parent)
+            source_info = source.lstat()
+            if source_info.st_dev != target_info.st_dev:
+                raise OSError(f"payload path is on another filesystem: {relative!r}")
+            if _path_presence(target) != "absent":
+                raise FileExistsError(f"payload destination already exists: {target}")
+            planned.append((relative, source, target))
+    except (OSError, WorktreeSeatResetRefused) as exc:
+        raise WorktreeSeatPayloadMoveRefused(
+            f"cannot plan same-volume payload move from {source_root} to {target_root}: {exc}"
+        ) from exc
+
+    moved: list[tuple[str, Path, Path]] = []
+    try:
+        for relative, source, target in planned:
+            if _path_presence(target) != "absent":
+                raise FileExistsError(f"payload destination appeared during move: {target}")
+            _mkdir_and_fsync_parents(target.parent)
             os.rename(source, target)
+            moved.append((relative, source, target))
             _fsync_directory(source.parent)
             _fsync_directory(target.parent)
-        except OSError as exc:
-            raise WorktreeSeatResetRefused(
-                f"cannot preserve untracked path {relative!r} by same-volume rename; "
-                "refusing seat retirement"
-            ) from exc
+    except (OSError, WorktreeSeatResetRefused) as exc:
+        rollback_errors: list[str] = []
+        for relative, source, target in reversed(moved):
+            try:
+                if _path_presence(source) != "absent":
+                    raise FileExistsError(f"payload source reappeared during rollback: {source}")
+                _mkdir_and_fsync_parents(source.parent)
+                os.rename(target, source)
+                _fsync_directory(source.parent)
+                _fsync_directory(target.parent)
+            except (OSError, WorktreeSeatResetRefused) as rollback_error:
+                rollback_errors.append(f"{relative}: {rollback_error}")
+        raise WorktreeSeatPayloadMoveRefused(
+            f"same-volume payload move from {source_root} to {target_root} failed: {exc}"
+            + (
+                "; rollback failed: " + "; ".join(rollback_errors)
+                if rollback_errors else "; moved paths were returned to their sources"
+            ),
+            rollback_errors=rollback_errors,
+        ) from exc
 
 
 def _remint_stash_root(worktree_path: Path) -> Path:
     """Return the durable, same-volume payload stash for one seat."""
     return worktree_path.parent / ".goalflight-seat-remint" / worktree_path.name
+
+
+def _parked_seat_root(worktree_path: Path) -> Path:
+    stash = _remint_stash_root(worktree_path)
+    return stash.with_name(f"{stash.name}.parked")
+
+
+def _park_seat(worktree_path: Path, admin: Path | None, park: Path) -> None:
+    """Unregister first so there is never a registered, missing checkout."""
+    if admin is not None:
+        admin_backup = park / "admin"
+        _mkdir_and_fsync_parents(admin_backup)
+        os.rename(admin, admin_backup / admin.name)
+        _fsync_directory(admin_backup)
+        _fsync_directory(admin.parent)
+    if _path_presence(worktree_path) != "absent":
+        os.rename(worktree_path, park / "checkout")
+        _fsync_directory(park)
+        _fsync_directory(worktree_path.parent)
 
 
 def _fsync_directory(path: Path) -> None:
@@ -8081,9 +9419,15 @@ def _write_remint_manifest(
         "checkout": str(worktree_path.resolve(strict=False)),
         "files": paths,
     }
+    _store_remint_manifest(stash_root, manifest)
+    return stash_root
+
+
+def _store_remint_manifest(stash_root: Path, manifest: dict) -> None:
     manifest_path = stash_root / "manifest.json"
     temporary = stash_root / "manifest.json.tmp"
     try:
+        temporary.unlink(missing_ok=True)
         with temporary.open("x", encoding="utf-8") as stream:
             stream.write(json.dumps(manifest, sort_keys=True) + "\n")
             stream.flush()
@@ -8092,10 +9436,9 @@ def _write_remint_manifest(
         _fsync_directory(stash_root)
     except OSError as exc:
         raise WorktreeSeatResetRefused(
-            f"cannot record remint payload recovery for {worktree_path.name}; "
+            f"cannot record remint payload recovery for {stash_root.name}; "
             "refusing seat retirement"
         ) from exc
-    return stash_root
 
 
 def _read_remint_manifest(
@@ -8109,6 +9452,13 @@ def _read_remint_manifest(
         raise WorktreeSeatResetRefused(
             f"remint payload stash for {worktree_path.name} is not a readable directory; "
             "refusing slot"
+        )
+    if any(
+        _path_presence(stash_root / name) != "absent" for name in ("checkout", "admin")
+    ):
+        raise WorktreeSeatResetRefused(
+            f"interrupted remint for {worktree_path.name}; prior checkout or "
+            f"Git metadata preserved at {stash_root}; refusing slot"
         )
     manifest_path = stash_root / "manifest.json"
     if _path_presence(manifest_path) == "absent":
@@ -8248,6 +9598,41 @@ def _remint_archive_checkout_identity(
     return str(checkout)
 
 
+REMINT_ARCHIVE_MAX_BYTES = 20 * 1024**3
+_REMINT_ARCHIVE_TIMESTAMP = "%Y%m%dT%H%M%S.%fZ"
+
+
+def _remint_archive_sizes(root: Path, deadline: float | None) -> dict[Path, int]:
+    """Count all snapshots, including those the fleet sweep cannot evict."""
+    sizes: dict[Path, int] = {}
+    for directory, dirs, files in os.walk(root):
+        if deadline is not None and time.monotonic() >= deadline:
+            return {}
+        current = Path(directory)
+        parts = current.relative_to(root).parts
+        if len(parts) < 3:
+            continue
+        depth = 3 if is_pool_seat_path(parts[1]) else 4
+        if len(parts) < depth:
+            continue
+        snapshot = root.joinpath(*parts[:depth])
+        if len(parts) == depth:
+            try:
+                dt.datetime.strptime(snapshot.name, _REMINT_ARCHIVE_TIMESTAMP)
+            except ValueError:
+                dirs.clear()
+                continue
+            sizes[snapshot] = 0
+        for name in files:
+            if deadline is not None and time.monotonic() >= deadline:
+                return {}
+            try:
+                sizes[snapshot] += (current / name).lstat().st_size
+            except FileNotFoundError:
+                continue
+    return sizes
+
+
 def _prune_remint_archives(
     archive_slot_root: Path,
     *,
@@ -8259,6 +9644,8 @@ def _prune_remint_archives(
     dry_run: bool = False,
     ambiguous_archives: list[Path] | None = None,
     prune_candidates: list[Path] | None = None,
+    eviction_candidates: list[Path] | None = None,
+    evict: Path | None = None,
 ) -> int:
     if _path_presence(archive_slot_root) != "present" or archive_slot_root.is_symlink():
         return 0
@@ -8282,7 +9669,7 @@ def _prune_remint_archives(
                 continue
             try:
                 archived_at = dt.datetime.strptime(
-                    entry.name, "%Y%m%dT%H%M%S.%fZ"
+                    entry.name, _REMINT_ARCHIVE_TIMESTAMP
                 ).replace(tzinfo=dt.timezone.utc)
             except ValueError:
                 # Unparseable archive names are retained; their age is unknown.
@@ -8319,33 +9706,36 @@ def _prune_remint_archives(
         ):
             return 0
 
-    removed = False
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)
     removed_count = 0
     for identity, identity_archives in archives.items():
         if keep_identity is not None and identity != keep_identity:
             continue
         newest = max(archived_at for archived_at, _entry in identity_archives)
-        for archived_at, entry in identity_archives:
+        for archived_at, entry in sorted(identity_archives):
             if deadline is not None and time.monotonic() >= deadline:
                 break
             if pending_stash_root is not None and _path_presence(pending_stash_root) != "absent":
                 break
-            if archived_at == newest or (
-                keep_archive is not None and entry.name == keep_archive.name
-            ):
-                continue
             archive_path = Path(entry.path)
+            if archived_at > cutoff or archive_path == keep_archive:
+                continue
+            if evict is not None:
+                if archive_path != evict:
+                    continue
+            elif archived_at == newest:
+                if eviction_candidates is not None:
+                    eviction_candidates.append(archive_path)
+                continue
+            if not dry_run:
+                try:
+                    shutil.rmtree(entry.path)
+                    removed_count += 1
+                except FileNotFoundError:
+                    continue
             if prune_candidates is not None:
                 prune_candidates.append(archive_path)
-            if dry_run:
-                continue
-            try:
-                shutil.rmtree(entry.path)
-                removed = True
-                removed_count += 1
-            except FileNotFoundError:
-                continue
-    if removed:
+    if removed_count:
         _fsync_directory(archive_slot_root)
     return removed_count
 
@@ -8359,7 +9749,7 @@ def _archive_remint_stash(
         )
     archive_slot_root = _remint_archive_slot_root(project_root, worktree_path)
     _mkdir_and_fsync_parents(archive_slot_root)
-    timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    timestamp = dt.datetime.now(dt.timezone.utc).strftime(_REMINT_ARCHIVE_TIMESTAMP)
     archive_path = archive_slot_root / timestamp
     try:
         os.rename(stash_root, archive_path)
@@ -8403,7 +9793,35 @@ def _reconcile_remint_payload(
     if state == "absent":
         return True
     try:
-        _restore_checkout_payload(worktree_path, stash_root / "payload", paths)
+        payload = stash_root / "payload"
+        if payload.is_symlink():
+            raise WorktreeSeatResetRefused(f"unsafe remint payload directory: {payload}")
+        _restore_checkout_payload(worktree_path, payload, paths)
+        # Older stashes include ignored checkout data. Once restored, narrow
+        # the recovery record durably before discarding any disposable bytes.
+        eligible = set(_remint_archive_paths(
+            worktree_path, deadline=time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S,
+        ))
+        retained = [path for path in paths if path in eligible]
+        if retained != paths:
+            manifest = json.loads((stash_root / "manifest.json").read_text(encoding="utf-8"))
+            _store_remint_manifest(stash_root, {**manifest, "files": retained})
+
+        # Repeat cleanup even after a crash following the manifest update.
+        # Git can list a nested repository as one opaque directory.
+        def filter_payload(directory: Path) -> None:
+            for item in directory.iterdir():
+                if str(item.relative_to(payload)) in eligible:
+                    continue
+                if item.is_symlink() or not item.is_dir():
+                    item.unlink()
+                else:
+                    filter_payload(item)
+                    if not any(item.iterdir()):
+                        item.rmdir()
+
+        if payload.exists():
+            filter_payload(payload)
         _archive_remint_stash(project_root, worktree_path, stash_root)
     except (OSError, WorktreeSeatError) as exc:
         raise WorktreeSeatResetRefused(
@@ -8411,6 +9829,42 @@ def _reconcile_remint_payload(
             f"payload remains preserved in its stash or archive; refusing slot ({exc})"
         ) from exc
     return False
+
+
+def _restore_clean_missing_index(worktree_path: Path, index: Path) -> None:
+    """Prove the checkout matches HEAD before supplying an index for remint."""
+    deadline = time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S
+    if _path_presence(index.with_name("index.lock")) != "absent":
+        raise WorktreeSeatResetRefused(f"cannot rebuild missing index while locked: {index}")
+    with tempfile.TemporaryDirectory(prefix="goalflight-index-", dir=index.parent) as temp:
+        rebuilt = Path(temp) / "index"
+        git_env = {**os.environ, "GIT_INDEX_FILE": str(rebuilt)}
+        _git(worktree_path, "read-tree", "HEAD", env=git_env, deadline=deadline)
+        status = _status_records(worktree_path, env=git_env, deadline=deadline)
+        deleted = [paths[0] for change, paths in status if change == " D"]
+        sparse = _git_proc(
+            worktree_path, "config", "--get", "--bool", "core.sparseCheckout",
+            deadline=deadline,
+        )
+        if deleted and sparse is not None and sparse.returncode == 0 and sparse.stdout.strip() == "true":
+            included = set(_nul_paths(_git_nul(
+                worktree_path, "sparse-checkout", "check-rules", "-z",
+                input_text="\0".join(deleted) + "\0", env=git_env, deadline=deadline,
+            )))
+            excluded = [path for path in deleted if path not in included]
+            if excluded:
+                _git(
+                    worktree_path, "update-index", "--skip-worktree", "-z", "--stdin",
+                    input_text="\0".join(excluded) + "\0", env=git_env, deadline=deadline,
+                )
+                status = _status_records(worktree_path, env=git_env, deadline=deadline)
+        if any(_status_is_product(record) for record in status):
+            raise WorktreeSeatResetRefused(
+                f"worktree {worktree_path.name} differs from HEAD with its index missing"
+            )
+        # Never overwrite an index that appeared during verification.
+        os.link(rebuilt, index)
+        _fsync_directory(index.parent)
 
 
 def _refuse_remint_payload_collisions(
@@ -8428,6 +9882,8 @@ def _refuse_remint_payload_collisions(
 def _restore_checkout_payload(
     worktree_path: Path, stash_payload: Path, paths: list[str]
 ) -> None:
+    import goalflight_seat_cow as cow
+
     for relative in paths:
         saved = stash_payload / relative
         target = worktree_path / relative
@@ -8448,13 +9904,12 @@ def _restore_checkout_payload(
             raise WorktreeSeatResetRefused(
                 f"cannot inspect remint payload path {relative!r}; refusing slot"
             )
-        saved_identity = _remint_payload_identity(saved)
         if target_state == "unknown":
             raise WorktreeSeatResetRefused(
                 f"cannot inspect checkout path {relative!r} while restoring payload"
             )
         if target_state == "present":
-            if _remint_payload_identity(target) == saved_identity:
+            if _remint_payload_identity(target) == _remint_payload_identity(saved):
                 continue
             raise WorktreeSeatResetRefused(
                 f"untracked path {relative!r} collides after seat creation; "
@@ -8463,30 +9918,12 @@ def _restore_checkout_payload(
         _mkdir_and_fsync_parents(target.parent)
         _verify_checkout_payload_parent(worktree_path, target.parent)
         try:
-            deadline = time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S
-            result = goalflight_subprocess.run_with_deadline(
-                ["cp", "-c", "-R", "-p", "--", str(saved), str(target.parent)],
-                deadline=deadline,
-                timeout=SEAT_RESET_GIT_TIMEOUT_S,
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=False,
-                kill_process_group_on_failure=True,
-            )
-            if result.returncode != 0:
-                detail = (result.stderr or result.stdout or "").strip()
-                raise OSError(detail or f"cp -c exited {result.returncode}")
+            cow._clone_entry(saved, target)
             _fsync_directory(target.parent)
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, cow.CowFallback) as exc:
             raise WorktreeSeatResetRefused(
-                f"cannot clone remint payload path {relative!r}; refusing slot"
+                f"cannot clone remint payload path {relative!r}; refusing slot ({exc})"
             ) from exc
-        if _remint_payload_identity(target) != saved_identity:
-            raise WorktreeSeatResetRefused(
-                f"cannot verify restored remint payload path {relative!r}; "
-                "payload recovery record remains preserved"
-            )
 
 
 def _remint_payload_identity(path: Path) -> tuple:
@@ -8560,18 +9997,29 @@ def _retire_seat_worktree(
     occupancy_lock: WorktreePathLock,
     deadline: float | None = None,
     registry_root: Path | None = None,
+    backup: Path | None = None,
 ) -> None:
     lock_path = worktree_path_lock_path(worktree_path)
     operation_deadline = deadline or time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S
     registry_root = registry_root or _git_common_dir(
         project_root, deadline=operation_deadline
     )
+    if backup is not None and (
+        not _admin_dir_is_direct_child(registry_root, lock_path.parent)
+        or _path_presence(lock_path.parent / "locked") != "absent"
+    ):
+        raise WorktreeSeatResetRefused(
+            f"cannot set aside unverified or locked registration for {worktree_path}"
+        )
     _release_registered_occupancy_for_removal(
         lock_path,
         registry_root=registry_root,
         deadline=operation_deadline,
         held_fd=occupancy_lock.fileno(),
     )
+    if backup is not None:
+        _park_seat(worktree_path, lock_path.parent, backup)
+        return
     try:
         try:
             _git(
@@ -8616,18 +10064,7 @@ def _retire_seat_worktree(
             raise WorktreeSeatResetRefused(
                 f"worktree registration for {worktree_path} remained after retirement"
             )
-        marker = _worktree_seat_unusable_path(worktree_path)
-        try:
-            marker_info = marker.lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            if not stat.S_ISREG(marker_info.st_mode):
-                raise WorktreeSeatResetRefused(
-                    f"unusable-seat marker is not a regular file: {marker}"
-                )
-            marker.unlink()
-            _fsync_directory(marker.parent)
+        _clear_worktree_seat_unusable_marker(worktree_path)
     except (OSError, subprocess.SubprocessError, WorktreeSeatError) as exc:
         marker = _worktree_seat_unusable_path(worktree_path)
         try:
@@ -8659,8 +10096,32 @@ def _discard_failed_cow_worktree(
     *,
     occupancy_lock: WorktreePathLock | None = None,
 ) -> None:
-    deadline = time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S
+    deadline = _cap_seat_deadline(time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S)
     common_dir = _git_common_dir(project_root, deadline=deadline)
+    immutable_flags = getattr(stat, "UF_IMMUTABLE", 0) | getattr(
+        stat, "SF_IMMUTABLE", 0
+    )
+    if immutable_flags:
+        lock_path = worktree_path_lock_path(worktree_path)
+        try:
+            candidates = [worktree_path, *lock_path.parent.iterdir()]
+        except OSError as exc:
+            raise WorktreeSeatResetRefused(
+                f"cannot inspect failed CoW checkout registration before cleanup: {exc}"
+            ) from exc
+        for candidate in candidates:
+            try:
+                flags = getattr(candidate.lstat(), "st_flags", 0)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise WorktreeSeatResetRefused(
+                    f"cannot inspect failed CoW cleanup path {candidate}: {exc}"
+                ) from exc
+            if flags & immutable_flags:
+                raise WorktreeSeatResetRefused(
+                    f"immutable path prevents failed CoW cleanup: {candidate}"
+                )
     with _hold_worktree_mutation_lock(project_root, deadline=deadline):
         with _acquire_worktree_path_transition_fence(
             worktree_path,
@@ -8691,6 +10152,120 @@ def _discard_failed_cow_worktree(
                     lock.release()
 
 
+def _restore_parked_seat(
+    project_root: Path,
+    worktree_path: Path,
+    *,
+    common: Path,
+    deadline: float,
+    old_fd: int | None = None,
+    replacement_fd: int | None = None,
+) -> None:
+    """Roll back an incomplete move with the seat, mutation and transition locks held."""
+    park = _parked_seat_root(worktree_path)
+    if park.is_symlink() or not park.is_dir():
+        raise WorktreeSeatResetRefused(f"cannot verify parked checkout: {park}")
+    admin_backup = park / "admin"
+    admins = list(admin_backup.iterdir()) if admin_backup.is_dir() else []
+    if not admins:
+        if _path_presence(park / "checkout") != "absent":
+            raise WorktreeSeatResetRefused(f"parked checkout has no registration: {park}")
+        shutil.rmtree(park)
+        return
+    if len(admins) != 1 or admins[0].is_symlink():
+        raise WorktreeSeatResetRefused(f"cannot identify parked registration at {park}")
+    admin, = admins
+    admin_root = common / "worktrees"
+    old_checkout = park / "checkout"
+    with contextlib.ExitStack() as locks:
+        if old_fd is None:
+            try:
+                old_fd = _open_lock_path_safely(admin / OCCUPANCY_LOCK_NAME, os.O_RDWR)
+            except FileNotFoundError:
+                pass
+            else:
+                locks.callback(os.close, old_fd)
+                fcntl.flock(old_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if old_checkout.is_dir():
+            # A failed replacement can have a registration even if Git never
+            # finished writing its .git pointer. Match the admin backlink.
+            replacements = [
+                candidate for candidate in admin_root.iterdir()
+                if not candidate.is_symlink()
+                and _admin_dir_checkout(candidate)[1] == worktree_path
+            ] if admin_root.is_dir() else []
+            if len(replacements) > 1:
+                raise WorktreeSeatResetRefused(f"ambiguous replacement for {worktree_path}")
+            replacement_admin = replacements[0] if replacements else None
+            if replacement_admin is not None:
+                fd = _release_registered_occupancy_for_removal(
+                    replacement_admin / OCCUPANCY_LOCK_NAME, registry_root=common,
+                    deadline=deadline, held_fd=replacement_fd,
+                )
+                if fd is not None:
+                    locks.callback(os.close, fd)
+            failed = park / "failed"
+            failed.mkdir(exist_ok=True)
+            _park_seat(worktree_path, replacement_admin, failed)
+            stash = _remint_stash_root(worktree_path)
+            pending = (
+                _read_remint_manifest(project_root, worktree_path)
+                if _path_presence(stash / "manifest.json") != "absent"
+                or _path_presence(stash / "payload") != "absent"
+                else None
+            )
+            if pending is not None:
+                stash, paths = pending
+                for relative in paths:
+                    saved = stash / "payload" / relative
+                    if _path_presence(saved) == "present":
+                        target = old_checkout / relative
+                        os.rename(saved, target)
+                        _fsync_directory(saved.parent)
+                        _fsync_directory(target.parent)
+            if stash.is_dir():
+                os.rename(stash, park / "restored-payload")
+                _fsync_directory(park)
+                _fsync_directory(stash.parent)
+
+        saved_tip = park / "branch-tip"
+        if saved_tip.is_file():
+            original, replacement = saved_tip.read_text(encoding="ascii").split()
+            ref = (admin / "HEAD").read_text(encoding="utf-8").strip().removeprefix("ref: ")
+            if _git(project_root, "rev-parse", ref, deadline=deadline) != original:
+                _git(project_root, "update-ref", ref, original, replacement, deadline=deadline)
+        if old_checkout.is_dir():
+            os.rename(old_checkout, worktree_path)
+            _fsync_directory(park)
+            _fsync_directory(worktree_path.parent)
+        admin_root.mkdir(exist_ok=True)
+        os.rename(admin, admin_root / admin.name)
+        _fsync_directory(admin_backup)
+        _fsync_directory(admin_root)
+        if old_fd is not None:
+            _adopt_exclusive_lock(
+                admin_root / admin.name / OCCUPANCY_LOCK_NAME, old_fd,
+                registry_root=common, deadline=deadline,
+            )
+        shutil.rmtree(park)
+
+
+def _recover_interrupted_seat(project_root: Path, worktree_path: Path, common: Path) -> None:
+    deadline = time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S
+    try:
+        with _acquire_worktree_path_transition_fence(
+            worktree_path, shared=False, deadline=deadline, common_dir=common,
+        ):
+            _restore_parked_seat(
+                project_root, worktree_path, common=common, deadline=deadline,
+            )
+    except (OSError, WorktreeSeatError) as exc:
+        raise WorktreeSeatUnavailable(
+            f"parked seat recovery deferred for {worktree_path}: {exc}",
+            seat_name=worktree_path.name, reason=str(exc),
+        ) from exc
+
+
 def _remint_reused_seat(
     project_root: Path,
     worktree_path: Path,
@@ -8698,11 +10273,12 @@ def _remint_reused_seat(
     branch: str,
     base_commit: str,
     keep_id: str,
-    cow_plan: tuple[bool, str | None, str | None],
+    cow_plan: _CowPlan,
     occupancy_lock: WorktreePathLock | None,
-    preserve_cache_payloads: bool = False,
     probe_budget: _SeatPreparationProbeBudget | None = None,
     require_cow: bool = False,
+    private_bytes_before: int | None = None,
+    population_deadline: float | None = None,
 ) -> bool:
     remint_started = time.perf_counter()
     if occupancy_lock is None:
@@ -8726,28 +10302,55 @@ def _remint_reused_seat(
             f"cannot pin HEAD before reminting worktree {worktree_path.name}: "
             f"{pin_error}"
         )
-    payload_paths = _checkout_payload_paths(
+    payload_paths = _remint_archive_paths(
+        worktree_path, deadline=time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S,
+    )
+    restore_paths = [path for path in payload_paths if is_reserved_seat_notes_path(path)]
+    if require_cow or private_bytes_before is not None:
+        restore_paths.extend(
+            path for path in _checkout_payload_paths(
+                worktree_path, deadline=time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S,
+            )
+            if _is_cache_payload_path(path) and not is_reserved_seat_notes_path(path)
+        )
+    dirty_diff = _git_proc(
         worktree_path,
+        "diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--",
+        timeout=SEAT_RESET_GIT_TIMEOUT_S,
         deadline=time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S,
+        path_bytes=True,
     )
-    if not preserve_cache_payloads:
-        payload_paths = [
-            path for path in payload_paths if not _is_cache_payload_path(path)
-        ]
-    stash_root = (
-        _write_remint_manifest(project_root, worktree_path, payload_paths)
-        if payload_paths
-        else None
-    )
-    stash_payload = stash_root / "payload" if stash_root is not None else None
-    replacement_handed_off = False
+    if dirty_diff is None or dirty_diff.returncode != 0 or dirty_diff.stderr:
+        detail = (
+            (dirty_diff.stderr or dirty_diff.stdout).strip()
+            if dirty_diff is not None
+            else "git could not run"
+        )
+        raise WorktreeSeatResetRefused(
+            f"cannot archive tracked dirty delta for {worktree_path.name}: "
+            f"{detail or 'git diff failed'}"
+        )
+    tracked_patch = dirty_diff.stdout.encode("utf-8", "surrogateescape")
+    archive_delta = bool(payload_paths or tracked_patch)
+    common = _git_common_dir(project_root)
+    old_lock_path = worktree_path_lock_path(worktree_path)
+    old_fd = occupancy_lock.fileno()
+    target_ref = f"refs/heads/{branch}"
+    original_tip = None
+    old_head = (old_lock_path.parent / "HEAD").read_text(encoding="utf-8").strip()
+    if old_head == f"ref: {target_ref}":
+        original_tip = _git(worktree_path, "rev-parse", "HEAD")
+    park = _parked_seat_root(worktree_path)
+    retired = park.with_suffix(".retired")
+    if _path_presence(park) != "absent":
+        raise WorktreeSeatResetRefused(f"parked checkout needs recovery: {park}")
+    if retired.exists():
+        shutil.rmtree(retired)
+    old_checkout = park / "checkout"
+    stash_root = _remint_stash_root(worktree_path)
+    stash_payload = stash_root / "payload"
+    replacement = None
     try:
-        if stash_payload is not None:
-            _mkdir_and_fsync_parents(stash_payload)
-            _move_checkout_payload(worktree_path, stash_payload, payload_paths)
-        # These deadlines bound subprocesses and lock waits only. A stalled
-        # synchronous filesystem syscall can still hold this thread and the
-        # whole-pool mutation lock; in-thread deadlines cannot interrupt it.
         with _hold_worktree_mutation_lock(
             project_root,
             deadline=time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S,
@@ -8757,16 +10360,32 @@ def _remint_reused_seat(
                 shared=False,
                 nonblocking=False,
                 deadline=time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S,
+                common_dir=common,
             ):
+                _mkdir_and_fsync_parents(park)
+                if tracked_patch:
+                    patch_path = park / "tracked.patch"
+                    with patch_path.open("xb") as stream:
+                        stream.write(tracked_patch)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    _fsync_directory(park)
+                if original_tip is not None:
+                    with (park / "branch-tip").open("x", encoding="ascii") as stream:
+                        stream.write(f"{original_tip} {base_commit}\n")
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    _fsync_directory(park)
                 _retire_seat_worktree(
                     project_root,
                     worktree_path,
                     occupancy_lock=occupancy_lock,
-                    deadline=time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S,
+                    registry_root=common,
+                    backup=park,
                 )
 
                 def after_add() -> None:
-                    nonlocal replacement_handed_off
+                    nonlocal replacement
                     try:
                         replacement = _install_created_occupancy_lock(
                             worktree_path,
@@ -8774,33 +10393,10 @@ def _remint_reused_seat(
                             transition_fence_held=True,
                             deadline=time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S,
                         )
-                        old_file = occupancy_lock._lock_file
-                        new_file = replacement._lock_file
-                        if old_file is None or new_file is None:
-                            raise WorktreeSeatResetRefused(
-                                f"worktree {worktree_path.name} occupancy lock handoff "
-                                "failed; refusing seat checkout"
-                            )
-                        try:
-                            os.dup2(
-                                new_file.fileno(),
-                                old_file.fileno(),
-                                inheritable=True,
-                            )
-                        except OSError as exc:
-                            replacement.release()
-                            raise WorktreeSeatResetRefused(
-                                f"worktree {worktree_path.name} occupancy lock handoff "
-                                f"failed: {exc}; refusing seat checkout"
-                            ) from exc
-                        replacement._lock_file = None
-                        replacement_handed_off = True
-                        new_file.close()
                     finally:
                         release_mutation()
 
-                mutation_deadline = time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S
-                sparse_applied = _create_seat_worktree(
+                sparse_applied, report = _create_seat_worktree(
                     project_root,
                     worktree_path,
                     branch=branch,
@@ -8809,88 +10405,173 @@ def _remint_reused_seat(
                     after_add=after_add,
                     cow_plan=cow_plan,
                     cow_operation="remint-on-reuse",
-                    # _create_seat_worktree starts CoW population's fresh
-                    # budget after after_add releases the mutation lock.
-                    population_deadline=None,
-                    mutation_deadline=mutation_deadline,
+                    population_deadline=population_deadline,
+                    mutation_deadline=time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S,
                     probe_budget=probe_budget,
                     fail_before_checkout_on_registration_error=True,
                     require_cow=require_cow,
                 )
+                if private_bytes_before is not None and report is None:
+                    raise WorktreeSeatResetRefused(
+                        f"cannot replace retired seat {worktree_path.name} without a CoW clone"
+                    )
                 _verify_existing_seat(
                     project_root,
                     worktree_path,
                     deadline=time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S,
                     probe_budget=probe_budget,
                 )
-                if stash_payload is not None:
-                    _restore_checkout_payload(
-                        worktree_path, stash_payload, payload_paths
-                    )
-                    _archive_remint_stash(
-                        project_root, worktree_path, stash_root
-                    )
+                if restore_paths:
+                    _restore_checkout_payload(worktree_path, old_checkout, restore_paths)
                     if probe_budget is not None:
                         probe_budget.full_seat_rollback_verified = False
-                if require_cow:
-                    import goalflight_seat_cow as cow
-
-                    report = cow.read_seat_cow_report(worktree_path) or {}
-                    print(
-                        f"goalflight seat remint: path={worktree_path} "
-                        f"generation={report.get('generation', 'unknown')} "
-                        f"elapsed_s={time.perf_counter() - remint_started:.3f}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                return sparse_applied
-    except BaseException as exc:
-        if require_cow:
-            if _path_presence(worktree_path) == "present":
+                if archive_delta:
+                    _write_remint_manifest(project_root, worktree_path, payload_paths)
+                    _move_checkout_payload(old_checkout, stash_payload, payload_paths)
+                    if tracked_patch:
+                        os.rename(park / "tracked.patch", stash_root / "tracked.patch")
+                        _fsync_directory(park)
+                        _fsync_directory(stash_root)
+                assert replacement is not None
+                os.rename(park, retired)
                 try:
-                    _discard_failed_cow_worktree(
-                        project_root,
-                        worktree_path,
-                        keep_id,
-                        occupancy_lock=(
-                            occupancy_lock if replacement_handed_off else None
-                        ),
-                    )
-                except Exception as cleanup_exc:
+                    os.dup2(replacement.fileno(), old_fd, inheritable=True)
+                except OSError:
+                    os.rename(retired, park)
+                    raise
+                _fsync_directory(retired.parent)
+    except BaseException as exc:
+        with _seat_cleanup_budget():
+            deadline = _cap_seat_deadline(time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S)
+            if park.is_dir():
+                try:
+                    with _hold_worktree_mutation_lock(project_root, deadline=deadline):
+                        with _acquire_worktree_path_transition_fence(
+                            worktree_path, shared=False, nonblocking=False,
+                            deadline=deadline, common_dir=common,
+                        ):
+                            _restore_parked_seat(
+                                project_root, worktree_path, common=common, deadline=deadline,
+                                old_fd=old_fd,
+                                replacement_fd=replacement.fileno() if replacement else None,
+                            )
+                            # Parking can fail before its first rename, after the
+                            # occupancy registration has already been released.
+                            _adopt_exclusive_lock(
+                                old_lock_path, old_fd, registry_root=common, deadline=deadline,
+                            )
+                except Exception as rollback_error:
                     raise WorktreeSeatError(
-                        f"retryable CoW remint failed for {worktree_path.name}: "
-                        f"{exc}; failed checkout cleanup also failed: {cleanup_exc}"
+                        f"remint failed for {worktree_path.name}: {exc}; rollback failed: "
+                        f"{rollback_error}; recovery files at {park}"
                     ) from exc
-            if not isinstance(exc, Exception):
-                raise
-            detail = f"retryable CoW remint failed for {worktree_path.name}: {exc}"
-            if stash_root is not None and _path_presence(stash_root) == "present":
-                detail += f"; prior payload preserved at {stash_root}"
+        if isinstance(exc, WorktreeSeatPayloadMoveRefused):
+            raise
+        if isinstance(exc, WorktreeSeatUnavailable):
+            if (require_cow or cow_plan[0]) and exc.reason == "cow_required":
+                raise WorktreeSeatUnavailable(
+                    f"retryable CoW remint failed for {worktree_path.name}: {exc}",
+                    seat_name=worktree_path.name,
+                    reason="cow_remint_failed",
+                ) from exc
+            raise
+        if require_cow and isinstance(exc, Exception):
             raise WorktreeSeatUnavailable(
-                detail, seat_name=worktree_path.name, reason="cow_remint_failed"
+                f"retryable CoW remint failed for {worktree_path.name}: {exc}",
+                seat_name=worktree_path.name, reason="cow_remint_failed",
             ) from exc
-        if (
-            stash_root is not None
-            and replacement_handed_off
-            and _path_presence(worktree_path) == "present"
-        ):
-            try:
-                _restore_checkout_payload(
-                    worktree_path, stash_payload, payload_paths
-                )
-                _archive_remint_stash(project_root, worktree_path, stash_root)
-            except (OSError, WorktreeSeatError) as restore_exc:
-                raise WorktreeSeatError(
-                    f"seat remint failed before payload could be restored; payload "
-                    f"preserved at {stash_root}"
-                ) from restore_exc
-        if stash_root is not None and _path_presence(stash_root) == "present":
-            raise WorktreeSeatError(
-                f"seat remint failed before ignored payload could be restored; "
-                f"payload preserved at {stash_root}"
+        if isinstance(exc, Exception):
+            raise WorktreeSeatResetRefused(
+                f"cannot remint worktree {worktree_path.name}: {exc}"
             ) from exc
         raise
+    finally:
+        if replacement is not None:
+            replacement.release()
 
+    shutil.rmtree(retired)
+    if archive_delta:
+        _archive_remint_stash(project_root, worktree_path, stash_root)
+    if private_bytes_before is not None:
+        import goalflight_seat_cow as cow
+
+        assert population_deadline is not None and report is not None
+        report["private_bytes_before_remint"] = private_bytes_before
+        try:
+            report["private_bytes_after_remint"] = cow.seat_private_bytes(
+                worktree_path, report["template_commit"],
+                deadline=min(
+                    population_deadline,
+                    time.monotonic() + SEAT_PREPARATION_PROBE_TIMEOUT_S,
+                ),
+            )
+        except (OSError, subprocess.SubprocessError, WorktreeSeatError) as exc:
+            report["private_bytes_after_remint"] = None
+            logging.getLogger(__name__).warning("cannot measure reminted seat %s: %s", worktree_path, exc)
+        try:
+            cow.write_seat_cow_report(worktree_path, report)
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "cannot write reminted seat report for %s: %s", worktree_path, exc,
+            )
+    if require_cow:
+        print(
+            f"goalflight seat remint: path={worktree_path} "
+            f"generation={(report or {}).get('generation', 'unknown')} "
+            f"elapsed_s={time.perf_counter() - remint_started:.3f}",
+            file=sys.stderr,
+            flush=True,
+        )
+    return sparse_applied
+
+
+
+def _checkout_context_changed_since_report(worktree_path: Path) -> bool:
+    """True when checkout configuration may have changed since the CoW report.
+
+    The same-base reuse fast path trusts the seat's existing CoW population. That
+    is only valid while the checkout context (eol/autocrlf, attributes, sparse
+    profile, shared-repository mode) is unchanged. Any of those can only change
+    through these config/attribute files, so if one is newer than the report (or
+    cannot be compared) the fast path is skipped and the normal reconcile runs.
+    """
+    try:
+        import goalflight_seat_cow as cow
+    except ImportError:
+        return True
+    git_dir = cow.linked_git_dir(worktree_path)
+    if git_dir is None:
+        return True
+    try:
+        report_mtime = (git_dir / cow.REPORT_NAME).stat().st_mtime
+    except OSError:
+        return True
+    common = git_dir
+    try:
+        commondir = (git_dir / "commondir").read_text(encoding="utf-8").strip()
+        if commondir:
+            common = (git_dir / commondir).resolve()
+    except OSError:
+        pass
+    candidates = [
+        common / "config",
+        git_dir / "config.worktree",
+        common / "info" / "attributes",
+        git_dir / "info" / "sparse-checkout",
+        common / "info" / "sparse-checkout",
+        Path.home() / ".gitconfig",
+        Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "git" / "config",
+        Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "git" / "attributes",
+    ]
+    for candidate in candidates:
+        try:
+            if candidate.stat().st_mtime >= report_mtime:
+                return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
 
 def _prepare_seat_checkout(
     worktree_path: Path,
@@ -8899,8 +10580,7 @@ def _prepare_seat_checkout(
     base_commit: str,
     keep_id: str,
     project_root: Path | None = None,
-    clean_ignored: bool = False,
-    cow_plan: tuple[bool, str | None, str | None] | None = None,
+    cow_plan: _CowPlan | None = None,
     population_deadline: float | None = None,
     probe_budget: _SeatPreparationProbeBudget | None = None,
 ) -> None:
@@ -8980,10 +10660,9 @@ def _prepare_seat_checkout(
     needs_checkout = (
         current_branch != branch or current_head != base_commit or tracked_status
     )
-    # Never ``git clean -fdx``. Preserve the reserved notes namespace even
-    # when a temp repo has not gitignored ``.goal-flight/``. Check branch
-    # occupancy before cleaning: checkout can still refuse a branch held by
-    # another worktree.
+    # Payload was renamed out of the checkout at the reset boundary. Check
+    # branch occupancy before checkout, which can still refuse a branch held
+    # by another worktree. Never clean after that inventory: late paths stay.
     if needs_checkout:
         step_started_at = time.monotonic()
         _ensure_branch_available(
@@ -8999,14 +10678,9 @@ def _prepare_seat_checkout(
             deadline=population_deadline,
         )
         note_reset_budget_consumer("target branch preservation checks", step_started_at)
-    step_started_at = time.monotonic()
-    _clean_seat_checkout_payload(
-        worktree_path,
-        clean_ignored=clean_ignored,
-        deadline=population_deadline,
-    )
-    note_reset_budget_consumer("seat payload cleanup", step_started_at)
     if needs_checkout:
+        if plan_fallback_reason not in (None, _NO_COW_TEMPLATE):
+            raise _cow_population_failure(worktree_path, plan_fallback_reason)
         checkout_env = None
         if current_head != base_commit and "GIT_ATTR_SOURCE" not in os.environ:
             checkout_env = os.environ.copy()
@@ -9034,7 +10708,9 @@ def _prepare_seat_checkout(
                     base_commit,
                     **attribute_probe_kwargs,
                 )
-                if attributes_changed:
+                if attributes_changed and not (
+                    cow_on and plan_fallback_reason is None
+                ):
                     cow_reason = "conversion:template-attributes"
             except cow.CowFallback as exc:
                 attributes_changed = True
@@ -9043,6 +10719,38 @@ def _prepare_seat_checkout(
                 note_reset_budget_consumer(
                     "changed-base attribute check", step_started_at
                 )
+        existing_cow_report = (
+            cow.read_seat_cow_report(worktree_path)
+            if cow_on and current_head == base_commit and not tracked_status
+            else None
+        )
+        same_base_clean_cow = bool(
+            existing_cow_report is not None
+            and existing_cow_report.get("population") == "cow"
+            and not _checkout_context_changed_since_report(worktree_path)
+        )
+        if same_base_clean_cow and plan_fallback_reason == _NO_COW_TEMPLATE:
+            # A clean seat with unchanged checkout inputs needs no new clone.
+            plan_fallback_reason = None
+        if (
+            not same_base_clean_cow and cow_reason is None and project_root is not None
+            and existing_cow_report and existing_cow_report.get("population") == "cow"
+        ):
+            generation = cow.open_usable_generation(
+                project_root, base_commit=base_commit, pattern=cow_pattern or "/*\n",
+                **deadline_kwargs,
+            )
+            if generation is not None:
+                try:
+                    if generation.commit == base_commit and generation.gen_id == existing_cow_report.get("generation"):
+                        cow._verify_template_context(
+                            worktree_path, generation.meta, base_commit, **deadline_kwargs,
+                        )
+                        same_base_clean_cow = True
+                except cow.CowFallback as exc:
+                    cow_reason = exc.reason
+                finally:
+                    generation.release()
         if current_head != base_commit and project_root is not None:
             worktree_config = _git_proc(
                 worktree_path,
@@ -9104,74 +10812,144 @@ def _prepare_seat_checkout(
                     )
         cow_pattern = cow_pattern or "/*\n"
         cow_result: dict | None = None
-        if cow_on and cow_reason is None:
-            # Reuse priming replaces the index with the template tree. Keep the
-            # real index whenever checkout must reconcile a different HEAD or
-            # tracked changes, so checkout can remove paths absent from base.
-            if current_head != base_commit:
-                cow_reason = "base-changed"
-            elif tracked_status:
-                cow_reason = "tracked-changes"
-        if cow_on and cow_reason is None:
-            if project_root is None:
-                cow_reason = "project-root-unavailable"
-            else:
-                configured_pattern = _configured_seat_sparse_pattern(project_root)
-                sparse = (
-                    configured_pattern is not None
-                    and _sparse_pattern_has_root(configured_pattern)
-                )
-                try:
-                    step_started_at = time.monotonic()
-                    cow_result = cow.prime_sparse_worktree(
-                        project_root,
-                        worktree_path,
-                        base_commit=base_commit,
-                        pattern=cow_pattern,
-                        sparse=sparse,
-                        overlay=True,
-                        operation="reuse",
-                        require_exact_payload=_remint_cow_flag_path().is_file(),
-                        **deadline_kwargs,
-                    )
-                except cow.CowFallback as exc:
-                    cow_reason = exc.reason
-                finally:
-                    note_reset_budget_consumer(
-                        "copy-on-write template population", step_started_at
-                    )
         checkout_kwargs = _reset_checkout_kwargs(
             population_deadline,
             consumed_step=reset_budget_consumer,
             population=population_deadline is not None,
         )
-        _plain_checkout_forbidden(
-            worktree_path, "checkout --force", cow_proven=cow_result is not None
-        )
-        _git(
-            worktree_path,
-            "-c",
-            "submodule.recurse=false",
-            "checkout",
-            "--no-overwrite-ignore",
-            "-f",
-            "-B",
-            branch,
-            base_commit,
-            env=checkout_env,
-            **checkout_kwargs,
-            identity_probe_budget=probe_budget,
-        )
-        if cow_result is not None:
-            cow_reason = _finish_cow_checkout(
-                worktree_path, cow_result, **population_git_kwargs,
+        use_cow = cow_on and plan_fallback_reason != _NO_COW_TEMPLATE
+        cow_report = None
+        if use_cow:
+            if project_root is None:
+                project_root = _git_common_dir(
+                    worktree_path, deadline=population_deadline
+                ).parent
+            cow_report = cow.read_seat_cow_report(worktree_path)
+            legacy_payload = (
+                cow_report is None or cow_report.get("population") != "cow"
             )
-            if cow_reason is not None:
-                cow_result = None
-        elif attributes_changed or cow_on:
+            stale_cow_context = (
+                current_head == base_commit
+                and cow_report is not None
+                and cow_report.get("population") == "cow"
+                and not same_base_clean_cow
+            )
+            sparse_state = _git_proc(
+                worktree_path,
+                "config", "--bool", "--get", "core.sparseCheckout",
+                **population_git_kwargs,
+            )
+            if sparse_state is None or sparse_state.returncode not in (0, 1):
+                raise WorktreeSeatResetRefused(
+                    f"cannot inspect sparse checkout for {worktree_path.name}; refusing reset"
+                )
+            sparse = (
+                sparse_state.returncode == 0
+                and sparse_state.stdout.strip().lower() == "true"
+            )
+            configured_pattern = _configured_seat_sparse_pattern(project_root)
+            if sparse and (
+                configured_pattern is None
+                or not _sparse_pattern_has_root(configured_pattern)
+            ):
+                raise _cow_population_failure(
+                    worktree_path, "sparse seat has no usable CoW profile"
+                )
+            cow_pattern = configured_pattern if sparse else "/*\n"
+            # A branch-only handoff reuses the already clean payload. Changed
+            # bases keep b-1643's index-refresh path unless Git requires a
+            # fresh clone to handle checkout attributes or sparse state. A
+            # legacy plain payload gets a fresh clone so its private extents
+            # are replaced without rewriting every file.
+            _set_seat_branch_head(
+                worktree_path, branch, base_commit, deadline=population_deadline,
+            )
+            if (
+                current_head != base_commit
+                or tracked_status
+                or plan_fallback_reason
+                or legacy_payload
+                or stale_cow_context
+            ):
+                step_started_at = time.monotonic()
+                cow_result = _rematerialize_seat_checkout(
+                    worktree_path,
+                    checkout_env=checkout_env,
+                    previous_head=(
+                        None
+                        if current_head == base_commit
+                        and (
+                            plan_fallback_reason
+                            or legacy_payload
+                            or stale_cow_context
+                        )
+                        else current_head
+                    ),
+                    project_root=project_root,
+                    base_commit=base_commit,
+                    pattern=cow_pattern,
+                    sparse_checkout=sparse,
+                    cow_enabled=True,
+                    force_clone=bool(tracked_status or (
+                        current_head == base_commit
+                        and (
+                            plan_fallback_reason
+                            or legacy_payload
+                            or stale_cow_context
+                        )
+                    )),
+                    **(population_git_kwargs or checkout_kwargs),
+                )
+                note_reset_budget_consumer(
+                    "CoW seat rematerialization", step_started_at
+                )
+                if cow_result is not None:
+                    cow_result = _finish_cow_checkout(
+                        worktree_path,
+                        cow_result,
+                        project_root=project_root,
+                        base_commit=base_commit,
+                        pattern=cow_pattern,
+                        sparse=sparse,
+                        **population_git_kwargs,
+                    )
+            cow_reason = (
+                None
+                if cow_result is not None
+                else "tracked-changes"
+                if tracked_status
+                else "base-changed"
+                if current_head != base_commit
+                else plan_fallback_reason
+            )
+        else:
+            _refuse_forced_checkout_overwrites(
+                worktree_path,
+                head=current_head,
+                target=base_commit,
+                deadline=population_deadline,
+            )
+            _plain_checkout_forbidden(worktree_path, "checkout --force")
+            _git(
+                worktree_path,
+                "-c",
+                "submodule.recurse=false",
+                "checkout",
+                "--no-overwrite-ignore",
+                "-f",
+                "-B",
+                branch,
+                base_commit,
+                env=checkout_env,
+                **checkout_kwargs,
+                identity_probe_budget=probe_budget,
+            )
+        if not use_cow and attributes_changed:
             _rematerialize_seat_checkout(
                 worktree_path,
                 checkout_env=checkout_env,
+                previous_head=current_head,
+                cow_enabled=False,
                 **(population_git_kwargs or checkout_kwargs),
             )
         reset_status = (
@@ -9231,6 +11009,12 @@ def _prepare_seat_checkout(
                         os.close(parent_fd)
             finally:
                 os.close(root_fd)
+            _refuse_forced_checkout_overwrites(
+                worktree_path,
+                head=base_commit,
+                target=base_commit,
+                deadline=population_deadline,
+            )
             _plain_checkout_forbidden(worktree_path, "checkout-index --force")
             _git(
                 worktree_path,
@@ -9243,27 +11027,55 @@ def _prepare_seat_checkout(
                 **checkout_kwargs,
                 identity_probe_budget=probe_budget,
             )
-        cow.normalize_checkout_modes(
-            worktree_path,
-            preserve_root_mode=(cow_reason == "shared-repository-mode-unsupported"),
-            **deadline_kwargs,
-        )
-        _report_cow_population(
-            worktree_path,
-            enabled=cow_on,
-            pattern=cow_pattern,
-            operation="reuse",
-            cow_result=cow_result,
-            reason=(
-                cow_reason
-                if attributes_changed
-                else plan_fallback_reason
-                if plan_fallback_reason is not None
-                else "base-changed"
-                if cow_on and current_head != base_commit
-                else cow_reason
-            ),
-        )
+        if cow_result is None and (
+            not same_base_clean_cow
+            or stat.S_IMODE(worktree_path.stat().st_mode) != cow._checkout_directory_mode()
+        ):
+            cow.normalize_checkout_modes(
+                worktree_path,
+                preserve_root_mode=(cow_reason == "shared-repository-mode-unsupported"),
+                **deadline_kwargs,
+            )
+        if cow_result is not None:
+            cow_result["operation"] = "reuse"
+        if (
+            cow_on
+            and cow_result is None
+            and cow_report is not None
+            and cow_report.get("population") == "cow"
+        ):
+            # Index-refresh reuse keeps the existing shared payload; preserve
+            # its CoW evidence instead of labeling it a plain population.
+            cow_report = {
+                **cow_report,
+                "base_commit": base_commit,
+                "operation": "reuse",
+            }
+            _report_cow_population(
+                worktree_path,
+                enabled=True,
+                pattern=cow_pattern,
+                operation="reuse",
+                cow_result=cow_report,
+                reason=None,
+            )
+        else:
+            _report_cow_population(
+                worktree_path,
+                enabled=cow_on,
+                pattern=cow_pattern,
+                operation="reuse",
+                cow_result=cow_result,
+                reason=(
+                    cow_reason
+                    if attributes_changed
+                    else plan_fallback_reason
+                    if plan_fallback_reason is not None
+                    else "base-changed"
+                    if cow_on and current_head != base_commit
+                    else cow_reason
+                ),
+            )
 
 
 def _ensure_branch_available(
@@ -9279,6 +11091,46 @@ def _ensure_branch_available(
     ):
         raise _dispatch_branch_in_use(
             branch_owner, project_root=worktree_path, branch=branch
+        )
+
+
+def _set_seat_branch_head(
+    worktree_path: Path,
+    branch: str,
+    commit: str,
+    *,
+    deadline: float | None = None,
+) -> None:
+    """Move a seat branch without asking checkout to write the worktree."""
+    ref = f"refs/heads/{branch}"
+    kwargs = {"deadline": deadline} if deadline is not None else {}
+    current = _git_proc(
+        worktree_path,
+        "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}",
+        **kwargs,
+    )
+    if current is None or current.returncode not in (0, 1):
+        raise WorktreeSeatResetRefused(
+            f"cannot inspect target branch {branch}; refusing reset"
+        )
+    old = current.stdout.strip() if current.returncode == 0 else ""
+    if old != commit:
+        updated = _git_proc(
+            worktree_path, "update-ref", ref, commit, old, **kwargs,
+        )
+        if updated is None or updated.returncode != 0:
+            detail = (
+                (updated.stderr or updated.stdout).strip()
+                if updated is not None
+                else "git could not run"
+            )
+            raise WorktreeSeatResetRefused(
+                f"cannot move target branch {branch}: {detail or 'ref changed'}"
+            )
+    _git(worktree_path, "symbolic-ref", "HEAD", ref, **kwargs)
+    if _git(worktree_path, "rev-parse", "HEAD", **kwargs) != commit:
+        raise WorktreeSeatResetRefused(
+            f"target branch {branch} did not move to {commit}"
         )
 
 
@@ -9700,6 +11552,7 @@ def _quarantine_dirty_worktree(
         list[str], list[tuple[str, tuple[str, ...]]], list[str], bool
     ]
     | None = None,
+    stashed_untracked_paths: Sequence[str] = (),
 ) -> str | None:
     if precheck is None:
         precheck = _precheck_quarantine_worktree(
@@ -9707,6 +11560,42 @@ def _quarantine_dirty_worktree(
             seat_name=seat_name,
         )
     reserved_untracked, product, dirty_paths, sparse_checkout_enabled = precheck
+    stashed_roots = _checkout_payload_path_roots(stashed_untracked_paths)
+    if stashed_roots:
+        stashed_status_paths = {
+            path
+            for status, paths in product
+            if status == "??"
+            for path in paths
+            if any(
+                path == root or path.startswith(root + "/")
+                for root in stashed_roots
+            )
+        }
+        reserved_untracked = [
+            path
+            for path in reserved_untracked
+            if not any(
+                path == root or path.startswith(root + "/")
+                for root in stashed_roots
+            )
+        ]
+        product = [
+            (status, remaining)
+            for status, paths in product
+            if (
+                remaining := tuple(
+                    path
+                    for path in paths
+                    if status != "??"
+                    or not any(
+                        path == root or path.startswith(root + "/")
+                        for root in stashed_roots
+                    )
+                )
+            )
+        ]
+        dirty_paths = [path for path in dirty_paths if path not in stashed_status_paths]
     if not product:
         return None
 
@@ -9827,10 +11716,7 @@ def _quarantine_dirty_worktree(
         f"{stamp}-{commit[:12]}"
     )
     _update_ref_and_verify(worktree_path, f"refs/heads/{branch}", commit, old="")
-    dirty_ref = (
-        f"refs/{KEEP_REF_PREFIX}/{safe_dispatch_id}/dirty-"
-        f"{stamp}-{commit[:12]}"
-    )
+    dirty_ref = _keep_ref_under(worktree_path, safe_dispatch_id, f"dirty-{stamp}-{commit[:12]}")
     _update_ref_and_verify(worktree_path, dirty_ref, commit, old="")
     tree_paths = _tree_paths(worktree_path, dirty_ref)
     missing_paths = sorted(set(dirty_paths) - tree_paths)
@@ -11324,11 +13210,34 @@ def _prepare_claimed_seat(**kwargs) -> WorktreeSeatLease:
 
 
 def _prepare_claimed_seat_locked(**kwargs) -> WorktreeSeatLease:
-    with contextlib.ExitStack() as recovery_locks:
-        return _prepare_claimed_seat_locked_impl(
-            **kwargs,
-            recovery_locks=recovery_locks,
-        )
+    def prepare(**overrides) -> WorktreeSeatLease:
+        with contextlib.ExitStack() as recovery_locks:
+            return _prepare_claimed_seat_locked_impl(
+                **{**kwargs, **overrides}, recovery_locks=recovery_locks
+            )
+
+    path = kwargs["worktree_path"]
+    if _path_presence(path) != "absent":
+        return prepare()
+
+    # A failed add can leave an incomplete checkout. Retire it before
+    # preparing the same slot again, while still holding the seat flock.
+    project = kwargs["project_root"]
+
+    def prepare_new(attempt: int) -> WorktreeSeatLease:
+        if attempt == 0:
+            return prepare()
+        with _hold_worktree_mutation_lock(project) as release:
+            return prepare(release_mutation_lock=release)
+
+    def release_failed_checkout() -> None:
+        release = kwargs.get("release_mutation_lock")
+        if release is not None:
+            release()
+        if _path_presence(path) == "present":
+            _discard_failed_cow_worktree(project, path, kwargs["dispatch_id"])
+
+    return _retry_seat_preparation(prepare_new, cleanup=release_failed_checkout)
 
 
 def _prepare_claimed_seat_locked_impl(
@@ -11345,14 +13254,14 @@ def _prepare_claimed_seat_locked_impl(
     expected_prior_dispatch_id: str | None = None,
     controller_label: str | None = None,
     before_reset: Callable[[Path, str | None], bool | None] | None = None,
-    before_occupant: Callable[[Path], None] | None = None,
+    before_occupant: Callable[[Path, TextIO], None] | None = None,
     after_occupant: Callable[[Path], None] | None = None,
     release_allocation_lock: Callable[[], None] | None = None,
     release_mutation_lock: Callable[[], None] | None = None,
     occupancy_lock: WorktreePathLock | None = None,
     journal_state_cache: dict[str, str] | None = None,
     process_cwd_census: Callable[[], list[tuple[int, str]] | None] | None = None,
-    cow_plan: tuple[bool, str | None, str | None] | None = None,
+    cow_plan: _CowPlan | None = None,
     require_cow_remint: bool = False,
     recovery_locks: contextlib.ExitStack,
 ) -> WorktreeSeatLease:
@@ -11360,6 +13269,7 @@ def _prepare_claimed_seat_locked_impl(
     original_lock_contents = lock_file.read()
     original_lock_holder = _known_lock_dispatch_id(lock_file)
     original_lock_metadata = _lock_metadata(lock_file)
+    dead_holder_takeovers: set[str] = set()
     lock_file.seek(0, os.SEEK_END)
     if original_lock_metadata.get("reconciliation_required") is True:
         reason = str(
@@ -11388,7 +13298,7 @@ def _prepare_claimed_seat_locked_impl(
     ) -> WorktreeSeatLease:
         try:
             if before_occupant is not None:
-                before_occupant(worktree_path)
+                before_occupant(worktree_path, lock_file)
             _write_occupant(
                 lock_file,
                 seat_name=seat_name,
@@ -11397,7 +13307,28 @@ def _prepare_claimed_seat_locked_impl(
             )
             if after_occupant is not None:
                 after_occupant(worktree_path)
+            for holder in sorted(dead_holder_takeovers):
+                logging.getLogger(__name__).warning(
+                    "worktree seat %s takeover: %s replaced dead holder %s",
+                    seat_name, dispatch_id, holder,
+                )
         except Exception as exc:
+            if isinstance(exc, WorktreeSeatPayloadMoveRefused):
+                reason = str(exc)
+                try:
+                    _write_occupant(
+                        lock_file,
+                        seat_name=seat_name,
+                        dispatch_id=dispatch_id,
+                        controller_label=controller_label,
+                        reconciliation_required=reason,
+                    )
+                except Exception as marker_error:
+                    reason += f"; reconciliation marker failed: {marker_error}"
+                    raise WorktreeSeatPayloadMoveRefused(
+                        f"seat_preparation_failed:{seat_name}; {reason}"
+                    ) from exc
+                raise
             if not reset and not existing and sparse_applied:
                 occupancy_fd = None
                 try:
@@ -11485,12 +13416,19 @@ def _prepare_claimed_seat_locked_impl(
                             == worktree_path.resolve(strict=False)
                         )
                     ):
+                        _refuse_forced_checkout_overwrites(
+                            worktree_path,
+                            head=original_head,
+                            target=original_head,
+                            deadline=rollback_deadline,
+                        )
                         _plain_checkout_forbidden(
                             worktree_path, "checkout --force"
                         )
                         _git(
                             worktree_path,
                             "checkout",
+                            "--no-overwrite-ignore",
                             "--force",
                             "-B",
                             original_branch,
@@ -11498,12 +13436,19 @@ def _prepare_claimed_seat_locked_impl(
                             deadline=rollback_deadline,
                         )
                     else:
+                        _refuse_forced_checkout_overwrites(
+                            worktree_path,
+                            head=original_head,
+                            target=original_head,
+                            deadline=rollback_deadline,
+                        )
                         _plain_checkout_forbidden(
                             worktree_path, "checkout --force"
                         )
                         _git(
                             worktree_path,
                             "checkout",
+                            "--no-overwrite-ignore",
                             "--force",
                             "--detach",
                             original_head,
@@ -11600,7 +13545,7 @@ def _prepare_claimed_seat_locked_impl(
     safety: dict | None = None
     original_branch: str | None = None
     original_head: str | None = None
-    clean_ignored = False
+    missing_index = False
     if existing:
         # Present seats keep the short admission hold. Reset and checkout
         # run after this release and do not take the mutation lock.
@@ -11635,9 +13580,24 @@ def _prepare_claimed_seat_locked_impl(
                 journal_state_cache=journal_state_cache,
                 process_cwd_census=process_cwd_census,
                 end_orphaned_ssh_muxes=True,
+                dead_holder_takeovers=dead_holder_takeovers,
             )
+            try:
+                index = _git_dir(worktree_path, timeout=READ_ONLY_GIT_TIMEOUT_S) / "index"
+            except (OSError, WorktreeSeatError) as exc:
+                raise WorktreeSeatResetRefused(
+                    f"cannot inspect index.lock before checkout mutation for "
+                    f"{seat_name}: {exc}; refusing reset"
+                ) from exc
+            missing_index = _path_presence(index) == "absent"
+            if missing_index:
+                _validate_seat_cwd_at_claim(
+                    worktree_path, holder_dispatch_id=prior_dispatch_id,
+                    end_orphaned_ssh_muxes=True,
+                )
+                _restore_clean_missing_index(worktree_path, index)
         if before_reset is not None:
-            clean_ignored = before_reset(worktree_path, prior_dispatch_id) is True
+            before_reset(worktree_path, prior_dispatch_id)
         if reset:
             # The shared census filters candidates; it cannot authorize a
             # later claim. Both seat and path locks are held here. Recheck
@@ -11655,18 +13615,7 @@ def _prepare_claimed_seat_locked_impl(
             )
             if safety["decision"] != "reset":
                 raise WorktreeSeatResetRefused(safety["reason"])
-            try:
-                index_lock_presence = _path_presence(
-                    _git_dir(
-                        worktree_path, timeout=READ_ONLY_GIT_TIMEOUT_S
-                    )
-                    / "index.lock"
-                )
-            except (OSError, WorktreeSeatError) as exc:
-                raise WorktreeSeatResetRefused(
-                    f"cannot inspect index.lock before checkout mutation for "
-                    f"{seat_name}: {exc}; refusing reset"
-                ) from exc
+            index_lock_presence = _path_presence(index.with_name("index.lock"))
             if index_lock_presence != "absent":
                 raise WorktreeSeatResetRefused(
                     f"index.lock is present or unreadable for {seat_name}; refusing reset"
@@ -11721,6 +13670,7 @@ def _prepare_claimed_seat_locked_impl(
                 process_cwd_census=process_cwd_census,
                 allow_missing_worker_identity=not existing,
                 end_orphaned_ssh_muxes=True,
+                dead_holder_takeovers=dead_holder_takeovers,
             )
         pending_manifest = _read_remint_manifest(project_root, worktree_path)
         pending_remint_payload = pending_manifest is not None
@@ -11734,6 +13684,7 @@ def _prepare_claimed_seat_locked_impl(
             )
 
         try:
+            _clear_worktree_seat_unusable_marker(worktree_path)
             if pending_remint_payload:
                 recovery_locks.enter_context(
                     _acquire_worktree_path_transition_fence(
@@ -11770,7 +13721,7 @@ def _prepare_claimed_seat_locked_impl(
                 population_deadline = cow._population_deadline()
             created_occupancy_lock: WorktreePathLock | None = None
             try:
-                sparse_applied = _create_seat_worktree(
+                sparse_applied, _ = _create_seat_worktree(
                     project_root,
                     worktree_path,
                     branch=branch,
@@ -11786,7 +13737,19 @@ def _prepare_claimed_seat_locked_impl(
                     require_cow=require_cow_remint,
                 )
             except Exception as exc:
-                if require_cow_remint and _path_presence(worktree_path) == "present":
+                cow_population_failed = (
+                    isinstance(exc, WorktreeSeatUnavailable)
+                    and exc.reason in {"cow_required", "cow_remint_failed"}
+                    and (
+                        require_cow_remint
+                        or (cow_plan is not None and cow_plan[0])
+                    )
+                )
+                if (
+                    cow_population_failed
+                    and not _is_seat_preparation_timeout(exc)
+                    and _path_presence(worktree_path) == "present"
+                ):
                     try:
                         _discard_failed_cow_worktree(
                             project_root,
@@ -11799,10 +13762,17 @@ def _prepare_claimed_seat_locked_impl(
                             ),
                         )
                     except Exception as cleanup_exc:
-                        raise WorktreeSeatError(
+                        detail = _stuck_present_checkout_reason(
+                            worktree_path,
                             f"retryable CoW seat preparation failed for "
                             f"{worktree_path.name}: {exc}; checkout cleanup also "
                             f"failed: {cleanup_exc}"
+                        )
+                        raise WorktreeSeatUnavailable(
+                            detail,
+                            seat_name=worktree_path.name,
+                            reason="cow_required",
+                            skipped_slots=((worktree_path.name, "cow_required"),),
                         ) from exc
                 raise
             _verify_existing_seat(
@@ -11888,6 +13858,7 @@ def _prepare_claimed_seat_locked_impl(
                 journal_state_cache=journal_state_cache,
                 process_cwd_census=process_cwd_census,
                 end_orphaned_ssh_muxes=True,
+                dead_holder_takeovers=dead_holder_takeovers,
             )
             if original_lock_holder != prior_dispatch_id:
                 _validate_holder(
@@ -11898,6 +13869,7 @@ def _prepare_claimed_seat_locked_impl(
                     journal_state_cache=journal_state_cache,
                     process_cwd_census=process_cwd_census,
                     end_orphaned_ssh_muxes=True,
+                    dead_holder_takeovers=dead_holder_takeovers,
                 )
         elif existing:
             _validate_holder(
@@ -11908,6 +13880,7 @@ def _prepare_claimed_seat_locked_impl(
                 journal_state_cache=journal_state_cache,
                 process_cwd_census=process_cwd_census,
                 end_orphaned_ssh_muxes=True,
+                dead_holder_takeovers=dead_holder_takeovers,
             )
         if existing:
             _validate_seat_cwd_at_claim(
@@ -11924,29 +13897,118 @@ def _prepare_claimed_seat_locked_impl(
                 None if sparse_applied else original_lock_contents
             ),
         )
+    remint_for_population = False
+    private_bytes_before = None
+    preserve_cow_payload = bool(
+        existing
+        and reset
+        and expected_prior_dispatch_id is None
+        and dispatch_id != prior_dispatch_id
+        and cow_plan
+        and cow_plan[0]
+        and cow_plan[1] is None
+    )
+    if preserve_cow_payload:
+        import goalflight_seat_cow as cow
+
+        report = cow.read_seat_cow_report(worktree_path)
+        if not isinstance(report, dict) or report.get("population") != "cow":
+            remint_for_population = True
+        elif report.get("profile_digest") not in (
+            None,
+            cow.profile_digest(cow_plan[2] or "/*\n"),
+        ):
+            remint_for_population = True
+        elif (
+            report.get("filesystem") == "apfs"
+            and isinstance(report.get("template_commit"), str)
+        ):
+            population_deadline = cow._population_deadline(population_deadline)
+            # Limit optional measurement to one ordinary preparation probe.
+            measure_deadline = min(
+                population_deadline, time.monotonic() + SEAT_PREPARATION_PROBE_TIMEOUT_S,
+            )
+            try:
+                limit = cow.seat_remint_private_bytes_limit()
+                measured = cow.seat_private_bytes(
+                    worktree_path, report["template_commit"], deadline=measure_deadline,
+                )
+            except (OSError, subprocess.SubprocessError, WorktreeSeatError) as exc:
+                logging.getLogger(__name__).debug(
+                    "skipping divergence check for %s: %s", worktree_path, exc,
+                )
+            else:
+                if measured > limit and time.monotonic() < measure_deadline:
+                    remint_for_population = True
+                    private_bytes_before = measured
+
     precheck = None
     head = original_head
     if existing and reset:
         try:
             assert head is not None
-            _refuse_ignored_tree_collisions(
-                worktree_path,
-                head=head,
-                target=base_commit,
-                timeout=SEAT_RESET_GIT_TIMEOUT_S,
-            )
             precheck = _precheck_quarantine_worktree(
                 worktree_path,
                 seat_name=seat_name,
                 timeout=SEAT_RESET_GIT_TIMEOUT_S,
                 probe_budget=probe_budget,
             )
+            if (
+                cow_plan is not None
+                and cow_plan[0]
+                and cow_plan[1] not in (None, _NO_COW_TEMPLATE)
+                and precheck[1]
+            ):
+                # A failed CoW plan must leave the occupied checkout and its
+                # payload untouched; do not stash it before refusing reset.
+                raise _cow_population_failure(worktree_path, cow_plan[1])
+            seat_payload_stash, seat_payload_paths = _stash_seat_reset_payload(
+                worktree_path,
+                preserve_cow_payload=preserve_cow_payload,
+                prior_dispatch_id=prior_dispatch_id,
+                lock_file=lock_file,
+                dispatch_id=dispatch_id,
+                controller_label=controller_label,
+            )
+            if seat_payload_stash is not None:
+                logging.getLogger(__name__).warning(
+                    "worktree seat %s payload from previous occupant %s stashed at %s",
+                    seat_name,
+                    prior_dispatch_id or "unknown",
+                    seat_payload_stash,
+                )
+        except WorktreeSeatPayloadMoveRefused as exc:
+            reason = str(exc)
+            try:
+                _write_occupant(
+                    lock_file,
+                    seat_name=seat_name,
+                    dispatch_id=dispatch_id,
+                    controller_label=controller_label,
+                    reconciliation_required=reason,
+                )
+            except Exception as marker_error:
+                raise WorktreeSeatPayloadMoveRefused(
+                    f"seat_preparation_failed:{seat_name}; {reason}; "
+                    f"reconciliation marker failed: {marker_error}"
+                ) from exc
+            raise
+        except WorktreeSeatUnavailable:
+            raise
         except WorktreeSeatResetRefused:
             raise
         except (WorktreeSeatError, OSError) as exc:
             raise WorktreeSeatResetRefused(
                 f"cannot inspect dirty worktree {seat_name}: {exc}; refusing reset"
             ) from exc
+
+    if remint_for_population:
+        assert head is not None
+        pinned = keep_ref_containing_commit(
+            project_root, head, deadline=time.monotonic() + SEAT_PREPARATION_PROBE_TIMEOUT_S,
+        )
+        if pinned["verdict"] != YES:
+            _update_ref_and_verify(project_root, f"refs/keep/seat-retired/{head}", head)
 
     keep_ref = None
     if safety is not None and safety["conditions"]["commits_preserved"]["verdict"] == NO:
@@ -11965,10 +14027,7 @@ def _prepare_claimed_seat_locked_impl(
     if existing and reset:
         assert head is not None
         stamp = str(time.time_ns())
-        keep_ref = (
-            f"refs/{KEEP_REF_PREFIX}/{prior_dispatch_id}/head-"
-            f"{stamp}-{head[:12]}"
-        )
+        keep_ref = _keep_head_ref(worktree_path, prior_dispatch_id, stamp, head)
         _update_ref_and_verify(worktree_path, keep_ref, head, old="")
     try:
         quarantine_branch = _quarantine_dirty_worktree(
@@ -11976,6 +14035,7 @@ def _prepare_claimed_seat_locked_impl(
             seat_name=seat_name,
             abandoned_dispatch_id=prior_dispatch_id,
             precheck=precheck,
+            stashed_untracked_paths=seat_payload_paths if existing and reset else (),
         )
     except WorktreeSeatResetRefused:
         raise
@@ -12008,11 +14068,18 @@ def _prepare_claimed_seat_locked_impl(
                     f"could not record recovery refs for reclaimed dispatch "
                     f"{prior_dispatch_id}; refusing to reset {seat_name}"
                 )
-    try:
+
+    remint_completed = False
+
+    def prepare_checkout(attempt: int) -> str:
+        nonlocal population_deadline, probe_budget, reminted, remint_completed
+        nonlocal pending_remint_payload, pending_manifest
+        if attempt and probe_budget is not None:
+            probe_budget = _SeatPreparationProbeBudget()
         cow_remint = bool(
             existing
             and (
-                require_cow_remint
+                require_cow_remint or missing_index or remint_for_population
                 or (
                     original_head is not None
                     and original_head != base_commit
@@ -12022,7 +14089,7 @@ def _prepare_claimed_seat_locked_impl(
                 )
             )
         )
-        if cow_remint and not require_cow_remint:
+        if cow_remint and not (require_cow_remint or missing_index or remint_for_population):
             import goalflight_seat_cow as cow
 
             attribute_probe_kwargs = (
@@ -12045,10 +14112,7 @@ def _prepare_claimed_seat_locked_impl(
                 )
             except cow.CowFallback:
                 cow_remint = False
-        if cow_remint:
-            _clean_seat_checkout_payload(
-                worktree_path, clean_ignored=clean_ignored
-            )
+        if cow_remint and not remint_completed:
             if pending_remint_payload:
                 _reconcile_remint_payload(project_root, worktree_path)
                 pending_remint_payload = False
@@ -12060,17 +14124,21 @@ def _prepare_claimed_seat_locked_impl(
                 branch=branch,
                 base_commit=base_commit,
                 keep_id=dispatch_id,
-                cow_plan=cow_plan,
+                cow_plan=cow_plan or (False, None, None),
                 occupancy_lock=occupancy_lock,
-                preserve_cache_payloads=not require_cow_remint,
                 probe_budget=probe_budget,
                 require_cow=require_cow_remint,
+                private_bytes_before=private_bytes_before,
+                population_deadline=population_deadline,
             )
-        else:
+            remint_completed = True
+        elif not remint_completed:
             if cow_plan and cow_plan[0]:
                 import goalflight_seat_cow as cow
 
-                population_deadline = cow._population_deadline(population_deadline)
+                population_deadline = cow._population_deadline(
+                    None if attempt else population_deadline
+                )
             # A whole-tree removal under a 30 s launch limit half-deleted 11 seats
             # on 2026-11-30. Dedupe regains CoW sharing.
             _prepare_seat_checkout(
@@ -12079,12 +14147,13 @@ def _prepare_claimed_seat_locked_impl(
                 branch=branch,
                 base_commit=base_commit,
                 keep_id=dispatch_id,
-                clean_ignored=clean_ignored,
                 cow_plan=cow_plan,
                 population_deadline=population_deadline,
                 probe_budget=probe_budget,
             )
-        if pending_remint_payload:
+
+        restoring_pending_payload = pending_remint_payload
+        if restoring_pending_payload:
             pending_manifest = _read_remint_manifest(
                 project_root, worktree_path
             )
@@ -12099,10 +14168,13 @@ def _prepare_claimed_seat_locked_impl(
                 paths=pending_manifest[1],
             )
             _reconcile_remint_payload(project_root, worktree_path)
+            pending_remint_payload = False
         if probe_budget is not None:
             # A successful full-seat rollback already checked cleanliness and
             # index state. Skip the redundant post-reset status in that case.
-            check_post_reset_status = not probe_budget.full_seat_rollback_verified
+            check_post_reset_status = (
+                restoring_pending_payload or not probe_budget.full_seat_rollback_verified
+            )
             branch_kwargs = {
                 "timeout": probe_budget.reserve(
                     "post-reset named-branch verification",
@@ -12138,104 +14210,253 @@ def _prepare_claimed_seat_locked_impl(
             leftover_paths = sorted(
                 {path for _status, paths in leftover for path in paths}
             )
-            raise WorktreeSeatError(
+            refusal = (
+                WorktreeSeatPayloadMoveRefused if restoring_pending_payload
+                else WorktreeSeatError
+            )
+            raise refusal(
                 f"worktree {seat_name} is not clean after acquire-time reset; "
                 f"leftover paths: {leftover_paths!r}"
             )
-        actual_branch = _assert_seat_on_named_branch(
+        return _assert_seat_on_named_branch(
             worktree_path,
             seat_name=seat_name,
             branch=branch,
             **branch_kwargs,
         )
+
+    try:
+        actual_branch = (
+            _retry_seat_preparation(prepare_checkout) if existing else prepare_checkout(0)
+        )
     except Exception as exc:
-        if (
-            require_cow_remint
-            and reminted
-            and _path_presence(worktree_path) == "absent"
-        ):
-            lock_file.seek(0)
-            lock_file.write(original_lock_contents)
-            lock_file.truncate()
-            lock_file.flush()
-            os.fsync(lock_file.fileno())
-            raise WorktreeSeatUnavailable(
-                f"retryable CoW remint failed for {seat_name}: {exc}",
-                seat_name=seat_name,
-                reason="cow_remint_failed",
-            ) from exc
-        if existing and not reminted:
-            rollback_deadline = time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S
+        if isinstance(exc, WorktreeSeatPayloadMoveRefused):
+            reason = str(exc)
             try:
-                assert original_head is not None
-                if original_branch and original_branch != "HEAD":
-                    branch_owner = _worktree_checking_out_branch(
+                _write_occupant(
+                    lock_file,
+                    seat_name=seat_name,
+                    dispatch_id=dispatch_id,
+                    controller_label=controller_label,
+                    reconciliation_required=reason,
+                )
+            except Exception as marker_error:
+                reason += f"; reconciliation marker failed: {marker_error}"
+                raise WorktreeSeatPayloadMoveRefused(
+                    f"seat_preparation_failed:{seat_name}; {reason}"
+                ) from exc
+            raise
+        if not existing and _is_seat_preparation_timeout(exc):
+            raise
+        rollback_remint = remint_completed and isinstance(
+            exc, SeatPreparationDeadlineExceeded
+        )
+        if reminted and not rollback_remint and isinstance(
+            exc, (WorktreeSeatUnavailable, WorktreeSeatResetRefused,
+                  SeatPreparationDeadlineExceeded)
+        ):
+            # Remint rolled back before the occupant record was changed.
+            if seat_payload_stash is not None:
+                try:
+                    _restore_seat_reset_payload(
                         worktree_path,
-                        original_branch,
-                        deadline=rollback_deadline,
+                        seat_payload_stash,
+                        seat_payload_paths,
+                        lock_file=lock_file,
+                        dispatch_id=prior_dispatch_id or dispatch_id,
+                        controller_label=(
+                            original_lock_metadata.get("controller_label")
+                            or controller_label
+                        ),
                     )
-                    if (
-                        branch_owner is not None
-                        and branch_owner.resolve(strict=False)
-                        != worktree_path.resolve(strict=False)
+                except WorktreeSeatPayloadMoveRefused as restore_error:
+                    reason = f"{exc}; prior payload restore failed: {restore_error}"
+                    try:
+                        _write_occupant(
+                            lock_file,
+                            seat_name=seat_name,
+                            dispatch_id=dispatch_id,
+                            controller_label=controller_label,
+                            reconciliation_required=reason,
+                        )
+                    except Exception as marker_error:
+                        reason += f"; reconciliation marker failed: {marker_error}"
+                    raise WorktreeSeatPayloadMoveRefused(
+                        f"seat_preparation_failed:{seat_name}; {reason}"
+                    ) from exc
+            raise
+        if existing and (not reminted or rollback_remint):
+            with _seat_cleanup_budget():
+                rollback_deadline = time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S
+                try:
+                    assert original_head is not None
+                    cow_rollback = cow_plan is not None and cow_plan[0]
+                    if original_branch and original_branch != "HEAD":
+                        branch_owner = _worktree_checking_out_branch(
+                            worktree_path,
+                            original_branch,
+                            deadline=rollback_deadline,
+                        )
+                        if (
+                            branch_owner is not None
+                            and branch_owner.resolve(strict=False)
+                            != worktree_path.resolve(strict=False)
+                        ):
+                            raise WorktreeSeatError(
+                                f"original branch {original_branch} is checked out at "
+                                f"{branch_owner}"
+                            )
+                        if cow_rollback:
+                            _set_seat_branch_head(
+                                worktree_path,
+                                original_branch,
+                                original_head,
+                                deadline=rollback_deadline,
+                            )
+                        else:
+                            _refuse_forced_checkout_overwrites(
+                                worktree_path,
+                                head=original_head,
+                                target=original_head,
+                                deadline=rollback_deadline,
+                            )
+                            _plain_checkout_forbidden(
+                                worktree_path, "checkout --force", forbidden=not rollback_remint,
+                            )
+                            _git(
+                                worktree_path,
+                                "checkout",
+                                "--no-overwrite-ignore",
+                                "--force",
+                                "-B",
+                                original_branch,
+                                original_head,
+                                deadline=rollback_deadline,
+                            )
+                    elif cow_rollback:
+                        current_head = _git(
+                            worktree_path,
+                            "rev-parse",
+                            "HEAD",
+                            deadline=rollback_deadline,
+                        ).strip()
+                        _git(
+                            worktree_path,
+                            "update-ref",
+                            "--no-deref",
+                            "HEAD",
+                            original_head,
+                            current_head,
+                            deadline=rollback_deadline,
+                        )
+                    else:
+                        _refuse_forced_checkout_overwrites(
+                            worktree_path,
+                            head=original_head,
+                            target=original_head,
+                            deadline=rollback_deadline,
+                        )
+                        _plain_checkout_forbidden(
+                            worktree_path, "checkout --force", forbidden=not rollback_remint,
+                        )
+                        _git(
+                            worktree_path,
+                            "checkout",
+                            "--no-overwrite-ignore",
+                            "--force",
+                            "--detach",
+                            original_head,
+                            deadline=rollback_deadline,
+                        )
+                    restored_branch = _git(
+                        worktree_path,
+                        "rev-parse",
+                        "--abbrev-ref",
+                        "HEAD",
+                        deadline=rollback_deadline,
+                    ).strip()
+                    restored_head = _git(
+                        worktree_path,
+                        "rev-parse",
+                        "HEAD",
+                        deadline=rollback_deadline,
+                    ).strip()
+                    if (restored_branch, restored_head) != (
+                        original_branch,
+                        original_head,
                     ):
                         raise WorktreeSeatError(
-                            f"original branch {original_branch} is checked out at "
-                            f"{branch_owner}"
+                            "rollback did not restore the saved seat branch and HEAD"
                         )
-                    _plain_checkout_forbidden(
-                        worktree_path, "checkout --force"
-                    )
-                    _git(
-                        worktree_path,
-                        "checkout",
-                        "--force",
-                        "-B",
-                        original_branch,
-                        original_head,
-                        deadline=rollback_deadline,
+                    if cow_rollback:
+                        tracked_changes = _status_records(
+                            worktree_path,
+                            untracked="no",
+                            deadline=rollback_deadline,
+                        )
+                        if tracked_changes:
+                            import goalflight_seat_cow as cow
+
+                            pattern = cow_plan[2] or _cow_profile_pattern(project_root)
+                            restored = _rematerialize_seat_checkout(
+                                worktree_path,
+                                previous_head=None,
+                                project_root=project_root,
+                                base_commit=original_head,
+                                pattern=pattern,
+                                cow_enabled=True,
+                                deadline=rollback_deadline,
+                            )
+                            if restored is None:
+                                raise WorktreeSeatError(
+                                    "CoW rollback returned no populated payload"
+                                )
+                            restored = _finish_cow_checkout(
+                                worktree_path,
+                                restored,
+                                project_root=project_root,
+                                base_commit=original_head,
+                                pattern=pattern,
+                                sparse=bool(restored.get("sparse")),
+                                deadline=rollback_deadline,
+                            )
+                            _report_cow_population(
+                                worktree_path,
+                                enabled=True,
+                                pattern=pattern,
+                                operation="reuse",
+                                cow_result=restored,
+                                reason=None,
+                            )
+                except Exception as rollback_error:
+                    if (
+                        cow_plan is not None
+                        and cow_plan[0]
+                        and isinstance(exc, WorktreeSeatUnavailable)
+                        and exc.reason in {"cow_required", "cow_remint_failed"}
+                    ):
+                        raise _cow_population_failure(
+                            worktree_path,
+                            f"{exc}; CoW rollback failed: {rollback_error}",
+                        ) from exc
+                    exc = WorktreeSeatError(
+                        f"{exc}; checkout rollback failed: {rollback_error}"
                     )
                 else:
-                    _plain_checkout_forbidden(
-                        worktree_path, "checkout --force"
-                    )
-                    _git(
-                        worktree_path,
-                        "checkout",
-                        "--force",
-                        "--detach",
-                        original_head,
-                        deadline=rollback_deadline,
-                    )
-                restored_branch = _git(
-                    worktree_path,
-                    "rev-parse",
-                    "--abbrev-ref",
-                    "HEAD",
-                    deadline=rollback_deadline,
-                ).strip()
-                restored_head = _git(
-                    worktree_path,
-                    "rev-parse",
-                    "HEAD",
-                    deadline=rollback_deadline,
-                ).strip()
-                if (restored_branch, restored_head) != (
-                    original_branch,
-                    original_head,
-                ):
-                    raise WorktreeSeatError(
-                        "rollback did not restore the saved seat branch and HEAD"
-                    )
-            except Exception as rollback_error:
-                exc = WorktreeSeatError(
-                    f"{exc}; checkout rollback failed: {rollback_error}"
-                )
-            else:
-                if not pending_remint_payload:
-                    raise WorktreeSeatResetRefused(
-                        f"cannot reset worktree {seat_name}: {exc}"
-                    ) from exc
+                    if (
+                        not pending_remint_payload
+                        and not isinstance(exc, SeatPreparationDeadlineExceeded)
+                    ):
+                        if (
+                            isinstance(exc, WorktreeSeatUnavailable)
+                            and exc.reason in {"cow_required", "cow_remint_failed"}
+                        ):
+                            raise exc
+                        raise WorktreeSeatResetRefused(
+                            f"cannot reset worktree {seat_name}: {exc}"
+                        ) from exc
+        if isinstance(exc, SeatPreparationDeadlineExceeded):
+            raise
         # A failed pending-payload recovery can leave bytes outside the seat.
         # Keep it unavailable until inspected.
         reconciliation_reason = str(exc) if existing else None
@@ -12469,6 +14690,7 @@ def _hold_named_worktree_lock(
     The yielded callable drops the flock early. Closing the file in
     ``finally`` releases it if the caller did not.
     """
+    deadline = _cap_seat_deadline(deadline)
     project_root = Path(project_root)
     registry_root = _git_common_dir(project_root, deadline=deadline)
     lock_root = registry_root / "goalflight-worktree-seat-locks"
@@ -12610,6 +14832,95 @@ def _remove_admin_dirs_naming_checkout(
     return removed
 
 
+def _salvage_hollow_seat(
+    project_root: Path,
+    worktree_path: Path,
+    *,
+    common: Path,
+    holder: str,
+    lock_metadata: dict,
+    journal_state_cache: dict[str, str],
+) -> None:
+    """Move a stranded checkout intact while the seat and mutation locks are held."""
+    deadline = time.monotonic() + SEAT_RESET_GIT_TIMEOUT_S
+    with _acquire_worktree_path_transition_fence(
+        worktree_path, shared=False, nonblocking=False, common_dir=common,
+        deadline=deadline,
+    ):
+        if (
+            worktree_path.is_symlink()
+            or not worktree_path.is_dir()
+            or _path_presence(worktree_path / ".git") != "absent"
+            or _path_presence(_worktree_seat_unusable_path(worktree_path)) != "absent"
+        ):
+            raise WorktreeSeatResetRefused(f"cannot verify hollow seat {worktree_path}")
+        _read_remint_manifest(project_root, worktree_path)
+        admins = [
+            admin for admin in (common / "worktrees").iterdir()
+            if not admin.is_symlink()
+            and _admin_dir_checkout(admin) == ("present", worktree_path)
+        ]
+        if len(admins) != 1 or _path_presence(admins[0] / "locked") != "absent":
+            raise WorktreeSeatResetRefused(
+                f"cannot verify a single unlocked registration for {worktree_path}"
+            )
+        admin = admins[0]
+        head = (admin / "HEAD").read_text(encoding="utf-8").strip()
+        branch = (
+            head.removeprefix("ref: refs/heads/")
+            if head.startswith("ref: refs/heads/")
+            else "HEAD"
+        )
+        _validate_holder(
+            worktree_path, holder, registered_branch=branch,
+            project_root=project_root, lock_metadata=lock_metadata,
+            journal_state_cache=journal_state_cache, require_census_for_prelaunch=True,
+            allow_proven_dead_nonterminal=True, allow_missing_worker_identity=True,
+            deadline=deadline,
+        )
+        _validate_seat_cwd_at_claim(worktree_path, holder_dispatch_id=holder)
+        _, error = pin_worktree_head_before_remove(
+            project_root, worktree_path, dispatch_id=holder,
+            hollow_seat=True, deadline=deadline,
+        )
+        if error is not None:
+            raise WorktreeSeatResetRefused(f"cannot pin hollow seat {worktree_path}: {error}")
+
+        salvage_root = worktree_path.parent / ".goalflight-seat-salvage"
+        _mkdir_and_fsync_parents(salvage_root)
+        if salvage_root.is_symlink():
+            raise WorktreeSeatResetRefused(f"salvage root is a symlink: {salvage_root}")
+        # Check the registered inode even though the missing .git file can no
+        # longer point the normal occupancy-lock opener to it.
+        lock_path = admin / OCCUPANCY_LOCK_NAME
+        lock_fd = _release_registered_occupancy_for_removal(
+            lock_path, registry_root=common, deadline=deadline,
+        )
+        park = _parked_seat_root(worktree_path)
+        try:
+            _mkdir_and_fsync_parents(park)
+            try:
+                _park_seat(worktree_path, admin, park)
+                salvage = salvage_root / f"{worktree_path.name}-{time.time_ns()}"
+                os.rename(park, salvage)
+            except OSError:
+                _restore_parked_seat(
+                    project_root, worktree_path, common=common, deadline=deadline,
+                    old_fd=lock_fd,
+                )
+                if lock_fd is not None:
+                    _adopt_exclusive_lock(
+                        lock_path, lock_fd, registry_root=common, deadline=deadline,
+                    )
+                raise
+            print(f"goalflight seat salvage: {worktree_path} moved to {salvage}", file=sys.stderr)
+            _fsync_directory(salvage_root)
+            _fsync_directory(park.parent)
+        finally:
+            if lock_fd is not None:
+                os.close(lock_fd)
+
+
 def _acquire_allocation_lock(
     allocation_file: TextIO,
     allocation_lock_path: Path,
@@ -12658,7 +14969,7 @@ def acquire_worktree_seat(
     allowed_prior_dispatch_ids: frozenset[str] | set[str] | None = None,
     capacity_deadline: float | None = None,
     before_reset: Callable[[Path, str | None], bool | None] | None = None,
-    before_occupant: Callable[[Path], None] | None = None,
+    before_occupant: Callable[[Path, TextIO], None] | None = None,
     after_occupant: Callable[[Path], None] | None = None,
 ) -> WorktreeSeatLease:
     """Acquire one repository-wide managed ``s-N`` worktree.
@@ -12687,11 +14998,16 @@ def acquire_worktree_seat(
     require_cow_remint = bool(reset and _remint_cow_flag_path().is_file())
     cow_plan = (
         _cow_prepare_outside_locks(
-            project_root, base_commit, require_cow=require_cow_remint
+            project_root, base_commit, require_cow=require_cow_remint,
         )
         if reset
         else (False, None, None)
     )
+
+    if not _seat_attempt_fits():
+        raise SeatPreparationDeadlineExceeded(
+            SeatPreparationDeadlineExceeded.prefix + "too little time after template preparation"
+        )
 
     worktrees_root = project_root / "worktrees"
     if worktrees_root.is_symlink():
@@ -13088,7 +15404,11 @@ def acquire_worktree_seat(
             listed_owner = _worktree_checking_out_branch(project_root, branch)
         except WorktreeSeatError:
             listed_owner = None
-        if listed_owner is not None and _path_presence(listed_owner) == "absent":
+        if (
+            listed_owner is not None
+            and _path_presence(listed_owner) == "absent"
+            and _path_presence(_parked_seat_root(listed_owner)) == "absent"
+        ):
             reason = clean_report.reason
             if "admin_dir" not in reason:
                 admin = _missing_checkout_admin_text(project_root, listed_owner)
@@ -13134,11 +15454,19 @@ def acquire_worktree_seat(
         if occupy_path is not None:
             worktree_path = Path(occupy_path).expanduser().resolve(strict=False)
             worktree_state = _path_presence(worktree_path)
+            parked = (
+                is_managed_worktree_path(worktree_path, project_root=project_root)
+                and _path_presence(_parked_seat_root(worktree_path)) != "absent"
+            )
             if worktree_state == "unknown":
                 raise pin_capacity_skips(WorktreeCwdRefused(
                     f"refusing to inspect --cwd {worktree_path}"
                 ))
-            if worktree_state == "absent":
+            if parked:
+                release_allocation_lock()
+                missing_mutation_context = _hold_worktree_mutation_lock(project_root)
+                missing_mutation_release = missing_mutation_context.__enter__()
+            elif worktree_state == "absent":
                 if reset or expected_prior_dispatch_id is None:
                     raise pin_capacity_skips(WorktreeCwdRefused(
                         f"refusing to create missing --cwd {worktree_path}"
@@ -13246,6 +15574,14 @@ def acquire_worktree_seat(
                     raise WorktreeSeatError(
                         f"cannot register worktree lock {lock_path}: {exc}"
                     ) from exc
+                if parked:
+                    if _path_presence(_parked_seat_root(worktree_path)) != "absent":
+                        _recover_interrupted_seat(project_root, worktree_path, registry_root)
+                    missing_mutation_release()
+                    missing_mutation_release = None
+                    worktree_state = _path_presence(worktree_path)
+                    if worktree_state != "present":
+                        raise WorktreeCwdRefused(f"refusing to occupy missing --cwd {worktree_path}")
                 lock_metadata = _lock_metadata(lock_file)
                 prior_dispatch_id = _attribute_prelaunch_seat_holder(
                     worktree_path,
@@ -13426,8 +15762,16 @@ def acquire_worktree_seat(
         ):
             nonlocal cwd_snapshot
             preparation_started = False
+            parked = _path_presence(_parked_seat_root(worktree_path)) != "absent"
+            if parked and not mutation_held:
+                release_allocation_lock()
+                with _hold_worktree_mutation_lock(project_root) as release_mutation:
+                    return try_candidate(
+                        worktree_path, lock_path, require_ancestor=require_ancestor,
+                        mutation_held=True, release_mutation=release_mutation,
+                    )
             stale_registration = stale_seat_registration(worktree_path)
-            if stale_registration is not None:
+            if stale_registration is not None and not parked:
                 skip_stale_seat_registration(worktree_path, stale_registration)
                 return None
             lock_state = _path_presence(lock_path)
@@ -13447,9 +15791,29 @@ def acquire_worktree_seat(
                     occupied_paths.add(resolved_path)
                     occupants.append((str(worktree_path), {}))
                 return None
-            unusable_reason = _unusable_seat_skip_reason(
+            hollow = (
+                reset and path_state == "present" and lock_state == "present"
+                and _path_presence(worktree_path / ".git") == "absent"
+                and _path_presence(_worktree_seat_unusable_path(worktree_path)) == "absent"
+            )
+            unusable_reason = None if hollow or parked else _unusable_seat_skip_reason(
                 worktree_path, path_state=path_state
             )
+            if hollow and not mutation_held:
+                if require_ancestor:
+                    return None
+                release_allocation_lock()
+                with _hold_worktree_mutation_lock(project_root) as release_mutation:
+                    return try_candidate(
+                        worktree_path, lock_path, mutation_held=True,
+                        release_mutation=release_mutation,
+                    )
+            if mutation_held and path_state == "present" and not (hollow or parked):
+                # A replacement appeared while this candidate waited for the
+                # mutation lock. Reuse must be free to take that lock itself.
+                assert release_mutation is not None
+                release_mutation()
+                mutation_held = False
             if unusable_reason is not None:
                 note_skip(worktree_path.name, unusable_reason)
                 resolved_path = worktree_path.resolve(strict=False)
@@ -13487,6 +15851,7 @@ def acquire_worktree_seat(
                             )
                             return None
                         try:
+                            _read_remint_manifest(project_root, worktree_path)
                             _remove_admin_dirs_naming_checkout(
                                 project_root,
                                 worktree_path,
@@ -13530,7 +15895,7 @@ def acquire_worktree_seat(
                         require_ancestor=require_ancestor,
                     )
                 return lease
-            if path_state != "present" and mutation_held:
+            if path_state != "present" and mutation_held and not parked:
                 refresh_capacity_occupancy()
                 if other_occupant_count(worktree_path) >= seat_limit:
                     note_skip(
@@ -13630,6 +15995,15 @@ def acquire_worktree_seat(
 
             try:
                 lock_dispatch_id: str | None = None
+                seat_name = worktree_path.name
+                if parked:
+                    _recover_interrupted_seat(project_root, worktree_path, registry_root)
+                    release_candidate_lock()
+                    assert release_mutation is not None
+                    release_mutation()
+                    return try_candidate(
+                        worktree_path, lock_path, require_ancestor=require_ancestor,
+                    )
                 if require_ancestor and _seat_head_is_ancestor(
                     project_root,
                     _seat_head_from_metadata(worktree_path),
@@ -13648,7 +16022,6 @@ def acquire_worktree_seat(
                     raise WorktreeSeatUnavailable(
                         f"worktree lock identity could not be adopted: {exc}"
                     ) from exc
-                seat_name = worktree_path.name
                 lock_metadata = _lock_metadata(lock_file)
                 if lock_metadata.get("reconciliation_required") is True:
                     reason = str(
@@ -13695,6 +16068,7 @@ def acquire_worktree_seat(
                             probe_journal=False,
                             process_cwd_census=process_cwd_census,
                             end_orphaned_ssh_muxes=True,
+                            dead_holder_takeovers=set(),
                         )
                     # A prior holder is validated during preparation, after
                     # releasing the allocation lock and acquiring the path lock.
@@ -13770,6 +16144,11 @@ def acquire_worktree_seat(
                         else "identity_live" if live is True
                         else None
                     )
+                    missing = None
+                    if reason == "identity_unknown":
+                        missing = _free_seat_holder_evidence(record, live, lock_metadata)
+                        if missing is None:
+                            reason = None
                     if reason is not None:
                         if reason == "identity_unknown":
                             holder_source = record.get("_holder_source", "record")
@@ -13810,7 +16189,7 @@ def acquire_worktree_seat(
                                 f"worker={worker_text} dead={proven_dead} "
                     f"rec={bool(record) and holder_source != 'journal'} flock=free"
                             )
-                            reason = f"{reason}[{evidence}]"
+                            reason = f"{reason}[{evidence}; {missing}]"
                         description = _holder_description(
                             seat_name,
                             lock_metadata,
@@ -13824,6 +16203,24 @@ def acquire_worktree_seat(
                             reason=reason,
                         )
 
+                if hollow:
+                    if prior_dispatch_id is None:
+                        raise WorktreeSeatUnavailable(
+                            f"hollow seat {worktree_path} has unknown ownership",
+                            seat_name=seat_name, reason="identity_unknown",
+                        )
+                    try:
+                        _salvage_hollow_seat(
+                            project_root, worktree_path, common=registry_root,
+                            holder=prior_dispatch_id, lock_metadata=lock_metadata,
+                            journal_state_cache=journal_state_cache,
+                        )
+                    except (OSError, WorktreePathLockUnknown) as exc:
+                        raise WorktreeSeatUnavailable(
+                            f"cannot salvage hollow seat {worktree_path}: {exc}",
+                            seat_name=seat_name, reason=str(exc),
+                        ) from exc
+                    path_existed = False
                 if path_existed and reset:
                     # Filter using the same holder rules, including the branch
                     # owner and shared cwd census. Chosen-seat validation below
@@ -13834,23 +16231,9 @@ def acquire_worktree_seat(
                         journal_state_cache=journal_state_cache,
                         process_cwd_census=process_cwd_census,
                         end_orphaned_ssh_muxes=True,
+                        dead_holder_takeovers=set(),
                     )
                     head = _seat_head_from_metadata(worktree_path)
-                    if head is not None:
-                        # Ignored collisions cannot be quarantined safely.
-                        # Reject before callback, fresh cwd query and preparation;
-                        # chosen-seat checks still run under the path lock.
-                        try:
-                            _refuse_ignored_tree_collisions(
-                                worktree_path, head=head, target=base_commit,
-                                timeout=SEAT_RESET_GIT_TIMEOUT_S,
-                            )
-                        except WorktreeSeatResetRefused:
-                            raise
-                        except (WorktreeSeatError, OSError) as exc:
-                            raise WorktreeSeatResetRefused(
-                                f"cannot inspect dirty worktree {seat_name}: {exc}; refusing reset"
-                            ) from exc
 
                 def claim_seat(
                     release: Callable[[], None] | None,
@@ -13883,6 +16266,10 @@ def acquire_worktree_seat(
                 # Absent-seat creation already took the mutation lock before
                 # acquiring this candidate lock.
                 return claim_seat(release_mutation)
+            except SeatPreparationDeadlineExceeded as exc:
+                remember_skips(exc)
+                release_candidate_lock()
+                raise
             except WorktreeSeatResetRefused as exc:
                 # Preparation/callbacks ran after the census and can change
                 # process state. A newly chosen seat must get fresh evidence
@@ -13906,8 +16293,9 @@ def acquire_worktree_seat(
                 return None
             except WorktreeSeatUnavailable as exc:
                 reason = exc.reason or ("unavailable" if not exc.flock_held else "")
-                if reason == "cow_remint_failed":
-                    exc.skipped_slots = tuple(skipped)
+                if reason in {"cow_remint_failed", "cow_required"}:
+                    if not exc.skipped_slots:
+                        exc.skipped_slots = ((worktree_path.name, reason),)
                     release_candidate_lock()
                     raise
                 if (
@@ -15117,6 +17505,20 @@ def _read_only_worktree_is_unheld(
         cwd_snapshot = [row for row in cwd_snapshot if row[0] != os.getpid()]
     if _process_cwd_under_seat(cwd_snapshot, path) is not False:
         return False
+    resume_record = None
+    if dispatch_id is not None and ledger_index is not None:
+        resume_record = next(
+            (record for record in ledger_index.records if record.get("dispatch_id") == dispatch_id),
+            None,
+        )
+    resume_conflicts_only = bool(
+        isinstance(resume_record, dict)
+        and (
+            resume_record.get("parent_dispatch_id")
+            or resume_record.get("resume_mode")
+            or resume_record.get("resume_lineage_exempt_ids")
+        )
+    )
     usage = read_only_worktree_usage(
         path,
         project_root=project_root,
@@ -15124,6 +17526,7 @@ def _read_only_worktree_is_unheld(
         identity_deadline=occupancy_deadline,
         process_cwd_census=lambda: cwd_snapshot,
         exclude_dispatch_id=dispatch_id,
+        resume_conflicts_only=resume_conflicts_only,
     )
     return usage["verdict"] == YES
 
@@ -15189,9 +17592,8 @@ def _discard_read_only_worktree(
     remove_deadline = time.monotonic() + READ_ONLY_REAP_TIMEOUT_S
     for args in (("worktree", "remove", "--force", "--force", str(path)),):
         try:
-            prefix = ("-c", "core.hooksPath=/dev/null") if pass_fds else ()
             _git(
-                project_root, *prefix, *args,
+                project_root, *args,
                 timeout=(
                     min(READ_ONLY_GIT_TIMEOUT_S, _deadline_timeout(remove_deadline))
                 ),
@@ -15442,10 +17844,8 @@ def _quarantine_partial_read_only_worktree(
         removal_error: BaseException | None = None
         try:
             removal_deadline = time.monotonic() + READ_ONLY_REAP_TIMEOUT_S
-            prefix = ("-c", "core.hooksPath=/dev/null") if pass_fds else ()
             _git(
                 project_root,
-                *prefix,
                 "worktree",
                 "remove",
                 "--force",
@@ -15545,11 +17945,12 @@ def shared_read_only_worktree(
     cow_on, fallback_reason, cow_pattern = _cow_prepare_outside_locks(
         project_root, base_commit, deadline=deadline, require_cow=require_cow
     )
-    if require_cow and (not cow_on or fallback_reason is not None):
-        raise WorktreeSeatUnavailable(
-            f"retryable CoW-only read-only preparation failed for {project_root}: "
-            f"{fallback_reason or 'CoW template unavailable'}",
-            reason="cow_required",
+    if (require_cow and not cow_on) or (
+        cow_on and fallback_reason not in (None, _NO_COW_TEMPLATE)
+    ):
+        raise _cow_population_failure(
+            read_only_worktree_root(project_root) / base_commit[:16],
+            fallback_reason or "CoW template unavailable",
         )
     cow_pattern = cow_pattern or "/*\n"
     root = read_only_worktree_root(project_root)
@@ -15647,15 +18048,19 @@ def shared_read_only_worktree(
             or (path_state == "present" and (git_state == "absent" or not registered or prunable))
             or (path_state == "absent" and registered and prunable)
         )
-        if require_cow and path_state == "present" and registered and not prunable:
+        profile_conflict = False
+        if cow_on and fallback_reason is None and path_state == "present" and registered and not prunable:
             import goalflight_seat_cow as cow
 
             report = cow.read_seat_cow_report(path)
-            stale_checkout = stale_checkout or not (
+            profile_conflict = not stale_checkout and not (
                 report is not None
                 and report.get("population") == "cow"
-                and report.get("template_commit") == base_commit
+                and report.get("base_commit", report.get("template_commit"))
+                == base_commit
+                and report.get("profile_digest") == cow.profile_digest(cow_pattern)
             )
+            stale_checkout = stale_checkout or profile_conflict
         retry = 0
         while True:
             created = False
@@ -15704,8 +18109,6 @@ def shared_read_only_worktree(
                         _git(
                             project_root,
                             "-c",
-                            "core.hooksPath=/dev/null",
-                            "-c",
                             "submodule.recurse=false",
                             "worktree",
                             "add",
@@ -15743,14 +18146,11 @@ def shared_read_only_worktree(
                             fallback_reason=fallback_reason,
                             deadline=population_deadline,
                             pass_fds=read_only_pass_fds,
-                            require_cow=require_cow,
                         )
                     else:
                         _plain_checkout_forbidden(path, "worktree add")
                         _git(
                             project_root,
-                            "-c",
-                            "core.hooksPath=/dev/null",
                             "worktree",
                             "add",
                             "--detach",
@@ -15825,6 +18225,11 @@ def shared_read_only_worktree(
                             f"original error: {cause}"
                         ) from exc
                     if add_command_succeeded:
+                        if (
+                            isinstance(exc, WorktreeSeatUnavailable)
+                            and exc.reason == "cow_required"
+                        ):
+                            raise
                         raise WorktreeReadOnlyLockTimeout(
                             f"git worktree add failed; rolled back partial shared read-only "
                             f"worktree {path}; original error: {cause}"
@@ -15850,6 +18255,11 @@ def shared_read_only_worktree(
                         "initializing read-only worktree"
                         if initializing else "stale read-only worktree"
                     )
+                    def occupancy_refusal(detail: str) -> WorktreeSeatError:
+                        if profile_conflict:
+                            return WorktreeSeatUnavailable(detail, reason="cow_required")
+                        return WorktreeSeatError(detail)
+
                     census_deadline = time.monotonic() + READ_ONLY_REAP_TIMEOUT_S
                     cwd_snapshot = _read_only_repair_cwd_snapshot(
                         timeout_s=PROCESS_CWD_SNAPSHOT_TIMEOUT_S,
@@ -15860,7 +18270,7 @@ def shared_read_only_worktree(
                             row for row in cwd_snapshot if row[0] != os.getpid()
                         ]
                     if cwd_snapshot is None:
-                        raise WorktreeSeatError(
+                        raise occupancy_refusal(
                             f"refusing to repair {state_label} {path}: "
                             "process census unavailable in this environment; repair needs "
                             "an unsandboxed caller or an operator"
@@ -15894,7 +18304,7 @@ def shared_read_only_worktree(
                         finally:
                             ledger_check_lock.release()
                         if not unheld:
-                            raise WorktreeSeatError(
+                            raise occupancy_refusal(
                                 f"refusing to repair {state_label} {path}: "
                                 "claim/owner/dispatch occupancy check (including process cwd) "
                                 "is unknown or occupied"
@@ -15912,13 +18322,13 @@ def shared_read_only_worktree(
                                 row for row in targeted_census if row[0] != os.getpid()
                             ]
                         if targeted_census is None:
-                            raise WorktreeSeatError(
+                            raise occupancy_refusal(
                                 f"refusing to repair {state_label} {path}: "
                                 "process census unavailable in this environment; repair needs "
                                 "an unsandboxed caller or an operator"
                             )
                         if _process_cwd_under_seat(targeted_census, path) is not False:
-                            raise WorktreeSeatError(
+                            raise occupancy_refusal(
                                 f"refusing to repair {state_label} {path}: "
                                 "checkout cwd occupancy is unknown or occupied"
                             )
@@ -16039,6 +18449,10 @@ def shared_read_only_worktree(
                                     deadline=time.monotonic() + READ_ONLY_REAP_TIMEOUT_S,
                                 )
                             raise
+                    except WorktreeSeatError as exc:
+                        if profile_conflict and isinstance(exc.__cause__, BlockingIOError):
+                            raise occupancy_refusal(str(exc)) from exc
+                        raise
                     finally:
                         if checkout_lock is not None:
                             checkout_lock.close()
@@ -16150,7 +18564,6 @@ def shared_read_only_worktree(
                         unlock_deadline = time.monotonic() + READ_ONLY_REAP_TIMEOUT_S
                         _git(
                             project_root,
-                            "-c", "core.hooksPath=/dev/null",
                             "-c", "submodule.recurse=false",
                             "worktree", "unlock", str(path),
                             timeout=_deadline_timeout(unlock_deadline),
@@ -16201,7 +18614,7 @@ def release_worktree_for_dispatch(
     worktree_path: str | Path | None,
     dispatch_id: str,
     *,
-    before_release: Callable[[Path], None] | None = None,
+    before_release: Callable[[Path, TextIO], None] | None = None,
 ) -> tuple[bool, str]:
     """Clear stale occupant metadata after a terminal withdrawal.
 
@@ -16318,7 +18731,21 @@ def release_worktree_for_dispatch(
                     "the checked-out worktree"
                 )
         if before_release is not None:
-            before_release(path)
+            try:
+                before_release(path, handle)
+            except WorktreeSeatPayloadMoveRefused as exc:
+                reason = str(exc)
+                try:
+                    _write_occupant(
+                        handle,
+                        seat_name=path.name,
+                        dispatch_id=str(dispatch_id),
+                        controller_label=payload.get("controller_label"),
+                        reconciliation_required=reason,
+                    )
+                except Exception as marker_error:
+                    reason += f"; reconciliation marker failed: {marker_error}"
+                return False, f"seat requires reconciliation: {reason}"
         handle.seek(0)
         handle.truncate()
         handle.flush()
@@ -16370,6 +18797,7 @@ def _acquire_worktree_path_transition_fence(
     common_dir: Path | None = None,
 ) -> TextIO:
     """Fence occupancy lock opens while one worktree registration is replaced."""
+    deadline = _cap_seat_deadline(deadline)
     try:
         resolved = Path(os.path.realpath(str(target)))
         common = common_dir or _git_common_dir(resolved, deadline=deadline)

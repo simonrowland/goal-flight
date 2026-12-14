@@ -6,6 +6,36 @@ incremented when meaningful skill behaviour changes.
 
 ## [Unreleased]
 
+## [1.7.8] - 2026-12-13
+
+### Fixed
+
+- Retire eligible worker seats after six hours. Reclaim idle worker homes and
+  dispatch scratch sooner while respecting active sessions, occupancy locks,
+  and cleanup holds.
+- Keep the published default copy-on-write template available and reuse exact
+  templates without rebuilding. Replace divergent seats when assigning them
+  to new dispatches and preserve recoverable checkout payloads.
+- Verify copy-on-write payloads when publishing templates, then seed new seats
+  from the verified Git index. Disable checkout hooks and filesystem monitors
+  during seat population and make clone refusals retryable. Publish templates
+  only during explicit refresh and apply checkout-attribute changes on clones.
+- Bound seat preparation and cleanup by launch deadlines. Retry timed-out
+  preparation and preserve the checkout when a replacement cannot be made.
+- Exclude disposable ignored files from remint archives, reclaim eligible
+  snapshots under slot locks, and retry interrupted recovery manifest writes.
+  The host-wide retention budget protects recent snapshots.
+- Redact known credential values from Remote CI output. Apply rsync deltas
+  to a shared base and reap unused transfer templates.
+- Fix stale dispatch resume and withdrawal checks. Account for worker
+  descendants when enforcing memory limits.
+
+### Added
+
+- Remote CI can run a configured command from the checkout root and verify its
+  exit status. Configured commands pin the default-branch revision at submission.
+  General matched runs use the supplied base SHA.
+
 ## [1.7.7] - 2026-12-08
 
 ### Added
@@ -3175,7 +3205,7 @@ oops, X+1").
   marker-vocabulary line is missing — without it, workers can't signal back
   through the marker channel.
 - **Private-domain leak in worked examples**: the inline-office-hours section's
-  example included domain-specific research details; replaced with a
+  example was specific to domain-specific research; replaced with a
   domain-agnostic `status='cancelled'` rows / aggregate example readable by
   any project. The codex-goal-prompt template's pre-paste-anti-example
   similarly genericized.

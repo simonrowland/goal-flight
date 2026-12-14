@@ -63,7 +63,7 @@ def test_uncommitted_work_in_the_seat_is_not_no_evidence(tmp_path: Path) -> None
 
 
 def test_a_commit_made_during_the_dispatch_is_not_no_evidence(tmp_path: Path) -> None:
-    """sample-repo's case: a finished commit sitting in a seat reaped as no_evidence."""
+    """sample-loop's case: a finished commit sitting in a seat reaped as no_evidence."""
     seat = _seat(tmp_path)
     started = time.time() - 60
     (seat / "done.txt").write_text("finished work")

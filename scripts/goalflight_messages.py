@@ -176,17 +176,15 @@ EVENT_TYPE_COMPATIBILITY_ALIASES: dict[str, str] = {
     "coordination-update": "advisory",
     "corpus-merge-notice": "advisory",
     "defect-notice": "advisory",
-    "sample-complete-project-handoff": "advisory",
-    "sample-contract-ready": "advisory",
+    "fea-contract-ready": "advisory",
     "finding": "advisory",
-    "sample-ref-fixed": "advisory",
+    "fki-ref-fixed": "advisory",
     "forensics": "advisory",
     "idea-relay": "advisory",
     "merge-ack": "advisory",
     "merge-package-handoff": "advisory",
     "merge-request": "advisory",
     "note": "advisory",
-    "sample-division-ack": "advisory",
     "patch": "advisory",
     "qa-bug": "advisory",
     "qa-complete": "advisory",
@@ -1558,11 +1556,16 @@ def _fsync_directory(path: Path) -> None:
         os.close(fd)
 
 
-def _append_fsync(path: Path, data: bytes) -> None:
+def _append_fsync(
+    path: Path,
+    data: bytes,
+    *,
+    newline_if_unterminated: bool = False,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if path.is_symlink():
         raise MessageError(f"{path}: symlinked file refused")
-    flags = os.O_WRONLY | os.O_APPEND
+    flags = (os.O_RDWR if newline_if_unterminated else os.O_WRONLY) | os.O_APPEND
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     created = False
@@ -1579,6 +1582,12 @@ def _append_fsync(path: Path, data: bytes) -> None:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise MessageError(f"{path}: append target is not a regular file")
+        if newline_if_unterminated:
+            end = os.lseek(fd, 0, os.SEEK_END)
+            if end:
+                os.lseek(fd, -1, os.SEEK_END)
+                if os.read(fd, 1) != b"\n":
+                    data = b"\n" + data
         with os.fdopen(fd, "ab", buffering=0) as handle:
             fd = -1
             handle.write(data)
@@ -1842,11 +1851,23 @@ class CarrierTransaction:
                 "has been read successfully under this transaction lock"
             )
 
-    def append_bytes(self, data: bytes) -> None:
+    def append_bytes(
+        self,
+        data: bytes,
+        *,
+        newline_if_unterminated: bool = False,
+    ) -> None:
         if not isinstance(data, bytes):
             raise TypeError("carrier append requires bytes")
         self._require_read_before_write()
-        _append_fsync(self.path, data)
+        if newline_if_unterminated:
+            _append_fsync(
+                self.path,
+                data,
+                newline_if_unterminated=True,
+            )
+        else:
+            _append_fsync(self.path, data)
 
     def replace_bytes(self, data: bytes) -> None:
         if not isinstance(data, bytes):
@@ -1898,7 +1919,7 @@ def _record_quarantine(
     *,
     lock_timeout_secs: float = 5.0,
     max_recovery_bytes: int | None = None,
-) -> int:
+) -> bool:
     carrier = _canonical_jsonl_path(Path(str(row["path"])))
     canonical_row = {**row, "path": str(carrier)}
     if max_recovery_bytes is not None:
@@ -1940,16 +1961,20 @@ def _record_quarantine(
             if not isinstance(item, dict):
                 continue
             if (item.get("path"), item.get("offset"), item.get("hash")) == identity:
-                return bytes_read
+                return False
         transaction.append_bytes(encoded)
-        return bytes_read + len(encoded)
+        return True
 
 
-def record_carrier_quarantine(path: Path, offset: int, reason: str, raw_line: bytes) -> dict:
+def record_carrier_quarantine(
+    path: Path,
+    offset: int,
+    reason: str,
+    raw_line: bytes,
+) -> tuple[dict, bool]:
     """Record one malformed JSONL row using canonical path identity."""
     row = _quarantine_row(path, offset, reason, raw_line)
-    _record_quarantine(row)
-    return row
+    return row, _record_quarantine(row)
 
 
 def _carrier_error(
@@ -4571,13 +4596,61 @@ def post_result_is_error(result: dict) -> bool:
     return worker_error or controller_error
 
 
-def _plain_steer_confirm_refusal(
+def _active_worker_waits_for_dispatch(
+    dispatch_id: str,
+    entries: list[dict],
+) -> list[dict]:
+    import goalflight_steer_mailbox
+
+    record, _record_error = _dispatch_record(dispatch_id)
+    current_attempt_id = str((record or {}).get("attempt_id") or "")
+    if not current_attempt_id:
+        return []
+    worker_pid = (record or {}).get("worker_pid")
+    worker_pgid = (record or {}).get("worker_pgid")
+    if isinstance(worker_pid, bool) or not isinstance(worker_pid, int) or worker_pid <= 0:
+        worker_pid = None
+    if isinstance(worker_pgid, bool) or not isinstance(worker_pgid, int) or worker_pgid <= 0:
+        worker_pgid = None
+    return [
+        wait
+        for wait in goalflight_steer_mailbox.active_worker_waits(
+            entries,
+            dispatch_id=dispatch_id,
+            worker_pid=worker_pid,
+            worker_pgid=worker_pgid,
+        )
+        if wait.get("attempt_id") == current_attempt_id
+    ]
+
+
+def _multiple_worker_wait_refusal(
+    dispatch_id: str,
+    waits: list[dict],
+) -> str:
+    import goalflight_steer_mailbox
+
+    commands = [
+        goalflight_steer_mailbox.worker_wait_reply_command(
+            dispatch_id,
+            str(wait.get("wait_id") or ""),
+            str(wait.get("question_kind") or ""),
+        )
+        for wait in waits
+    ]
+    return (
+        "plain steer refused: several worker waits are open; answer one with:\n"
+        + "\n".join(f"use: {command}" for command in commands)
+    )
+
+
+def _plain_steer_wait_refusal(
     dispatch_id: str,
     text: str,
     *,
     entries: list[dict] | None = None,
 ) -> str | None:
-    """Explain how to answer a live USER-CONFIRM before a plain steer lands."""
+    """Refuse uncorrelated plain steers while a worker wait needs an answer."""
     if re.search(
         r"\b(?:HALT|STOP|WITHDRAW|CANCEL|ABORT|TERMINATE|QUIT)\b",
         str(text or ""),
@@ -4592,41 +4665,31 @@ def _plain_steer_confirm_refusal(
 
     import goalflight_steer_mailbox
 
-    record, _record_error = _dispatch_record(dispatch_id)
-    current_attempt_id = str((record or {}).get("attempt_id") or "")
-    worker_pid = (record or {}).get("worker_pid")
-    worker_pgid = (record or {}).get("worker_pgid")
-    if isinstance(worker_pid, bool) or not isinstance(worker_pid, int) or worker_pid <= 0:
-        worker_pid = None
-    if isinstance(worker_pgid, bool) or not isinstance(worker_pgid, int) or worker_pgid <= 0:
-        worker_pgid = None
     if entries is None:
         entries = goalflight_steer_mailbox.read_steer_entries(
             goalflight_steer_mailbox.steer_file(dispatch_id)
         )
-    active_wait = goalflight_steer_mailbox.active_worker_wait(
-        entries,
-        dispatch_id=dispatch_id,
-        worker_pid=worker_pid,
-        worker_pgid=worker_pgid,
-    )
-    if (
-        active_wait is None
-        or not current_attempt_id
-        or active_wait.get("attempt_id") != current_attempt_id
-        or active_wait.get("question_kind") != "USER-CONFIRM"
-    ):
+    active_waits = [
+        wait
+        for wait in _active_worker_waits_for_dispatch(dispatch_id, entries)
+        if wait.get("phase") == "awaiting_reply"
+    ]
+    if len(active_waits) > 1:
+        return _multiple_worker_wait_refusal(dispatch_id, active_waits)
+    if not active_waits:
         return None
+    active_wait = active_waits[0]
     wait_id = str(active_wait.get("wait_id") or "")
     if not wait_id:
         return None
+    question_kind = str(active_wait.get("question_kind") or "")
     reply_command = goalflight_steer_mailbox.worker_wait_reply_command(
         dispatch_id,
         wait_id,
-        "USER-CONFIRM",
+        question_kind,
     )
     return (
-        f"active USER-CONFIRM wait {wait_id!r} requires a correlated answer; "
+        f"active {question_kind} wait {wait_id!r} requires a correlated answer; "
         f"use: {reply_command}"
     )
 
@@ -4672,8 +4735,21 @@ def post_controller_steer(
         sender,
         cross_project=cross_project,
     )
+    plain_steer_entries = None
+    if reply_to is None and str(
+        os.environ.get("GOALFLIGHT_PROCESS_ROLE") or ""
+    ).strip().lower() not in {"system", "watcher"}:
+        import goalflight_steer_mailbox
+
+        plain_steer_entries = goalflight_steer_mailbox.read_steer_entries(
+            goalflight_steer_mailbox.steer_file(dispatch_id)
+        )
     if reply_to is None:
-        refusal = _plain_steer_confirm_refusal(dispatch_id, text)
+        refusal = _plain_steer_wait_refusal(
+            dispatch_id,
+            text,
+            entries=plain_steer_entries,
+        )
         if refusal is not None:
             raise MessageError(refusal)
     source = {
@@ -5757,7 +5833,7 @@ def _dispatch_id_addresses_project(dispatch_id: str, project_aliases: set[str]) 
     canonical repository basename, a derived leading hyphen segment only when
     it is at least four characters, and optional comma-separated
     ``GOALFLIGHT_PROJECT_MAIL_ALIASES`` overrides. Edge matching supports both
-    ``pm2-controller-note`` and ``controller-note-pm2`` without treating an
+    ``ex2-controller-note`` and ``controller-note-ex2`` without treating an
     arbitrary substring as an address. We use inbox ids rather than envelope
     bodies so scoped readers select paths before opening them; this preserves
     the no-cross-project-flood and corrupt-unrelated-inbox guarantees.
